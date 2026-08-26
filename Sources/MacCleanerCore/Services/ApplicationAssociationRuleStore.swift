@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct ApplicationAssociationRuleStore: Sendable {
@@ -20,6 +21,17 @@ public struct ApplicationAssociationRuleStore: Sendable {
     private struct PathSignature: Hashable {
         let root: ApplicationAssociationRoot
         let template: String
+    }
+
+    private struct LocatedResolvedPath: Sendable {
+        let path: ResolvedApplicationAssociationPath
+        let canonicalPath: String
+        let location: String
+    }
+
+    private struct FinalPathSignature: Hashable {
+        let applicationKey: ApplicationCatalogKey
+        let canonicalPath: String
     }
 
     private static let documentFields: Set<String> = ["version", "applications"]
@@ -91,6 +103,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             self.diagnostics = [Self.diagnostic(
                 location: "$",
                 reason: .invalidDocument,
+                scope: .document,
                 detail: "顶层必须是可解析的 JSON object"
             )]
             return
@@ -104,6 +117,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
                 Self.diagnostic(
                     location: "$.\($0)",
                     reason: .unknownField,
+                    scope: .document,
                     detail: "未知顶层字段"
                 )
             }
@@ -116,6 +130,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             self.diagnostics = [Self.diagnostic(
                 location: "$.version",
                 reason: .invalidDocument,
+                scope: .document,
                 detail: "version 必须是整数"
             )]
             return
@@ -126,6 +141,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             self.diagnostics = [Self.diagnostic(
                 location: "$.version",
                 reason: .unsupportedVersion,
+                scope: .document,
                 detail: "只支持 schema version 1"
             )]
             return
@@ -136,6 +152,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             self.diagnostics = [Self.diagnostic(
                 location: "$.applications",
                 reason: .invalidDocument,
+                scope: .document,
                 detail: "applications 必须是数组"
             )]
             return
@@ -190,7 +207,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
 
     public func resolve(for application: InstalledApp) -> ApplicationAssociationResolution {
         let locatedRules = rulesByBundleIdentifier[application.bundleID] ?? []
-        var paths: [ResolvedApplicationAssociationPath] = []
+        var candidates: [LocatedResolvedPath] = []
         var resolutionDiagnostics: [ApplicationAssociationRuleDiagnostic] = []
 
         for locatedRule in locatedRules {
@@ -199,6 +216,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
                 resolutionDiagnostics.append(Self.diagnostic(
                     location: locatedRule.location,
                     reason: .missingRoot,
+                    scope: .expansion,
                     detail: "未配置根目录 \(pathRule.root.rawValue)"
                 ))
                 continue
@@ -227,31 +245,55 @@ public struct ApplicationAssociationRuleStore: Sendable {
                 resolutionDiagnostics.append(Self.diagnostic(
                     location: locatedRule.location + ".template",
                     reason: .unsafeExpansion,
+                    scope: .expansion,
                     detail: "变量 \(unsafeVariable) 缺失或包含不安全路径内容"
                 ))
                 continue
             }
 
-            let canonicalRoot = Self.resolvingExistingSymlinkPrefixes(rootURL)
-            let candidate = Self.resolvingExistingSymlinkPrefixes(canonicalRoot
-                .appendingPathComponent(expanded, isDirectory: false)
-                .standardizedFileURL)
+            guard let canonicalRoot = Self.safelyResolvingPath(rootURL),
+                  let candidate = Self.safelyResolvingPath(canonicalRoot
+                    .appendingPathComponent(expanded, isDirectory: false)
+                    .standardized)
+            else {
+                resolutionDiagnostics.append(Self.diagnostic(
+                    location: locatedRule.location + ".template",
+                    reason: .unsafeExpansion,
+                    scope: .expansion,
+                    detail: "路径包含无法安全解析的符号链接"
+                ))
+                continue
+            }
             guard Self.isDescendant(candidate.path, of: canonicalRoot.path) else {
                 resolutionDiagnostics.append(Self.diagnostic(
                     location: locatedRule.location + ".template",
                     reason: .unsafeExpansion,
+                    scope: .expansion,
                     detail: "展开路径越过配置根目录"
                 ))
                 continue
             }
 
-            paths.append(ResolvedApplicationAssociationPath(
-                applicationKey: application.catalogKey,
-                path: candidate.path,
-                ownership: pathRule.ownership,
-                root: pathRule.root
+            candidates.append(LocatedResolvedPath(
+                path: ResolvedApplicationAssociationPath(
+                    applicationKey: application.catalogKey,
+                    path: Self.presentedPath(
+                        candidate,
+                        canonicalRoot: canonicalRoot,
+                        configuredRoot: rootURL
+                    ).path,
+                    ownership: pathRule.ownership,
+                    root: pathRule.root
+                ),
+                canonicalPath: candidate.path,
+                location: locatedRule.location
             ))
         }
+
+        let paths = Self.removeDuplicateAndConflictingResolvedPaths(
+            candidates,
+            diagnostics: &resolutionDiagnostics
+        )
 
         return ApplicationAssociationResolution(
             paths: paths.sorted { lhs, rhs in
@@ -260,6 +302,39 @@ public struct ApplicationAssociationRuleStore: Sendable {
             },
             diagnostics: resolutionDiagnostics
         )
+    }
+
+    private static func removeDuplicateAndConflictingResolvedPaths(
+        _ paths: [LocatedResolvedPath],
+        diagnostics: inout [ApplicationAssociationRuleDiagnostic]
+    ) -> [ResolvedApplicationAssociationPath] {
+        var order: [FinalPathSignature] = []
+        var grouped: [FinalPathSignature: [LocatedResolvedPath]] = [:]
+        for path in paths {
+            let signature = FinalPathSignature(
+                applicationKey: path.path.applicationKey,
+                canonicalPath: path.canonicalPath
+            )
+            if grouped[signature] == nil { order.append(signature) }
+            grouped[signature, default: []].append(path)
+        }
+
+        var accepted: [ResolvedApplicationAssociationPath] = []
+        for signature in order {
+            guard let group = grouped[signature], let first = group.first else { continue }
+            let ownerships = Set(group.map(\.path.ownership))
+            guard ownerships.count == 1 else {
+                diagnostics.append(diagnostic(
+                    location: first.location,
+                    reason: .conflictingRule,
+                    scope: .expansion,
+                    detail: "同一应用的最终路径声明了冲突 ownership：\(signature.canonicalPath)"
+                ))
+                continue
+            }
+            accepted.append(first.path)
+        }
+        return accepted
     }
 
     private static func parseApplication(
@@ -271,6 +346,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             diagnostics.append(diagnostic(
                 location: location,
                 reason: .invalidApplication,
+                scope: .application,
                 detail: "application 必须是 object"
             ))
             return nil
@@ -282,6 +358,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
                 diagnostic(
                     location: location + "." + $0,
                     reason: .unknownField,
+                    scope: .application,
                     detail: "未知 application 字段"
                 )
             })
@@ -294,6 +371,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             diagnostics.append(diagnostic(
                 location: location + ".bundleIdentifier",
                 reason: .invalidApplication,
+                scope: .application,
                 detail: "bundleIdentifier 必须是非空字符串"
             ))
             return nil
@@ -304,6 +382,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             diagnostics.append(diagnostic(
                 location: location + ".aliases",
                 reason: .invalidApplication,
+                scope: .application,
                 detail: "aliases 必须是字符串数组"
             ))
             return nil
@@ -312,6 +391,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             diagnostics.append(diagnostic(
                 location: location + ".paths",
                 reason: .invalidApplication,
+                scope: .application,
                 detail: "paths 必须是数组"
             ))
             return nil
@@ -345,6 +425,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             diagnostics.append(diagnostic(
                 location: location,
                 reason: .invalidPath,
+                scope: .path,
                 detail: "path 必须是 object"
             ))
             return nil
@@ -356,6 +437,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
                 diagnostic(
                     location: location + "." + $0,
                     reason: .unknownField,
+                    scope: .path,
                     detail: "未知 path 字段"
                 )
             })
@@ -368,6 +450,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             diagnostics.append(diagnostic(
                 location: location + ".root",
                 reason: .invalidPath,
+                scope: .path,
                 detail: "未知或缺失的 root"
             ))
             return nil
@@ -378,6 +461,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             diagnostics.append(diagnostic(
                 location: location + ".template",
                 reason: .invalidPath,
+                scope: .path,
                 detail: "template 必须是受约束的精确相对路径"
             ))
             return nil
@@ -388,6 +472,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
             diagnostics.append(diagnostic(
                 location: location + ".ownership",
                 reason: .invalidPath,
+                scope: .path,
                 detail: "未知或缺失的 ownership"
             ))
             return nil
@@ -426,6 +511,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
                 diagnostics.append(diagnostic(
                     location: conflict.location,
                     reason: .conflictingRule,
+                    scope: .path,
                     detail: "同一 root/template 声明了冲突 ownership"
                 ))
                 continue
@@ -460,38 +546,107 @@ public struct ApplicationAssociationRuleStore: Sendable {
     private static func isSafeVariableValue(_ value: String) -> Bool {
         !value.isEmpty
             && !value.contains("/")
-            && !value.contains("..")
             && !value.contains("\0")
             && value.rangeOfCharacter(from: wildcardCharacters) == nil
             && value != "."
+            && value != ".."
     }
 
     private static func isDescendant(_ path: String, of root: String) -> Bool {
-        let rootComponents = URL(fileURLWithPath: root).standardizedFileURL.pathComponents
-        let pathComponents = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
+        let rootComponents = URL(fileURLWithPath: root).standardized.pathComponents
+        let pathComponents = URL(fileURLWithPath: path).standardized.pathComponents
         guard pathComponents.count > rootComponents.count else { return false }
         return Array(pathComponents.prefix(rootComponents.count)) == rootComponents
     }
 
-    /// `URL.resolvingSymlinksInPath()` 在最终目标尚不存在时可能不会解析中间
-    /// 符号链接。逐组件解析已存在前缀，可在不枚举目录的前提下阻止规则穿过
-    /// 根内 symlink 指向根外。
-    private static func resolvingExistingSymlinkPrefixes(_ url: URL) -> URL {
-        let standardized = url.standardizedFileURL
-        let components = standardized.pathComponents
-        guard !components.isEmpty else { return standardized }
+    private static func presentedPath(
+        _ canonicalPath: URL,
+        canonicalRoot: URL,
+        configuredRoot: URL
+    ) -> URL {
+        let rootComponentCount = canonicalRoot.standardized.pathComponents.count
+        let suffix = canonicalPath.standardized.pathComponents.dropFirst(rootComponentCount)
+        // 不在安全解析完成后再次跟随文件系统链接，避免展示路径引入第二次
+        // 可竞态的解析；内部冲突判定始终使用上面的 canonicalPath。
+        var presented = configuredRoot.standardizedFileURL
+        for component in suffix {
+            presented.appendPathComponent(component, isDirectory: false)
+        }
+        return presented.standardizedFileURL
+    }
 
-        var resolved = URL(fileURLWithPath: components[0], isDirectory: true)
+    /// 逐组件使用 `lstat` 区分普通缺失后缀与符号链接。普通缺失后缀是允许的
+    /// 精确未来路径；符号链接（包括相对/绝对链接和链接链）的最终目标必须已
+    /// 存在且可完整解析，dangling、cycle 或元数据错误一律保守拒绝。
+    private static func safelyResolvingPath(_ url: URL) -> URL? {
+        guard let resolved = safelyResolvingPath(
+            url.standardized,
+            allowMissingSuffix: true,
+            visitedSymlinks: [],
+            symlinkDepth: 0
+        ) else { return nil }
+        return resolved.standardized
+    }
+
+    private static func safelyResolvingPath(
+        _ url: URL,
+        allowMissingSuffix: Bool,
+        visitedSymlinks: Set<String>,
+        symlinkDepth: Int
+    ) -> URL? {
+        // `standardizedFileURL` 会在 macOS 上把 `/private/var` 重新折叠成
+        // `/var`，导致手工 lstat 解析把同一个系统链接误判为 cycle。这里的
+        // 递归过程只做词法标准化，展示路径由 `presentedPath` 单独生成。
+        let standardized = url.standardized
+        let components = standardized.pathComponents
+        guard components.first == "/" else { return nil }
+
+        var resolved = URL(fileURLWithPath: "/", isDirectory: true)
+        var hasMissingSuffix = false
         for component in components.dropFirst() {
             let next = resolved.appendingPathComponent(component, isDirectory: false)
-            var isDirectory: ObjCBool = false
-            if FileManager.default.fileExists(atPath: next.path, isDirectory: &isDirectory) {
-                resolved = next.resolvingSymlinksInPath()
-            } else {
+            if hasMissingSuffix {
                 resolved = next
+                continue
+            }
+
+            var metadata = stat()
+            if lstat(next.path, &metadata) == 0 {
+                guard (metadata.st_mode & S_IFMT) == S_IFLNK else {
+                    resolved = next
+                    continue
+                }
+
+                guard symlinkDepth < 40,
+                      !visitedSymlinks.contains(next.path),
+                      let destination = try? FileManager.default.destinationOfSymbolicLink(
+                        atPath: next.path
+                      )
+                else { return nil }
+
+                let destinationURL: URL
+                if (destination as NSString).isAbsolutePath {
+                    destinationURL = URL(fileURLWithPath: destination, isDirectory: false)
+                } else {
+                    destinationURL = resolved.appendingPathComponent(destination, isDirectory: false)
+                }
+                var nextVisited = visitedSymlinks
+                nextVisited.insert(next.path)
+                guard let resolvedDestination = safelyResolvingPath(
+                    destinationURL,
+                    allowMissingSuffix: false,
+                    visitedSymlinks: nextVisited,
+                    symlinkDepth: symlinkDepth + 1
+                ) else { return nil }
+                resolved = resolvedDestination
+            } else if errno == ENOENT && allowMissingSuffix {
+                hasMissingSuffix = true
+                resolved = next
+            } else {
+                return nil
             }
         }
-        return resolved.standardizedFileURL
+        return resolved.standardized
     }
 
     private static func integer(_ value: Any?) -> Int? {
@@ -511,11 +666,14 @@ public struct ApplicationAssociationRuleStore: Sendable {
     private static func diagnostic(
         location: String,
         reason: ApplicationAssociationRuleDiagnosticReason,
+        scope: ApplicationAssociationRuleDiagnosticScope,
         detail: String
     ) -> ApplicationAssociationRuleDiagnostic {
         ApplicationAssociationRuleDiagnostic(
             location: location,
             reason: reason,
+            severity: scope == .document ? .fatal : .recoverable,
+            scope: scope,
             detail: detail
         )
     }

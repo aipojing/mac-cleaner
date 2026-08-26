@@ -56,7 +56,7 @@ public struct ApplicationAssociationApplicationRule: Codable, Sendable, Equatabl
     }
 }
 
-public enum ApplicationAssociationRuleDiagnosticReason: String, Sendable, Equatable {
+public enum ApplicationAssociationRuleDiagnosticReason: String, Codable, Sendable, Equatable {
     case invalidDocument
     case unsupportedVersion
     case unknownField
@@ -67,18 +67,36 @@ public enum ApplicationAssociationRuleDiagnosticReason: String, Sendable, Equata
     case missingRoot
 }
 
-public struct ApplicationAssociationRuleDiagnostic: Sendable, Equatable {
+public enum ApplicationAssociationRuleDiagnosticSeverity: String, Codable, Sendable {
+    case fatal
+    case recoverable
+}
+
+public enum ApplicationAssociationRuleDiagnosticScope: String, Codable, Sendable {
+    case document
+    case application
+    case path
+    case expansion
+}
+
+public struct ApplicationAssociationRuleDiagnostic: Codable, Sendable, Equatable {
     public let location: String
     public let reason: ApplicationAssociationRuleDiagnosticReason
+    public let severity: ApplicationAssociationRuleDiagnosticSeverity
+    public let scope: ApplicationAssociationRuleDiagnosticScope
     public let detail: String
 
     public init(
         location: String,
         reason: ApplicationAssociationRuleDiagnosticReason,
+        severity: ApplicationAssociationRuleDiagnosticSeverity,
+        scope: ApplicationAssociationRuleDiagnosticScope,
         detail: String
     ) {
         self.location = location
         self.reason = reason
+        self.severity = severity
+        self.scope = scope
         self.detail = detail
     }
 }

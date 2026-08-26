@@ -42,6 +42,61 @@ struct ApplicationAssociationRuleStoreTests {
         })
     }
 
+    @Test("诊断以稳定 severity 与 scope 区分文档致命和局部恢复")
+    func diagnosticsExposeStableSeverityAndScope() throws {
+        let fatal = makeStore(#"{"version":1,"applications":[],"unexpected":true}"#)
+            .diagnostics.single
+        #expect(fatal?.severity == .fatal)
+        #expect(fatal?.scope == .document)
+
+        let recoverable = makeStore(
+            """
+            {
+              "version": 1,
+              "applications": [
+                {
+                  "bundleIdentifier": "com.invalid.app",
+                  "aliases": [],
+                  "paths": [],
+                  "unexpected": true
+                },
+                {
+                  "bundleIdentifier": "com.acme.widget",
+                  "aliases": [],
+                  "paths": [
+                    {"root":"home","template":"bad","ownership":"exclusive"}
+                  ]
+                }
+              ]
+            }
+            """
+        )
+        #expect(recoverable.diagnostics.contains {
+            $0.severity == .recoverable && $0.scope == .application
+        })
+        #expect(recoverable.diagnostics.contains {
+            $0.severity == .recoverable && $0.scope == .path
+        })
+
+        var roots = makeRootMapping()
+        roots.removeValue(forKey: .caches)
+        let expansionStore = ApplicationAssociationRuleStore(
+            data: Data(document(paths: [
+                #"{"root":"caches","template":"future","ownership":"exclusive"}"#
+            ]).utf8),
+            rootURLs: roots
+        )
+        let expansion = expansionStore.resolve(for: makeApp()).diagnostics.single
+        #expect(expansion?.severity == .recoverable)
+        #expect(expansion?.scope == .expansion)
+
+        let encoded = try JSONEncoder().encode(fatal)
+        #expect(try JSONDecoder().decode(
+            ApplicationAssociationRuleDiagnostic.self,
+            from: encoded
+        ) == fatal)
+    }
+
     @Test("坏 application 不会丢弃其他合法 application")
     func rejectsOnlyApplicationContainingUnknownField() {
         let document = """
@@ -167,6 +222,61 @@ struct ApplicationAssociationRuleStoreTests {
         #expect(store.diagnostics.isEmpty)
     }
 
+    @Test("变量与字面量展开到同一路径但 ownership 冲突时整组拒绝")
+    func rejectsFinalPathConflictAcrossVariableAndLiteralRules() {
+        let store = makeStore(document(paths: [
+            #"{"root":"caches","template":"${appName}","ownership":"exclusive"}"#,
+            #"{"root":"caches","template":"Widget","ownership":"shared"}"#,
+        ]))
+
+        let result = store.resolve(for: makeApp())
+
+        #expect(result.paths.isEmpty)
+        #expect(result.diagnostics.single?.reason == .conflictingRule)
+        #expect(result.diagnostics.single?.location == "$.applications[0].paths[0]")
+        #expect(result.diagnostics.single?.severity == .recoverable)
+        #expect(result.diagnostics.single?.scope == .expansion)
+    }
+
+    @Test("不同 root 映射到同一最终路径但 ownership 冲突时整组拒绝")
+    func rejectsFinalPathConflictAcrossAliasedRoots() {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("association-root-alias-\(UUID().uuidString)", isDirectory: true)
+        var roots = makeRootMapping()
+        roots[.logs] = base.appendingPathComponent("Logs", isDirectory: true)
+        roots[.userDiagnosticReports] = base
+            .appendingPathComponent("Logs/DiagnosticReports", isDirectory: true)
+        let store = ApplicationAssociationRuleStore(
+            data: Data(document(paths: [
+                #"{"root":"logs","template":"DiagnosticReports/foo.crash","ownership":"exclusive"}"#,
+                #"{"root":"userDiagnosticReports","template":"foo.crash","ownership":"shared"}"#,
+            ]).utf8),
+            rootURLs: roots
+        )
+
+        let result = store.resolve(for: makeApp())
+
+        #expect(result.paths.isEmpty)
+        #expect(result.diagnostics.single?.reason == .conflictingRule)
+        #expect(result.diagnostics.single?.location == "$.applications[0].paths[0]")
+    }
+
+    @Test("相同 ownership 的最终路径重复项稳定去重")
+    func deduplicatesFinalPathWithMatchingOwnership() {
+        let store = makeStore(document(paths: [
+            #"{"root":"caches","template":"${appName}","ownership":"exclusive"}"#,
+            #"{"root":"caches","template":"Widget","ownership":"exclusive"}"#,
+        ]))
+
+        let first = store.resolve(for: makeApp())
+        let second = store.resolve(for: makeApp())
+
+        #expect(first.paths.count == 1)
+        #expect(first.paths == second.paths)
+        #expect(first.paths.single?.root == .caches)
+        #expect(first.diagnostics.isEmpty)
+    }
+
     @Test("变量中的路径分隔符和双点不会逃逸或扩大规则")
     func rejectsUnsafeVariableValues() {
         let store = makeStore(document(paths: [
@@ -180,6 +290,25 @@ struct ApplicationAssociationRuleStoreTests {
         #expect(result.paths.isEmpty)
         #expect(result.diagnostics.count == 2)
         #expect(result.diagnostics.allSatisfy { $0.reason == .unsafeExpansion })
+    }
+
+    @Test("反斜杠、percent、Unicode lookalike 与普通双点保留为单一合法文件名")
+    func allowsLiteralNonSeparatorCharactersInVariableValues() {
+        let roots = makeRootMapping()
+        let store = ApplicationAssociationRuleStore(
+            data: Data(document(paths: [
+                #"{"root":"caches","template":"${appName}","ownership":"exclusive"}"#
+            ]).utf8),
+            rootURLs: roots
+        )
+        let name = #"Widget\100%∕正式..版"#
+
+        let result = store.resolve(for: makeApp(name: name))
+
+        #expect(result.diagnostics.isEmpty)
+        #expect(result.paths.single?.path == roots[.caches]!
+            .appendingPathComponent(name, isDirectory: false)
+            .standardizedFileURL.path)
     }
 
     @Test("根内符号链接指向根外时拒绝展开")
@@ -211,6 +340,120 @@ struct ApplicationAssociationRuleStoreTests {
         #expect(result.diagnostics.single?.reason == .unsafeExpansion)
     }
 
+    @Test("根内 dangling symlink 指向根外不存在目标时保守拒绝")
+    func rejectsDanglingSymlinkToMissingOutsideTarget() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("association-dangling-outside-\(UUID().uuidString)", isDirectory: true)
+        let allowed = base.appendingPathComponent("allowed", isDirectory: true)
+        let missingOutside = base.appendingPathComponent("missing-outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: allowed, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: allowed.appendingPathComponent("link"),
+            withDestinationURL: missingOutside
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let result = resolve(
+            template: "link/private",
+            root: allowed
+        )
+
+        #expect(result.paths.isEmpty)
+        #expect(result.diagnostics.single?.reason == .unsafeExpansion)
+    }
+
+    @Test("根内 dangling symlink 指向根内不存在目标时保守拒绝")
+    func rejectsDanglingSymlinkToMissingInsideTarget() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("association-dangling-inside-\(UUID().uuidString)", isDirectory: true)
+        let allowed = base.appendingPathComponent("allowed", isDirectory: true)
+        let missingInside = allowed.appendingPathComponent("future", isDirectory: true)
+        try FileManager.default.createDirectory(at: allowed, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: allowed.appendingPathComponent("link"),
+            withDestinationURL: missingInside
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let result = resolve(
+            template: "link/private",
+            root: allowed
+        )
+
+        #expect(result.paths.isEmpty)
+        #expect(result.diagnostics.single?.reason == .unsafeExpansion)
+    }
+
+    @Test("根内相对与绝对 symlink 链可安全解析到根内")
+    func allowsResolvableSymlinkChainInsideRoot() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("association-symlink-chain-\(UUID().uuidString)", isDirectory: true)
+        let allowed = base.appendingPathComponent("allowed", isDirectory: true)
+        let real = allowed.appendingPathComponent("real", isDirectory: true)
+        let relativeLink = allowed.appendingPathComponent("relative-link")
+        let absoluteLink = allowed.appendingPathComponent("absolute-link")
+        try FileManager.default.createDirectory(at: real, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: relativeLink.path,
+            withDestinationPath: "real"
+        )
+        try FileManager.default.createSymbolicLink(
+            at: absoluteLink,
+            withDestinationURL: relativeLink
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let result = resolve(
+            template: "absolute-link/future.log",
+            root: allowed
+        )
+
+        #expect(result.diagnostics.isEmpty)
+        #expect(result.paths.single?.path == real.appendingPathComponent("future.log").path)
+    }
+
+    @Test("symlink cycle 无法解析时保守拒绝")
+    func rejectsSymlinkCycle() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("association-symlink-cycle-\(UUID().uuidString)", isDirectory: true)
+        let allowed = base.appendingPathComponent("allowed", isDirectory: true)
+        try FileManager.default.createDirectory(at: allowed, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: allowed.appendingPathComponent("first").path,
+            withDestinationPath: "second"
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: allowed.appendingPathComponent("second").path,
+            withDestinationPath: "first"
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let result = resolve(
+            template: "first/future.log",
+            root: allowed
+        )
+
+        #expect(result.paths.isEmpty)
+        #expect(result.diagnostics.single?.reason == .unsafeExpansion)
+    }
+
+    @Test("普通不存在 suffix 仍作为根内精确未来路径保留")
+    func allowsOrdinaryMissingSuffixInsideRoot() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("association-missing-suffix-\(UUID().uuidString)", isDirectory: true)
+        let allowed = base.appendingPathComponent("allowed", isDirectory: true)
+        try FileManager.default.createDirectory(at: allowed, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let result = resolve(
+            template: "future/child.log",
+            root: allowed
+        )
+
+        #expect(result.diagnostics.isEmpty)
+        #expect(result.paths.single?.path == allowed.appendingPathComponent("future/child.log").path)
+    }
+
     @Test("同 bundle ID 的不同安装实例按 catalog key 独立展开")
     func keepsDuplicateBundleInstallationsIndependent() {
         let store = makeStore(document(paths: [
@@ -225,6 +468,23 @@ struct ApplicationAssociationRuleStoreTests {
         #expect(firstResult.paths.single?.applicationKey == first.catalogKey)
         #expect(secondResult.paths.single?.applicationKey == second.catalogKey)
         #expect(firstResult.paths.single?.path != secondResult.paths.single?.path)
+    }
+
+    @Test("同一路径在两个安装实例中仍分别保留各自 catalog key")
+    func finalPathDeduplicationIsScopedToCatalogKey() {
+        let store = makeStore(document(paths: [
+            #"{"root":"caches","template":"Widget","ownership":"exclusive"}"#,
+            #"{"root":"caches","template":"${appName}","ownership":"exclusive"}"#,
+        ]))
+        let first = makeApp(path: "/Applications/Widget.app")
+        let second = makeApp(path: "/Applications/Beta/Widget.app")
+
+        let firstResult = store.resolve(for: first)
+        let secondResult = store.resolve(for: second)
+
+        #expect(firstResult.paths.single?.applicationKey == first.catalogKey)
+        #expect(secondResult.paths.single?.applicationKey == second.catalogKey)
+        #expect(firstResult.paths.single?.path == secondResult.paths.single?.path)
     }
 
     @Test("aliases 不会让其他 bundle ID 获得可删除路径")
@@ -256,6 +516,14 @@ struct ApplicationAssociationRuleStoreTests {
     func loadsBundledRules() {
         let store = ApplicationAssociationRuleStore(rootURLs: makeRootMapping())
         let bundleIdentifiers = Set(store.applications.map(\.bundleIdentifier))
+        let exactRules = Dictionary(uniqueKeysWithValues: store.applications.map { application in
+            (
+                application.bundleIdentifier,
+                application.paths.map {
+                    "\($0.root.rawValue)|\($0.template)|\($0.ownership.rawValue)"
+                }
+            )
+        })
 
         #expect(store.diagnostics.isEmpty)
         #expect(bundleIdentifiers == [
@@ -265,6 +533,35 @@ struct ApplicationAssociationRuleStoreTests {
             "com.microsoft.VSCode",
             "com.tencent.xinWeChat",
             "org.mozilla.firefox",
+        ])
+        #expect(exactRules == [
+            "com.google.Chrome": [
+                "applicationSupport|Google/Chrome|exclusive",
+                "preferences|${bundleID}.plist|exclusive",
+                "webKit|${bundleID}|exclusive",
+            ],
+            "org.mozilla.firefox": [
+                "applicationSupport|Firefox|exclusive",
+                "caches|Firefox|exclusive",
+                "preferences|${bundleID}.plist|exclusive",
+            ],
+            "com.microsoft.VSCode": [
+                "applicationSupport|Code|exclusive",
+                "caches|${bundleID}|exclusive",
+                "preferences|${bundleID}.plist|exclusive",
+                "httpStorages|${bundleID}|exclusive",
+            ],
+            "com.tencent.xinWeChat": [
+                "containers|${bundleID}|exclusive",
+                "groupContainers|5A4RE8SF68.com.tencent.xinWeChat|shared",
+            ],
+            "com.electron.lark": [
+                "preferences|${bundleID}.plist|exclusive",
+            ],
+            "5ZSL2CJU2T.com.dingtalk.mac": [
+                "containers|${bundleID}|exclusive",
+                "groupContainers|${bundleID}|shared",
+            ],
         ])
 
         let chrome = InstalledApp(
@@ -356,6 +653,21 @@ struct ApplicationAssociationRuleStoreTests {
         )
     }
 
+    private func resolve(
+        template: String,
+        root: URL
+    ) -> ApplicationAssociationResolution {
+        var roots = makeRootMapping()
+        roots[.caches] = root
+        let store = ApplicationAssociationRuleStore(
+            data: Data(document(paths: [
+                "{\"root\":\"caches\",\"template\":\(jsonString(template)),\"ownership\":\"exclusive\"}"
+            ]).utf8),
+            rootURLs: roots
+        )
+        return store.resolve(for: makeApp())
+    }
+
     private func jsonString(_ value: String) -> String {
         let data = try! JSONSerialization.data(withJSONObject: [value])
         let array = String(decoding: data, as: UTF8.self)
@@ -364,7 +676,10 @@ struct ApplicationAssociationRuleStoreTests {
 
     private func makeRootMapping() -> [ApplicationAssociationRoot: URL] {
         let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("mac-cleaner-association-tests", isDirectory: true)
+            .appendingPathComponent(
+                "mac-cleaner-association-tests-\(UUID().uuidString)",
+                isDirectory: true
+            )
         return Dictionary(uniqueKeysWithValues: ApplicationAssociationRoot.allCases.map {
             ($0, base.appendingPathComponent($0.rawValue, isDirectory: true))
         })
