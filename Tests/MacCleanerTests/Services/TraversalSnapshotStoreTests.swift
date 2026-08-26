@@ -195,6 +195,48 @@ struct TraversalSnapshotStoreTests {
         #expect(await builder.cancellationCount == 1)
     }
 
+    @Test func cancellingOneOfTwoSnapshotWaitersDoesNotCancelSharedBuild() async throws {
+        let root = "/tmp/shared-cancellation-root"
+        let child = root + "/child"
+        let builder = GatedTraversalSnapshotBuilder(
+            snapshot: TraversalSnapshot(
+                root: root,
+                directories: [
+                    child: DirectorySizeMeasurement(
+                        allocatedBytes: 8_192,
+                        entryCount: 1,
+                        completed: true
+                    )
+                ],
+                identities: [:],
+                visitedEntryCount: 1
+            )
+        )
+        let store = TraversalSnapshotStore(roots: [root], builder: builder)
+        let cancelledRequest = Task { try await store.measurement(at: child) }
+        let survivingRequest = Task { try await store.measurement(at: child) }
+        while await builder.buildCount == 0 {
+            await Task.yield()
+        }
+        try await Task.sleep(for: .milliseconds(20))
+
+        cancelledRequest.cancel()
+        try await Task.sleep(for: .milliseconds(20))
+        await builder.release()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelledRequest.value
+        }
+        let survivingMeasurement = try #require(try await survivingRequest.value)
+        let reusedMeasurement = try #require(try await store.measurement(at: child))
+
+        #expect(survivingMeasurement.allocatedBytes == 8_192)
+        #expect(survivingMeasurement.completed)
+        #expect(reusedMeasurement == survivingMeasurement)
+        #expect(await builder.buildCount == 1)
+        #expect(await builder.cancellationCount == 0)
+    }
+
     @Test func concurrentFallbackRequestsAreMergedByPath() async throws {
         let fallback = CountingDirectorySizeMeasurer(size: 4_096)
         let store = TraversalSnapshotStore(
@@ -237,6 +279,41 @@ struct TraversalSnapshotStoreTests {
             _ = try await request.value
         }
         #expect(await fallback.cancellationCount == 1)
+    }
+
+    @Test func cancellingOneOfTwoFallbackWaitersDoesNotReturnSharedCancellationAsZero() async throws {
+        let fallback = GatedDirectorySizeMeasurer(size: 16_384)
+        let store = TraversalSnapshotStore(
+            roots: [],
+            builder: CountingTraversalSnapshotBuilder(
+                snapshot: snapshot(root: "/tmp/unused", paths: [])
+            ),
+            fallback: fallback
+        )
+        let path = "/tmp/shared-fallback-cancellation/item"
+        let cancelledRequest = Task { try await store.measurement(at: path) }
+        let survivingRequest = Task { try await store.measurement(at: path) }
+        while await fallback.measurementCount == 0 {
+            await Task.yield()
+        }
+        try await Task.sleep(for: .milliseconds(20))
+
+        cancelledRequest.cancel()
+        try await Task.sleep(for: .milliseconds(20))
+        await fallback.release()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelledRequest.value
+        }
+        let survivingMeasurement = try #require(try await survivingRequest.value)
+        let reusedMeasurement = try #require(try await store.measurement(at: path))
+
+        #expect(survivingMeasurement.allocatedBytes == 16_384)
+        #expect(survivingMeasurement.completed)
+        #expect(reusedMeasurement.allocatedBytes == 16_384)
+        #expect(reusedMeasurement.completed)
+        #expect(await fallback.measurementCount == 2)
+        #expect(await fallback.cancellationCount == 0)
     }
 }
 
@@ -337,6 +414,34 @@ private actor CancellationAwareTraversalSnapshotBuilder: TraversalSnapshotBuildi
     }
 }
 
+private actor GatedTraversalSnapshotBuilder: TraversalSnapshotBuilding {
+    private let snapshot: TraversalSnapshot
+    private var released = false
+    private(set) var buildCount = 0
+    private(set) var cancellationCount = 0
+
+    init(snapshot: TraversalSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    func build(root: String) async throws -> TraversalSnapshot {
+        buildCount += 1
+        do {
+            while !released {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        } catch is CancellationError {
+            cancellationCount += 1
+            throw CancellationError()
+        }
+        return snapshot
+    }
+
+    func release() {
+        released = true
+    }
+}
+
 private actor CountingDirectorySizeMeasurer: DirectorySizeMeasuring {
     private let size: Int64
     private(set) var measurementCount = 0
@@ -364,6 +469,36 @@ private actor CancellationAwareDirectorySizeMeasurer: DirectorySizeMeasuring {
             cancellationCount += 1
         } catch {}
         return 0
+    }
+}
+
+private actor GatedDirectorySizeMeasurer: DirectorySizeMeasuring {
+    private let size: Int64
+    private var released = false
+    private(set) var measurementCount = 0
+    private(set) var cancellationCount = 0
+
+    init(size: Int64) {
+        self.size = size
+    }
+
+    func directorySizeAsync(at path: String) async -> Int64 {
+        measurementCount += 1
+        do {
+            while !released {
+                try await Task.sleep(for: .milliseconds(1))
+            }
+        } catch is CancellationError {
+            cancellationCount += 1
+            return 0
+        } catch {
+            return 0
+        }
+        return size
+    }
+
+    func release() {
+        released = true
     }
 }
 

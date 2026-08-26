@@ -10,6 +10,13 @@ public actor TraversalSnapshotStore {
     private struct BuildingSnapshot {
         let id: UUID
         let task: Task<TraversalSnapshot, Error>
+        var waiters: Set<UUID>
+    }
+
+    private struct SnapshotWaiter {
+        let buildingID: UUID
+        let waiterID: UUID
+        let task: Task<TraversalSnapshot, Error>
     }
 
     private enum RootState {
@@ -19,6 +26,13 @@ public actor TraversalSnapshotStore {
 
     private struct FallbackRequest {
         let id: UUID
+        let task: Task<Int64, Never>
+        var waiters: Set<UUID>
+    }
+
+    private struct FallbackWaiter {
+        let requestID: UUID
+        let waiterID: UUID
         let task: Task<Int64, Never>
     }
 
@@ -67,60 +81,139 @@ public actor TraversalSnapshotStore {
             return snapshot
         }
 
+        let waiterID = UUID()
         let building: BuildingSnapshot
-        if case .building(let existing) = rootStates[root] {
+        if case .building(var existing) = rootStates[root] {
+            existing.waiters.insert(waiterID)
+            rootStates[root] = .building(existing)
             building = existing
         } else {
             let id = UUID()
             let builder = self.builder
             let task = Task { try await builder.build(root: root) }
-            building = BuildingSnapshot(id: id, task: task)
+            building = BuildingSnapshot(id: id, task: task, waiters: [waiterID])
             rootStates[root] = .building(building)
         }
+        let waiter = SnapshotWaiter(
+            buildingID: building.id,
+            waiterID: waiterID,
+            task: building.task
+        )
 
         do {
             let snapshot = try await withTaskCancellationHandler {
-                try await building.task.value
+                try await waiter.task.value
             } onCancel: {
-                building.task.cancel()
+                Task {
+                    await self.cancelSnapshotWaiter(waiter, root: root)
+                }
             }
-            if case .building(let current) = rootStates[root], current.id == building.id {
-                rootStates[root] = .ready(snapshot)
-            }
+            try Task.checkCancellation()
+            finishSnapshotWaiter(waiter, root: root, snapshot: snapshot)
             return snapshot
         } catch {
-            if case .building(let current) = rootStates[root], current.id == building.id {
+            let callerWasCancelled = Task.isCancelled
+            if callerWasCancelled {
+                cancelSnapshotWaiter(waiter, root: root)
+            } else if case .building(let current) = rootStates[root],
+                      current.id == waiter.buildingID {
                 rootStates[root] = nil
+            }
+            if callerWasCancelled {
+                throw CancellationError()
             }
             throw error
         }
     }
 
+    private func cancelSnapshotWaiter(_ waiter: SnapshotWaiter, root: String) {
+        guard case .building(var current) = rootStates[root],
+              current.id == waiter.buildingID,
+              current.waiters.remove(waiter.waiterID) != nil else {
+            return
+        }
+        if current.waiters.isEmpty {
+            current.task.cancel()
+            rootStates[root] = nil
+        } else {
+            rootStates[root] = .building(current)
+        }
+    }
+
+    private func finishSnapshotWaiter(
+        _ waiter: SnapshotWaiter,
+        root: String,
+        snapshot: TraversalSnapshot
+    ) {
+        guard case .building(var current) = rootStates[root],
+              current.id == waiter.buildingID,
+              current.waiters.remove(waiter.waiterID) != nil else {
+            return
+        }
+        rootStates[root] = .ready(snapshot)
+    }
+
     private func fallbackMeasurement(at path: String) async throws -> DirectorySizeMeasurement {
+        let waiterID = UUID()
         let request: FallbackRequest
-        if let existing = fallbackRequests[path] {
+        if var existing = fallbackRequests[path] {
+            existing.waiters.insert(waiterID)
+            fallbackRequests[path] = existing
             request = existing
         } else {
             let id = UUID()
             let fallback = self.fallback
             let task = Task { await fallback.directorySizeAsync(at: path) }
-            request = FallbackRequest(id: id, task: task)
+            request = FallbackRequest(id: id, task: task, waiters: [waiterID])
             fallbackRequests[path] = request
         }
-
-        let size = await withTaskCancellationHandler {
-            await request.task.value
-        } onCancel: {
-            request.task.cancel()
-        }
-        if fallbackRequests[path]?.id == request.id {
-            fallbackRequests[path] = nil
-        }
-        try Task.checkCancellation()
-        return DirectorySizeMeasurement(
-            allocatedBytes: size,
-            entryCount: 0,
-            completed: true
+        let waiter = FallbackWaiter(
+            requestID: request.id,
+            waiterID: waiterID,
+            task: request.task
         )
+
+        do {
+            let size = await withTaskCancellationHandler {
+                await waiter.task.value
+            } onCancel: {
+                Task {
+                    await self.cancelFallbackWaiter(waiter, path: path)
+                }
+            }
+            try Task.checkCancellation()
+            finishFallbackWaiter(waiter, path: path)
+            return DirectorySizeMeasurement(
+                allocatedBytes: size,
+                entryCount: 0,
+                completed: true
+            )
+        } catch {
+            cancelFallbackWaiter(waiter, path: path)
+            throw CancellationError()
+        }
+    }
+
+    private func cancelFallbackWaiter(_ waiter: FallbackWaiter, path: String) {
+        guard var current = fallbackRequests[path],
+              current.id == waiter.requestID,
+              current.waiters.remove(waiter.waiterID) != nil else {
+            return
+        }
+        if current.waiters.isEmpty {
+            current.task.cancel()
+            fallbackRequests[path] = nil
+        } else {
+            fallbackRequests[path] = current
+        }
+    }
+
+    private func finishFallbackWaiter(_ waiter: FallbackWaiter, path: String) {
+        guard var current = fallbackRequests[path],
+              current.id == waiter.requestID,
+              current.waiters.remove(waiter.waiterID) != nil else {
+            return
+        }
+        fallbackRequests[path] = current.waiters.isEmpty ? nil : current
     }
 }
