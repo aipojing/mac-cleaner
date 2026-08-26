@@ -41,6 +41,22 @@ public struct ResidualEvidence: Sendable, Equatable, Hashable, Codable {
     }
 }
 
+public enum ResidualOwnershipPresentation: Sendable, Equatable {
+    case exclusive
+    case shared
+    case heuristic
+    case unknown
+
+    public var label: String {
+        switch self {
+        case .exclusive: "专属关联"
+        case .shared: "多个应用共享"
+        case .heuristic: "名称推测"
+        case .unknown: "归属未知"
+        }
+    }
+}
+
 public struct ResidualItem: Identifiable, Sendable {
     public let id: UUID
     public let path: String
@@ -54,6 +70,31 @@ public struct ResidualItem: Identifiable, Sendable {
 
     public var canBulkSelect: Bool {
         ownership == .exclusive && fileIdentity != nil
+    }
+
+    /// 逐项勾选代表用户已明确确认，因此不限制归属置信度；文件身份仍是删除硬门槛。
+    public var canSelectIndividually: Bool {
+        fileIdentity != nil
+    }
+
+    public var ownershipPresentation: ResidualOwnershipPresentation {
+        switch ownership {
+        case .exclusive: .exclusive
+        case .shared: .shared
+        case .heuristic: .heuristic
+        case .unknown: .unknown
+        }
+    }
+
+    public var evidenceSummary: String? {
+        let parts = evidence.compactMap { evidence -> String? in
+            let code = evidence.code.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail = evidence.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            if detail.isEmpty { return code.isEmpty ? nil : code }
+            if code.isEmpty { return detail }
+            return "\(detail)（\(code)）"
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     /// 兼容旧测试与调用方。新生产构造点应使用完整初始化器显式声明归属。

@@ -142,8 +142,8 @@ struct AppUninstallerServiceTests {
         #expect(FileManager.default.fileExists(atPath: residualPath))
     }
 
-    @Test("非 exclusive 残留即使身份匹配也不进入废纸篓")
-    func nonExclusiveResidualRefused() async throws {
+    @Test("用户显式传入且身份匹配的非 exclusive 残留可进入废纸篓")
+    func explicitlySelectedNonExclusiveResidualIsAccepted() async throws {
         let temporary = URL(fileURLWithPath: makeTempDir(), isDirectory: true)
         defer { try? FileManager.default.removeItem(at: temporary) }
         let home = temporary.appendingPathComponent("Home", isDirectory: true)
@@ -151,6 +151,14 @@ struct AppUninstallerServiceTests {
         let caches = home.appendingPathComponent("Library/Caches", isDirectory: true)
         try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let app = InstalledApp(
+            name: "Missing",
+            bundleID: "com.example.missing",
+            version: "1.0",
+            path: applications.appendingPathComponent("Missing.app").path,
+            bundleSize: 1,
+            fileIdentity: nil
+        )
         let residualURL = caches.appendingPathComponent("com.example.shared")
         try Data(repeating: 0x1, count: 32).write(to: residualURL)
         let identity = try POSIXFileIdentityProvider().identity(at: residualURL.path)
@@ -160,16 +168,8 @@ struct AppUninstallerServiceTests {
             size: 32,
             fileIdentity: identity,
             ownership: .heuristic,
-            associatedApplicationKeys: [],
+            associatedApplicationKeys: [app.catalogKey],
             evidence: []
-        )
-        let app = InstalledApp(
-            name: "Missing",
-            bundleID: "com.example.missing",
-            version: "1.0",
-            path: applications.appendingPathComponent("Missing.app").path,
-            bundleSize: 1,
-            fileIdentity: nil
         )
         let service = makeDeletionTestService(
             applicationsRoot: applications.path,
@@ -178,9 +178,73 @@ struct AppUninstallerServiceTests {
 
         let report = await service.uninstall(app: app, residualItems: [residual])
 
+        #expect(report.residualsRemoved == 1)
+        #expect(report.failures == 1, "应用本体身份缺失仍应单独失败")
+        #expect(!FileManager.default.fileExists(atPath: residualURL.path))
+    }
+
+    @Test("关联 key 为空或属于其他应用的残留必须拒绝")
+    func mismatchedOrEmptyResidualAssociationIsRefused() async throws {
+        let temporary = URL(fileURLWithPath: makeTempDir(), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let home = temporary.appendingPathComponent("Home", isDirectory: true)
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let caches = home.appendingPathComponent("Library/Caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let app = InstalledApp(
+            name: "Target",
+            bundleID: "com.example.target",
+            version: "1.0",
+            path: applications.appendingPathComponent("Target.app").path,
+            bundleSize: 1,
+            fileIdentity: nil
+        )
+        let other = InstalledApp(
+            name: "Other",
+            bundleID: "com.example.other",
+            version: "1.0",
+            path: applications.appendingPathComponent("Other.app").path,
+            bundleSize: 1,
+            fileIdentity: nil
+        )
+        let emptyURL = caches.appendingPathComponent("empty-association")
+        let mismatchURL = caches.appendingPathComponent("mismatched-association")
+        try Data(repeating: 0x1, count: 8).write(to: emptyURL)
+        try Data(repeating: 0x2, count: 8).write(to: mismatchURL)
+        let identityProvider = POSIXFileIdentityProvider()
+        let empty = ResidualItem(
+            path: emptyURL.path,
+            name: emptyURL.lastPathComponent,
+            size: 8,
+            fileIdentity: try identityProvider.identity(at: emptyURL.path),
+            ownership: .unknown,
+            associatedApplicationKeys: [],
+            evidence: []
+        )
+        let mismatch = ResidualItem(
+            path: mismatchURL.path,
+            name: mismatchURL.lastPathComponent,
+            size: 8,
+            fileIdentity: try identityProvider.identity(at: mismatchURL.path),
+            ownership: .heuristic,
+            associatedApplicationKeys: [other.catalogKey],
+            evidence: []
+        )
+        let service = makeDeletionTestService(
+            applicationsRoot: applications.path,
+            home: home.path
+        )
+
+        let report = await service.uninstall(
+            app: app,
+            residualItems: [empty, mismatch]
+        )
+
         #expect(report.residualsRemoved == 0)
-        #expect(report.failures == 2)
-        #expect(FileManager.default.fileExists(atPath: residualURL.path))
+        #expect(report.failures == 3, "应用本体和两个错误关联残留都应拒绝")
+        #expect(FileManager.default.fileExists(atPath: emptyURL.path))
+        #expect(FileManager.default.fileExists(atPath: mismatchURL.path))
     }
 }
 

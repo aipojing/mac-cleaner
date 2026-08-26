@@ -416,7 +416,8 @@ public actor AppUninstallerService {
 
         let residualGuard = makeGuard(for: residualPolicy)
         for item in residualItems {
-            guard item.canBulkSelect,
+            guard item.canSelectIndividually,
+                  item.associatedApplicationKeys.contains(app.catalogKey),
                   let validated = try? residualGuard.validatedTarget(
                       path: item.path,
                       expectedIdentity: item.fileIdentity

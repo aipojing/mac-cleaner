@@ -1,146 +1,208 @@
 import Foundation
-import Testing
 import MacCleanerCore
+import Testing
 @testable import DevClean
 
-/// 内存卸载服务：返回固定残留，不触碰真实文件系统。
-private struct StubAppUninstalling: AppUninstalling {
-    let residuals: AppResidualFiles
+private actor ImmediateSnapshotService: AppUninstalling {
+    let snapshot: ApplicationScanSnapshot
+    private(set) var scanCallCount = 0
+    private(set) var findResidualsCallCount = 0
 
-    func scanApplications(
-        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
-    ) async -> ApplicationScanSnapshot {
-        let catalog = InstalledApplicationCatalog(applications: [])
-        let snapshot = ResidualDiscoverySnapshot(
-            residualsByApplicationKey: [:],
-            rootSignatures: [:],
-            catalogGeneration: catalog.generation,
-            scannedAt: .now,
-            enumerationMetrics: ResidualDiscoveryEnumerationMetrics(
-                rootEnumerationCounts: [:],
-                vendorEnumerationCounts: [:],
-                launchPlistParseCount: 0,
-                candidateAssociationCount: 0,
-                plannedTraversalRootCount: 0
-            ),
-            candidateFacts: [],
-            diagnostics: []
-        )
-        return ApplicationScanSnapshot(
+    init(apps: [InstalledApp], residualsByKey: [ApplicationCatalogKey: AppResidualFiles]) {
+        let catalog = InstalledApplicationCatalog(applications: apps)
+        snapshot = ApplicationScanSnapshot(
             catalog: catalog,
-            residuals: snapshot,
+            residuals: ResidualDiscoverySnapshot(
+                residualsByApplicationKey: residualsByKey,
+                rootSignatures: [:],
+                catalogGeneration: catalog.generation,
+                scannedAt: .now,
+                enumerationMetrics: ResidualDiscoveryEnumerationMetrics(
+                    rootEnumerationCounts: [:],
+                    vendorEnumerationCounts: [:],
+                    launchPlistParseCount: 0,
+                    candidateAssociationCount: 0,
+                    plannedTraversalRootCount: 0
+                ),
+                candidateFacts: [],
+                diagnostics: []
+            ),
             startedAt: .now,
             completedAt: .now
         )
     }
-    func findResiduals(for app: InstalledApp) async -> AppResidualFiles { residuals }
+
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        scanCallCount += 1
+        snapshot.catalog.applications.forEach { onEvent?(.discovered($0)) }
+        let total = snapshot.catalog.applications.count
+        onEvent?(.associationProgress(completed: total, total: total))
+        return snapshot
+    }
+
+    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        findResidualsCallCount += 1
+        return snapshot.residuals.residuals(for: app.catalogKey)
+    }
+
     func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
         UninstallReport(
-            appName: app.name, appRemoved: false,
-            residualsRemoved: 0, failures: 0, bytesMovedToTrash: 0
+            appName: app.name,
+            appRemoved: false,
+            residualsRemoved: 0,
+            failures: 1,
+            bytesMovedToTrash: 0
         )
     }
+}
+
+private actor CompletionGate {
+    private var count = 0
+    private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func record(_ event: AppUninstallerScanStateEvent) {
+        guard case .completed = event else { return }
+        count += 1
+        let ready = waiters.filter { count >= $0.0 }
+        waiters.removeAll { count >= $0.0 }
+        ready.forEach { $0.1.resume() }
+    }
+
+    func wait(for expected: Int = 1) async {
+        guard count < expected else { return }
+        await withCheckedContinuation { waiters.append((expected, $0)) }
+    }
+}
+
+private func selectionApp(name: String = "Demo", bundleID: String = "com.example.demo") -> InstalledApp {
+    InstalledApp(
+        name: name,
+        bundleID: bundleID,
+        version: "1.0",
+        path: "/Applications/\(name).app",
+        bundleSize: 100,
+        fileIdentity: nil
+    )
+}
+
+private func selectionItem(
+    path: String,
+    ownership: ResidualOwnership,
+    identity: FileIdentity?
+) -> ResidualItem {
+    ResidualItem(
+        path: path,
+        name: (path as NSString).lastPathComponent,
+        size: 10,
+        fileIdentity: identity,
+        ownership: ownership,
+        associatedApplicationKeys: [],
+        evidence: [ResidualEvidence(code: "test", detail: "测试依据")]
+    )
 }
 
 @MainActor
 @Suite("App uninstaller selection")
 struct AppUninstallerSelectionTests {
-    @Test("残留扫描完成后默认不选中任何项")
-    func residualsNotSelectedByDefault() async {
+    @Test("快照详情默认不选中，列表总计直接取 O(1) summary")
+    func snapshotDetailsAreUnselectedAndTotalIsAvailable() async {
+        let app = selectionApp()
         let identity = FileIdentity(device: 1, inode: 2, kind: .regularFile)
-        let service = StubAppUninstalling(
-            residuals: AppResidualFiles(groups: [
-                ResidualGroup(id: "prefs", label: "Preferences", items: [
-                    ResidualItem(path: "/tmp/a.plist", name: "a.plist", size: 10, fileIdentity: identity),
-                    ResidualItem(path: "/tmp/b.plist", name: "b.plist", size: 20, fileIdentity: identity),
-                ]),
-            ])
+        let secondIdentity = FileIdentity(device: 1, inode: 3, kind: .regularFile)
+        let residuals = AppResidualFiles(groups: [
+            ResidualGroup(id: "prefs", label: "Preferences", items: [
+                selectionItem(path: "/tmp/a.plist", ownership: .exclusive, identity: identity),
+                selectionItem(path: "/tmp/b.plist", ownership: .shared, identity: secondIdentity),
+            ]),
+        ])
+        let service = ImmediateSnapshotService(
+            apps: [app],
+            residualsByKey: [app.catalogKey: residuals]
         )
-        let viewModel = AppUninstallerViewModel(service: service)
-        let app = InstalledApp(
-            name: "Demo", bundleID: "com.example.demo", version: "1.0",
-            path: "/Applications/Demo.app", bundleSize: 100, fileIdentity: nil
-        )
+        let (viewModel, gate) = makeViewModel(service: service)
 
+        viewModel.loadApps()
+        await gate.wait()
         await viewModel.selectAppForTesting(app)
 
         #expect(viewModel.residuals?.totalItemCount == 2)
-        #expect(viewModel.selectedResidualPaths.isEmpty, "残留必须默认不选中，等待用户显式勾选")
-    }
-
-    @Test("已发现残留后，应用列表总计包含应用本体和残留")
-    func appListTotalIncludesBundleAndResiduals() async {
-        let identity = FileIdentity(device: 1, inode: 2, kind: .regularFile)
-        let service = StubAppUninstalling(
-            residuals: AppResidualFiles(groups: [
-                ResidualGroup(id: "cache", label: "Caches", items: [
-                    ResidualItem(path: "/tmp/cache", name: "cache", size: 30, fileIdentity: identity),
-                ]),
-            ])
-        )
-        let viewModel = AppUninstallerViewModel(service: service)
-        let app = InstalledApp(
-            name: "Demo", bundleID: "com.example.demo", version: "1.0",
-            path: "/Applications/Demo.app", bundleSize: 100, fileIdentity: nil
-        )
-
-        await viewModel.selectAppForTesting(app)
-
-        #expect(viewModel.displaySize(for: app) == 130)
+        #expect(viewModel.selectedResidualPaths.isEmpty)
+        #expect(viewModel.displaySize(for: app) == 120)
         #expect(viewModel.hasScannedResidualTotal(for: app))
+        #expect(await service.findResidualsCallCount == 0)
     }
 
-    @Test("全选和逐项选择都只接受 canBulkSelect 残留")
-    func selectAllResidualsOnlySelectsSafeItems() async throws {
-        let identity = FileIdentity(device: 1, inode: 2, kind: .regularFile)
-        let app = InstalledApp(
-            name: "Demo", bundleID: "com.example.demo", version: "1.0",
-            path: "/Applications/Demo.app", bundleSize: 100, fileIdentity: nil
+    @Test("全选只选专属项，逐项可选所有有身份的归属类型")
+    func bulkAndIndividualSelectionUseDifferentPolicies() async throws {
+        let app = selectionApp()
+        let identity = FileIdentity(device: 1, inode: 3, kind: .regularFile)
+        let exclusive = selectionItem(path: "/tmp/exclusive", ownership: .exclusive, identity: identity)
+        let shared = selectionItem(path: "/tmp/shared", ownership: .shared, identity: identity)
+        let heuristic = selectionItem(path: "/tmp/heuristic", ownership: .heuristic, identity: identity)
+        let unknown = selectionItem(path: "/tmp/unknown", ownership: .unknown, identity: identity)
+        let unverifiable = selectionItem(path: "/tmp/unverifiable", ownership: .exclusive, identity: nil)
+        let residuals = AppResidualFiles(groups: [
+            ResidualGroup(
+                id: "mixed",
+                label: "Mixed",
+                items: [exclusive, shared, heuristic, unknown, unverifiable]
+            ),
+        ])
+        let service = ImmediateSnapshotService(
+            apps: [app],
+            residualsByKey: [app.catalogKey: residuals]
         )
-        let service = StubAppUninstalling(
-            residuals: AppResidualFiles(groups: [
-                ResidualGroup(id: "mixed", label: "Mixed", items: [
-                    ResidualItem(
-                        path: "/tmp/safe-a", name: "safe-a", size: 10,
-                        fileIdentity: identity, ownership: .exclusive,
-                        associatedApplicationKeys: [app.catalogKey], evidence: []
-                    ),
-                    ResidualItem(
-                        path: "/tmp/unverifiable", name: "unverifiable", size: 20,
-                        fileIdentity: nil, ownership: .exclusive,
-                        associatedApplicationKeys: [app.catalogKey], evidence: []
-                    ),
-                    ResidualItem(
-                        path: "/tmp/heuristic", name: "heuristic", size: 25,
-                        fileIdentity: identity, ownership: .heuristic,
-                        associatedApplicationKeys: [app.catalogKey], evidence: []
-                    ),
-                    ResidualItem(
-                        path: "/tmp/safe-b", name: "safe-b", size: 30,
-                        fileIdentity: identity, ownership: .exclusive,
-                        associatedApplicationKeys: [app.catalogKey], evidence: []
-                    ),
-                ]),
-            ])
-        )
-        let viewModel = AppUninstallerViewModel(service: service)
-
-        await viewModel.selectAppForTesting(app)
+        let (viewModel, gate) = makeViewModel(service: service)
+        viewModel.loadApps()
+        await gate.wait()
+        viewModel.selectApp(app)
 
         viewModel.toggleSelectAllResiduals()
-        #expect(viewModel.selectedResidualPaths == ["/tmp/safe-a", "/tmp/safe-b"])
-        #expect(viewModel.selectedResidualSize == 40)
+        #expect(viewModel.selectedResidualPaths == [exclusive.path])
         #expect(viewModel.areAllSelectableResidualsSelected)
 
-        let heuristic = try #require(
-            viewModel.residuals?.groups.first?.items.first { $0.path == "/tmp/heuristic" }
-        )
-        #expect(!viewModel.canSelect(heuristic))
-        viewModel.toggleResidual(heuristic)
-        #expect(!viewModel.selectedResidualPaths.contains("/tmp/heuristic"))
+        for item in [shared, heuristic, unknown] {
+            #expect(viewModel.canSelect(item))
+            viewModel.toggleResidual(item)
+            #expect(viewModel.selectedResidualPaths.contains(item.path))
+        }
+        #expect(!viewModel.canSelect(unverifiable))
+        viewModel.toggleResidual(unverifiable)
+        #expect(!viewModel.selectedResidualPaths.contains(unverifiable.path))
 
         viewModel.toggleSelectAllResiduals()
+        #expect(!viewModel.selectedResidualPaths.contains(exclusive.path))
+        #expect(viewModel.selectedResidualPaths == [shared.path, heuristic.path, unknown.path])
+    }
+
+    @Test("搜索只过滤内存 catalog 且不改变当前选择")
+    func searchFiltersMemoryWithoutChangingSelection() async {
+        let selected = selectionApp(name: "Visual Studio Code", bundleID: "com.microsoft.VSCode")
+        let other = selectionApp(name: "Xcode", bundleID: "com.apple.dt.Xcode")
+        let service = ImmediateSnapshotService(apps: [selected, other], residualsByKey: [:])
+        let (viewModel, gate) = makeViewModel(service: service)
+        viewModel.loadApps()
+        await gate.wait()
+        viewModel.selectApp(selected)
+
+        viewModel.searchText = "  VÍSUAL  "
+
+        #expect(viewModel.filteredApps.map(\.catalogKey) == [selected.catalogKey])
+        #expect(viewModel.selectedApp?.catalogKey == selected.catalogKey)
         #expect(viewModel.selectedResidualPaths.isEmpty)
-        #expect(!viewModel.areAllSelectableResidualsSelected)
+        #expect(await service.scanCallCount == 1)
+        #expect(await service.findResidualsCallCount == 0)
+    }
+
+    private func makeViewModel(
+        service: ImmediateSnapshotService
+    ) -> (AppUninstallerViewModel, CompletionGate) {
+        let gate = CompletionGate()
+        let viewModel = AppUninstallerViewModel(service: service) { event in
+            await gate.record(event)
+        }
+        return (viewModel, gate)
     }
 }

@@ -12,7 +12,7 @@ struct AppUninstallerView: View {
         VStack(spacing: 0) {
             topBar
             Divider()
-            if viewModel.phase == .loadingApps {
+            if viewModel.phase == .loadingApps && viewModel.apps.isEmpty {
                 loadingState
             } else {
                 HStack(spacing: 0) {
@@ -23,7 +23,7 @@ struct AppUninstallerView: View {
             }
         }
         .onAppear { viewModel.loadApps() }
-        .onDisappear { viewModel.stopBackgroundResidualPrefetch() }
+        .onDisappear { viewModel.cancelInFlightScan() }
         .alert("卸载完成", isPresented: .init(
             get: { viewModel.report != nil },
             set: { if !$0 { viewModel.report = nil } }
@@ -86,8 +86,8 @@ struct AppUninstallerView: View {
 
             Divider()
 
-            if viewModel.isPrefetchingResidualTotals {
-                Text("正在后台补全关联文件 \(viewModel.residualPrefetchCompleted)/\(viewModel.residualPrefetchTotal)")
+            if let progressText = viewModel.associationProgressText {
+                Text(progressText)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -164,20 +164,23 @@ struct AppUninstallerView: View {
                     appDetailHeader(app)
                     Divider()
 
-                    if viewModel.phase == .scanningResiduals {
+                    if let residuals = viewModel.residuals {
+                        residualsList(residuals)
+                        Divider()
+                        uninstallBar(app)
+                    } else if viewModel.phase == .loadingApps {
                         VStack(spacing: 14) {
                             Spacer()
                             ProgressView()
                                 .controlSize(.large)
-                            Text("正在扫描残留文件…")
+                            Text("正在扫描应用关联资源…")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
+                            Text("完成后会自动显示这个应用的关联文件")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
                             Spacer()
                         }
-                    } else if let residuals = viewModel.residuals {
-                        residualsList(residuals)
-                        Divider()
-                        uninstallBar(app)
                     }
                 }
             } else {
@@ -277,10 +280,28 @@ struct AppUninstallerView: View {
             .disabled(!selectable)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(item.name).fontWeight(.medium).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(item.name).fontWeight(.medium).lineLimit(1)
+                    Text(item.ownershipPresentation.label)
+                        .font(.caption2)
+                        .foregroundStyle(ownershipColor(item.ownershipPresentation))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            ownershipColor(item.ownershipPresentation).opacity(0.12),
+                            in: Capsule()
+                        )
+                }
                 Text(shortPath(item.path))
                     .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
-                if !selectable {
+                if let evidence = item.evidenceSummary {
+                    Text(evidence)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .help(evidence)
+                }
+                if item.fileIdentity == nil {
                     Text("无法验证文件身份，已跳过")
                         .font(.caption2).foregroundStyle(.orange)
                 }
@@ -327,6 +348,15 @@ struct AppUninstallerView: View {
         let home = DiskScanner.homeDirectory
         if path.hasPrefix(home) { return "~" + path.dropFirst(home.count) }
         return path
+    }
+
+    private func ownershipColor(_ presentation: ResidualOwnershipPresentation) -> Color {
+        switch presentation {
+        case .exclusive: .green
+        case .shared: .orange
+        case .heuristic: .yellow
+        case .unknown: .gray
+        }
     }
 
     private func appListSizeText(for app: InstalledApp) -> String {
