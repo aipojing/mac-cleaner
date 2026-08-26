@@ -42,7 +42,6 @@ public actor AppUninstallerService {
     }
 
     private struct CompletedScan {
-        let id: UUID
         let snapshot: ApplicationScanSnapshot
     }
 
@@ -59,6 +58,7 @@ public actor AppUninstallerService {
     private let home: String
     private let configuredApplicationRoots: [String]
     private let identityProvider: any FileIdentityProviding
+    private let finishWaiterHook: (@Sendable (UUID) async -> Void)?
     private var epoch = UUID()
     /// 仅供当前 service 会话中的 `findResiduals` 做纯内存查询。
     /// 显式 `scanApplications` 必须重新进入 composite build，让两个底层 store
@@ -90,6 +90,7 @@ public actor AppUninstallerService {
         self.home = homeDirectory
         self.configuredApplicationRoots = applicationRoots.map(identityProvider.resolvedPath)
         self.identityProvider = identityProvider
+        self.finishWaiterHook = nil
     }
 
     /// 测试/package 内注入 seam。生产公开初始化器始终固定为系统级和当前用户级
@@ -99,7 +100,8 @@ public actor AppUninstallerService {
         residualSnapshotStore: ResidualDiscoverySnapshotStore,
         configuredApplicationRoots: [String],
         identityProvider: any FileIdentityProviding,
-        homeDirectory: String
+        homeDirectory: String,
+        finishWaiterHook: (@Sendable (UUID) async -> Void)? = nil
     ) {
         self.catalogStore = catalogStore
         self.residualSnapshotStore = residualSnapshotStore
@@ -108,6 +110,7 @@ public actor AppUninstallerService {
             identityProvider.resolvedPath
         )
         self.identityProvider = identityProvider
+        self.finishWaiterHook = finishWaiterHook
     }
 
     deinit {
@@ -298,16 +301,14 @@ public actor AppUninstallerService {
         defer { removeListener(listenerID, buildID: buildID) }
         do {
             let snapshot = try await Self.waitForSharedBuild(task)
+            if let finishWaiterHook {
+                await finishWaiterHook(buildID)
+            }
             try Task.checkCancellation()
             guard epoch == scanEpoch else { throw CancellationError() }
             let isCurrentBuild = building?.id == buildID
-            let isCommittedBuild = latest?.id == buildID
-            guard isCurrentBuild || isCommittedBuild else {
-                throw CancellationError()
-            }
             if isCurrentBuild {
                 latest = CompletedScan(
-                    id: buildID,
                     snapshot: snapshot
                 )
                 building = nil

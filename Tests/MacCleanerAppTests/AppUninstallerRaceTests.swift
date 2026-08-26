@@ -253,6 +253,145 @@ private actor StatefulUninstalling: AppUninstalling {
     }
 }
 
+private actor GenerationalResidualAppUninstalling: AppUninstalling {
+    private let selectedApp: InstalledApp
+    private let survivingApp: InstalledApp
+    private let selectedResiduals: AppResidualFiles
+    private let reportToReturn: UninstallReport
+    private var currentApps: [InstalledApp]
+    private var survivorRequests: [Int: CheckedContinuation<AppResidualFiles, Never>] = [:]
+    private var survivorRequestWaiters: [
+        (count: Int, continuation: CheckedContinuation<Void, Never>)
+    ] = []
+    private(set) var survivorRequestCount = 0
+    private(set) var scanCallCount = 0
+
+    init(
+        selectedApp: InstalledApp,
+        survivingApp: InstalledApp,
+        selectedResiduals: AppResidualFiles,
+        report: UninstallReport
+    ) {
+        self.selectedApp = selectedApp
+        self.survivingApp = survivingApp
+        self.selectedResiduals = selectedResiduals
+        self.reportToReturn = report
+        self.currentApps = [selectedApp, survivingApp]
+    }
+
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        scanCallCount += 1
+        return makeSnapshot(apps: currentApps)
+    }
+
+    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        guard app.catalogKey == survivingApp.catalogKey else {
+            return selectedResiduals
+        }
+
+        survivorRequestCount += 1
+        let requestNumber = survivorRequestCount
+        let ready = survivorRequestWaiters.filter { requestNumber >= $0.count }
+        survivorRequestWaiters.removeAll { requestNumber >= $0.count }
+        ready.forEach { $0.continuation.resume() }
+        return await withCheckedContinuation { continuation in
+            survivorRequests[requestNumber] = continuation
+        }
+    }
+
+    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+        if reportToReturn.appRemoved || reportToReturn.residualsRemoved > 0 {
+            currentApps = [survivingApp]
+        }
+        return reportToReturn
+    }
+
+    func waitUntilSurvivorRequestCount(_ count: Int) async {
+        guard survivorRequestCount < count else { return }
+        await withCheckedContinuation { continuation in
+            survivorRequestWaiters.append((count, continuation))
+        }
+    }
+
+    func releaseSurvivorRequest(_ requestNumber: Int, with residuals: AppResidualFiles) {
+        survivorRequests.removeValue(forKey: requestNumber)?.resume(returning: residuals)
+    }
+}
+
+private struct ResidualCacheSelectedRecord: Equatable {
+    let appID: UUID
+    let generation: UUID
+    let requestID: UUID
+    let created: Bool
+}
+
+private struct ResidualCacheCompletedRecord: Equatable {
+    let appID: UUID
+    let generation: UUID
+    let requestID: UUID
+    let published: Bool
+}
+
+private actor ResidualCacheEventRecorder {
+    private var selectedRecords: [ResidualCacheSelectedRecord] = []
+    private var completedRecords: [ResidualCacheCompletedRecord] = []
+    private var changeWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func record(_ event: AppUninstallerResidualCacheEvent) {
+        switch event {
+        case .requestSelected(let appID, let generation, let requestID, let created):
+            selectedRecords.append(ResidualCacheSelectedRecord(
+                appID: appID,
+                generation: generation,
+                requestID: requestID,
+                created: created
+            ))
+        case .requestCompleted(let appID, let generation, let requestID, let published):
+            completedRecords.append(ResidualCacheCompletedRecord(
+                appID: appID,
+                generation: generation,
+                requestID: requestID,
+                published: published
+            ))
+        }
+        let waiters = changeWaiters
+        changeWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+
+    func waitUntilSelected(appID: UUID, count: Int) async {
+        while selectedRecords.filter({ $0.appID == appID }).count < count {
+            await waitForChange()
+        }
+    }
+
+    func waitUntilCompleted(appID: UUID, count: Int) async {
+        while completedRecords.filter({ $0.appID == appID }).count < count {
+            await waitForChange()
+        }
+    }
+
+    func selected(for appID: UUID) -> [ResidualCacheSelectedRecord] {
+        selectedRecords.filter { $0.appID == appID }
+    }
+
+    func completed(for appID: UUID) -> [ResidualCacheCompletedRecord] {
+        completedRecords.filter { $0.appID == appID }
+    }
+
+    private func waitForChange() async {
+        await withCheckedContinuation { continuation in
+            changeWaiters.append(continuation)
+        }
+    }
+}
+
+private struct PersistedResidualTotalEntry: Decodable {
+    let residualSize: Int64
+}
+
 @MainActor
 @Suite("App uninstaller residual scan race")
 struct AppUninstallerRaceTests {
@@ -512,6 +651,136 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.apps.map(\.catalogKey) == [selected.catalogKey, survivor.catalogKey])
         #expect(viewModel.displaySize(for: selected) == 100)
         #expect(viewModel.displaySize(for: survivor) == 150)
+    }
+
+    @Test("mutation 后旧 generation 不写回且不移除同 app 新任务")
+    func mutationRejectsStaleResidualCachePublication() async throws {
+        let selected = makeApp("com.example.generation-selected.\(UUID().uuidString)")
+        let survivor = makeApp("com.example.generation-survivor.\(UUID().uuidString)")
+        let oldResiduals = makeResiduals(label: "survivor-old", size: 10)
+        let newResiduals = makeResiduals(label: "survivor-new", size: 50)
+        let service = GenerationalResidualAppUninstalling(
+            selectedApp: selected,
+            survivingApp: survivor,
+            selectedResiduals: makeResiduals(label: "selected", size: 5),
+            report: UninstallReport(
+                appName: selected.name,
+                appRemoved: true,
+                residualsRemoved: 0,
+                failures: 0,
+                bytesMovedToTrash: selected.bundleSize
+            )
+        )
+        let recorder = ResidualCacheEventRecorder()
+        let suiteName = "AppUninstallerRaceTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            residualTotalDefaults: defaults,
+            residualCacheEventObserver: { event in
+                await recorder.record(event)
+            }
+        )
+
+        viewModel.loadApps()
+        await service.waitUntilSurvivorRequestCount(1)
+        await recorder.waitUntilCompleted(appID: selected.id, count: 1)
+        await viewModel.selectAppForTesting(selected)
+
+        let uninstallTask = try #require(viewModel.uninstall())
+        await uninstallTask.value
+        await service.waitUntilSurvivorRequestCount(2)
+        await recorder.waitUntilSelected(appID: survivor.id, count: 2)
+
+        await service.releaseSurvivorRequest(1, with: oldResiduals)
+        await recorder.waitUntilCompleted(appID: survivor.id, count: 1)
+
+        let oldCompletion = try #require(await recorder.completed(for: survivor.id).first)
+        #expect(!oldCompletion.published)
+        #expect(!viewModel.hasScannedResidualTotal(for: survivor))
+        #expect(viewModel.displaySize(for: survivor) == survivor.bundleSize)
+        #expect(defaults.data(forKey: "appUninstaller.residualTotals.v1") == nil)
+
+        let selection = Task { @MainActor in
+            await viewModel.selectAppForTesting(survivor)
+        }
+        await recorder.waitUntilSelected(appID: survivor.id, count: 3)
+        let selectedRecords = await recorder.selected(for: survivor.id)
+        #expect(selectedRecords[0].generation != selectedRecords[1].generation)
+        #expect(selectedRecords[1].requestID == selectedRecords[2].requestID)
+        #expect(selectedRecords[1].created)
+        #expect(!selectedRecords[2].created)
+
+        await service.releaseSurvivorRequest(2, with: newResiduals)
+        await selection.value
+
+        #expect(await service.survivorRequestCount == 2)
+        #expect(viewModel.residuals?.groups.first?.label == "survivor-new")
+        #expect(viewModel.displaySize(for: survivor) == 150)
+        let persistedData = try #require(
+            defaults.data(forKey: "appUninstaller.residualTotals.v1")
+        )
+        let persisted = try JSONDecoder().decode(
+            [String: PersistedResidualTotalEntry].self,
+            from: persistedData
+        )
+        #expect(persisted["\(survivor.bundleID)|\(survivor.path)"]?.residualSize == 50)
+    }
+
+    @Test("完全失败卸载不递增 generation 或取消在途残留任务")
+    func failedMutationKeepsResidualCacheGeneration() async throws {
+        let selected = makeApp("com.example.failed-selected.\(UUID().uuidString)")
+        let survivor = makeApp("com.example.failed-survivor.\(UUID().uuidString)")
+        let survivorResiduals = makeResiduals(label: "survivor-current", size: 10)
+        let service = GenerationalResidualAppUninstalling(
+            selectedApp: selected,
+            survivingApp: survivor,
+            selectedResiduals: makeResiduals(label: "selected-current", size: 5),
+            report: UninstallReport(
+                appName: selected.name,
+                appRemoved: false,
+                residualsRemoved: 0,
+                failures: 1,
+                bytesMovedToTrash: 0
+            )
+        )
+        let recorder = ResidualCacheEventRecorder()
+        let suiteName = "AppUninstallerRaceTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            residualTotalDefaults: defaults,
+            residualCacheEventObserver: { event in
+                await recorder.record(event)
+            }
+        )
+
+        viewModel.loadApps()
+        await service.waitUntilSurvivorRequestCount(1)
+        await recorder.waitUntilCompleted(appID: selected.id, count: 1)
+        await viewModel.selectAppForTesting(selected)
+        let oldSelection = try #require(await recorder.selected(for: survivor.id).first)
+
+        let uninstallTask = try #require(viewModel.uninstall())
+        await uninstallTask.value
+        await service.releaseSurvivorRequest(1, with: survivorResiduals)
+        await recorder.waitUntilCompleted(appID: survivor.id, count: 1)
+
+        let completion = try #require(await recorder.completed(for: survivor.id).first)
+        #expect(completion.generation == oldSelection.generation)
+        #expect(completion.requestID == oldSelection.requestID)
+        #expect(completion.published)
+        #expect(await service.scanCallCount == 1)
+        #expect(await service.survivorRequestCount == 1)
+
+        await viewModel.selectAppForTesting(survivor)
+        #expect(viewModel.residuals?.groups.first?.label == "survivor-current")
+        #expect(viewModel.displaySize(for: survivor) == 110)
+        #expect(await service.survivorRequestCount == 1)
     }
 }
 

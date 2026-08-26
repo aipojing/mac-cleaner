@@ -2,6 +2,21 @@ import AppKit
 import Foundation
 import MacCleanerCore
 
+enum AppUninstallerResidualCacheEvent: Sendable {
+    case requestSelected(
+        appID: UUID,
+        generation: UUID,
+        requestID: UUID,
+        created: Bool
+    )
+    case requestCompleted(
+        appID: UUID,
+        generation: UUID,
+        requestID: UUID,
+        published: Bool
+    )
+}
+
 /// 仅保存关联文件的展示总计；删除前的具体文件清单始终重新扫描并校验身份。
 private final class AppUninstallerResidualTotalStore {
     private struct Entry: Codable {
@@ -63,6 +78,16 @@ private final class AppUninstallerResidualTotalStore {
 @Observable
 @MainActor
 final class AppUninstallerViewModel {
+    private struct ResidualScanRequest {
+        let id: UUID
+        let generation: UUID
+        let task: Task<AppResidualFiles, Never>
+    }
+
+    typealias ResidualCacheEventObserver = @MainActor @Sendable (
+        AppUninstallerResidualCacheEvent
+    ) async -> Void
+
     enum Phase {
         case idle
         case loadingApps
@@ -85,16 +110,23 @@ final class AppUninstallerViewModel {
 
     private let service: any AppUninstalling
     private let residualTotalStore: AppUninstallerResidualTotalStore
+    private let residualCacheEventObserver: ResidualCacheEventObserver?
     private var loadAppsTask: Task<Void, Never>?
     private var residualsTask: Task<Void, Never>?
     private var residualPrefetchTask: Task<Void, Never>?
-    private var residualScanTasksByAppID: [UUID: Task<AppResidualFiles, Never>] = [:]
+    private var residualScanTasksByAppID: [UUID: ResidualScanRequest] = [:]
+    private var residualCacheGeneration = UUID()
     private var residualPrefetchGeneration = UUID()
     private let residualPrefetchConcurrency = 2
 
-    init(service: any AppUninstalling = AppUninstallerService()) {
+    init(
+        service: any AppUninstalling = AppUninstallerService(),
+        residualTotalDefaults: UserDefaults = .standard,
+        residualCacheEventObserver: ResidualCacheEventObserver? = nil
+    ) {
         self.service = service
-        self.residualTotalStore = AppUninstallerResidualTotalStore()
+        self.residualTotalStore = AppUninstallerResidualTotalStore(defaults: residualTotalDefaults)
+        self.residualCacheEventObserver = residualCacheEventObserver
     }
 
     var filteredApps: [InstalledApp] {
@@ -186,23 +218,62 @@ final class AppUninstallerViewModel {
     private func cachedResiduals(for app: InstalledApp) async -> AppResidualFiles {
         if let cached = residualCacheByAppID[app.id] { return cached }
 
-        let scanTask: Task<AppResidualFiles, Never>
-        if let inFlight = residualScanTasksByAppID[app.id] {
-            scanTask = inFlight
+        let generation = residualCacheGeneration
+        let request: ResidualScanRequest
+        let created: Bool
+        if let inFlight = residualScanTasksByAppID[app.id],
+           inFlight.generation == generation {
+            request = inFlight
+            created = false
         } else {
             let service = service
-            scanTask = Task.detached(priority: .utility) {
+            let scanTask = Task.detached(priority: .utility) {
                 await service.findResiduals(for: app)
             }
-            residualScanTasksByAppID[app.id] = scanTask
+            request = ResidualScanRequest(
+                id: UUID(),
+                generation: generation,
+                task: scanTask
+            )
+            residualScanTasksByAppID[app.id] = request
+            created = true
         }
 
-        let result = await scanTask.value
-        residualScanTasksByAppID.removeValue(forKey: app.id)
-        residualCacheByAppID[app.id] = result
-        residualTotalsByAppID[app.id] = result.totalSize
-        residualTotalStore.save(residualTotal: result.totalSize, for: app)
-        return result
+        if let residualCacheEventObserver {
+            await residualCacheEventObserver(.requestSelected(
+                appID: app.id,
+                generation: generation,
+                requestID: request.id,
+                created: created
+            ))
+        }
+
+        let result = await request.task.value
+        let canPublish = !Task.isCancelled
+            && residualCacheGeneration == generation
+            && residualScanTasksByAppID[app.id]?.id == request.id
+        if canPublish {
+            residualScanTasksByAppID.removeValue(forKey: app.id)
+            residualCacheByAppID[app.id] = result
+            residualTotalsByAppID[app.id] = result.totalSize
+            residualTotalStore.save(residualTotal: result.totalSize, for: app)
+        }
+
+        if let residualCacheEventObserver {
+            await residualCacheEventObserver(.requestCompleted(
+                appID: app.id,
+                generation: generation,
+                requestID: request.id,
+                published: canPublish
+            ))
+        }
+
+        guard !Task.isCancelled,
+              residualCacheGeneration == generation
+        else {
+            return AppResidualFiles(groups: [])
+        }
+        return residualCacheByAppID[app.id] ?? result
     }
 
     private func startBackgroundResidualPrefetch(for apps: [InstalledApp]) {
@@ -343,14 +414,15 @@ final class AppUninstallerViewModel {
             .reduce(0) { $0 + $1.size }
     }
 
-    func uninstall() {
-        guard let app = selectedApp, let residuals else { return }
+    @discardableResult
+    func uninstall() -> Task<Void, Never>? {
+        guard let app = selectedApp, let residuals else { return nil }
         phase = .uninstalling
 
         let selected = residuals.groups.flatMap(\.items)
             .filter { selectedResidualPaths.contains($0.path) }
         let service = service
-        Task { [weak self] in
+        return Task { [weak self] in
             let result = await service.uninstall(app: app, residualItems: selected)
             guard let self else { return }
             self.report = result
@@ -364,10 +436,11 @@ final class AppUninstallerViewModel {
     }
 
     private func resetAfterMutation() {
+        residualCacheGeneration = UUID()
         stopBackgroundResidualPrefetch()
         residualsTask?.cancel()
         residualsTask = nil
-        residualScanTasksByAppID.values.forEach { $0.cancel() }
+        residualScanTasksByAppID.values.forEach { $0.task.cancel() }
         residualScanTasksByAppID = [:]
         residualTotalsByAppID = [:]
         residualCacheByAppID = [:]

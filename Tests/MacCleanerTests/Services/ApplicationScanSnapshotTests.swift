@@ -42,6 +42,82 @@ struct ApplicationScanSnapshotTests {
         }
     }
 
+    @Test("同 epoch 的共享 waiter 在下一次显式扫描后仍返回原快照")
+    func completedSharedWaiterSurvivesNextExplicitScan() async throws {
+        let finishGate = ApplicationScanFinishGate()
+        try await withApplicationScanFixture(
+            applicationCount: 1,
+            gatedResidualBuild: true,
+            finishWaiterHook: { buildID in
+                await finishGate.wait(buildID: buildID)
+            }
+        ) { fixture in
+            let completions = ApplicationScanCompletionQueue()
+            let first = Task {
+                let snapshot = await fixture.service.scanApplications(onEvent: nil)
+                await completions.append(snapshot)
+                return snapshot
+            }
+            await fixture.buildGate.waitUntilStarted()
+            let second = Task {
+                let snapshot = await fixture.service.scanApplications(onEvent: nil)
+                await completions.append(snapshot)
+                return snapshot
+            }
+
+            fixture.buildGate.release()
+            await finishGate.waitUntilArrivalCount(2)
+            await finishGate.releaseOne()
+            let committedA = await completions.next()
+            #expect(committedA.catalog.applications.count == 1)
+
+            try createApplicationScanFixtureApp(
+                name: "Added-For-B",
+                bundleID: "com.example.added-for-b",
+                root: fixture.applicationsRoot
+            )
+            let snapshotB = await fixture.service.scanApplications(onEvent: nil)
+            #expect(snapshotB.catalog.applications.count == 2)
+
+            await finishGate.releaseAll()
+            let firstA = await first.value
+            let secondA = await second.value
+
+            #expect(firstA.catalog.applications.count == 1)
+            #expect(secondA.catalog.applications.count == 1)
+            #expect(firstA.catalog.generation == secondA.catalog.generation)
+            #expect(snapshotB.catalog.generation != firstA.catalog.generation)
+            #expect(fixture.sizeProvider.callCount == 3)
+            #expect(fixture.residualBuildCounter.value == 2)
+        }
+    }
+
+    @Test("refresh 使已成功但尚未收尾的 waiter 返回 stale 空快照")
+    func refreshRejectsSuccessfulWaiterBeforeCommit() async throws {
+        let finishGate = ApplicationScanFinishGate()
+        try await withApplicationScanFixture(
+            applicationCount: 1,
+            finishWaiterHook: { buildID in
+                await finishGate.wait(buildID: buildID)
+            }
+        ) { fixture in
+            let stale = Task {
+                await fixture.service.scanApplications(onEvent: nil)
+            }
+            await finishGate.waitUntilArrivalCount(1)
+
+            await fixture.service.refreshApplications()
+            await finishGate.releaseAll()
+            let staleSnapshot = await stale.value
+            let currentSnapshot = await fixture.service.scanApplications(onEvent: nil)
+
+            #expect(staleSnapshot.catalog.applications.isEmpty)
+            #expect(currentSnapshot.catalog.applications.count == 1)
+            #expect(fixture.sizeProvider.callCount == 2)
+            #expect(fixture.residualBuildCounter.value == 2)
+        }
+    }
+
     @Test("取消一个完整扫描 waiter 不会取消共享 build")
     func cancellingOneWaiterKeepsSharedBuildAlive() async throws {
         try await withApplicationScanFixture(applicationCount: 1, gatedResidualBuild: true) { fixture in
@@ -433,6 +509,71 @@ private actor ApplicationScanCompletionFlag {
     var isCompleted: Bool { completed }
 }
 
+private actor ApplicationScanCompletionQueue {
+    private var snapshots: [ApplicationScanSnapshot] = []
+    private var waiters: [CheckedContinuation<ApplicationScanSnapshot, Never>] = []
+
+    func append(_ snapshot: ApplicationScanSnapshot) {
+        if let waiter = waiters.first {
+            waiters.removeFirst()
+            waiter.resume(returning: snapshot)
+        } else {
+            snapshots.append(snapshot)
+        }
+    }
+
+    func next() async -> ApplicationScanSnapshot {
+        if let snapshot = snapshots.first {
+            snapshots.removeFirst()
+            return snapshot
+        }
+        return await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+}
+
+private actor ApplicationScanFinishGate {
+    private var targetBuildID: UUID?
+    private var arrivalCount = 0
+    private var arrivalWaiters: [(count: Int, continuation: CheckedContinuation<Void, Never>)] = []
+    private var finishWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait(buildID: UUID) async {
+        if targetBuildID == nil {
+            targetBuildID = buildID
+        }
+        guard targetBuildID == buildID else { return }
+
+        arrivalCount += 1
+        let ready = arrivalWaiters.filter { arrivalCount >= $0.count }
+        arrivalWaiters.removeAll { arrivalCount >= $0.count }
+        ready.forEach { $0.continuation.resume() }
+        await withCheckedContinuation { continuation in
+            finishWaiters.append(continuation)
+        }
+    }
+
+    func waitUntilArrivalCount(_ count: Int) async {
+        guard arrivalCount < count else { return }
+        await withCheckedContinuation { continuation in
+            arrivalWaiters.append((count, continuation))
+        }
+    }
+
+    func releaseOne() {
+        guard let waiter = finishWaiters.first else { return }
+        finishWaiters.removeFirst()
+        waiter.resume()
+    }
+
+    func releaseAll() {
+        let waiters = finishWaiters
+        finishWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+}
+
 private func waitForApplicationScanCompletion(
     _ flag: ApplicationScanCompletionFlag,
     attempts: Int = 40
@@ -457,6 +598,7 @@ private struct ApplicationScanFixture: Sendable {
 private func withApplicationScanFixture(
     applicationCount: Int,
     gatedResidualBuild: Bool = false,
+    finishWaiterHook: (@Sendable (UUID) async -> Void)? = nil,
     operation: (ApplicationScanFixture) async throws -> Void
 ) async throws {
     let temporary = FileManager.default.temporaryDirectory
@@ -504,7 +646,8 @@ private func withApplicationScanFixture(
         residualSnapshotStore: residualStore,
         configuredApplicationRoots: [applications.path],
         identityProvider: POSIXFileIdentityProvider(),
-        homeDirectory: home.path
+        homeDirectory: home.path,
+        finishWaiterHook: finishWaiterHook
     )
 
     try await operation(ApplicationScanFixture(
