@@ -274,6 +274,126 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(snapshot.diagnostics.contains { $0.path == unreadableLaunchPath })
     }
 
+    @Test("generic shallow symlinks keep no-follow operational paths and identities")
+    func genericShallowSymlinksNeverBecomeTheirTargets() async throws {
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("residual-operational-symlinks-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let roots = fixtureRoots(prefix: temporary.appendingPathComponent("roots").path)
+        for root in roots.values {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        let app = fixtureApp(
+            name: "Foo",
+            bundleID: "com.acme.foo",
+            path: "/Applications/Foo.app"
+        )
+
+        let otherRootFile = roots[.caches]!.appendingPathComponent("foreign-target.bin")
+        try Data(repeating: 0xA, count: 128 * 1_024).write(to: otherRootFile)
+        let rootDirectoryTarget = roots[.logs]!
+        try Data(repeating: 0xB, count: 128 * 1_024).write(
+            to: rootDirectoryTarget.appendingPathComponent("large-log.bin")
+        )
+        let outsideDirectory = temporary.appendingPathComponent("outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: outsideDirectory, withIntermediateDirectories: true)
+        try Data(repeating: 0xC, count: 128 * 1_024).write(
+            to: outsideDirectory.appendingPathComponent("large-outside.bin")
+        )
+
+        let links = [
+            roots[.preferences]!.appendingPathComponent("com.acme.foo.plist"),
+            roots[.containers]!.appendingPathComponent("com.acme.foo"),
+            roots[.httpStorages]!.appendingPathComponent("com.acme.foo"),
+        ]
+        try FileManager.default.createSymbolicLink(at: links[0], withDestinationURL: otherRootFile)
+        try FileManager.default.createSymbolicLink(at: links[1], withDestinationURL: rootDirectoryTarget)
+        try FileManager.default.createSymbolicLink(at: links[2], withDestinationURL: outsideDirectory)
+
+        let snapshot = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            ruleStore: emptyRuleStore(roots: roots)
+        ).build(catalog: InstalledApplicationCatalog(applications: [app]))
+        let factsByPath = Dictionary(uniqueKeysWithValues: snapshot.candidateFacts.map {
+            ($0.path, $0)
+        })
+        let itemsByPath = Dictionary(uniqueKeysWithValues: snapshot
+            .residuals(for: app)
+            .groups
+            .flatMap(\.items)
+            .map { ($0.path, $0) })
+
+        #expect(snapshot.enumerationMetrics.plannedTraversalRootCount == 0)
+        #expect(Set(itemsByPath.keys) == Set(links.map(\.path)))
+        for link in links {
+            let metadata = try POSIXFileMetadataProvider().metadataSync(at: link.path)
+            let fact = try #require(factsByPath[link.path])
+            let item = try #require(itemsByPath[link.path])
+            #expect(!fact.isDirectory)
+            #expect(metadata.identity.kind == .symbolicLink)
+            #expect(item.path == link.path)
+            #expect(item.fileIdentity == metadata.identity)
+            #expect(item.size == metadata.allocatedSize)
+            #expect(item.canBulkSelect)
+        }
+        #expect(itemsByPath[otherRootFile.path] == nil)
+        #expect(itemsByPath[rootDirectoryTarget.path] == nil)
+        #expect(itemsByPath[outsideDirectory.path] == nil)
+    }
+
+    @Test("shallow entries must stay lexically contained by their declared source root")
+    func genericShallowEntriesRejectLexicalRootEscape() async throws {
+        let roots = fixtureRoots(prefix: "/lexical-root-containment")
+        let app = fixtureApp(
+            name: "Foo",
+            bundleID: "com.acme.foo",
+            path: "/Applications/Foo.app"
+        )
+        let escaped = "/outside/com.acme.foo.plist"
+        var entries = emptyEntries(roots: roots)
+        entries[roots[.preferences]!.path] = [entry(escaped, directory: false)]
+
+        let snapshot = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider()
+        ).build(catalog: InstalledApplicationCatalog(applications: [app]))
+
+        #expect(!snapshot.candidateFacts.contains { $0.path == escaped })
+        #expect(snapshot.residuals(for: app).isEmpty)
+    }
+
+    @Test("generic operational paths are never retargeted by canonical lookup races")
+    func genericOperationalPathIsolatedFromCanonicalLookup() async throws {
+        let roots = fixtureRoots(prefix: "/generic-canonical-isolation")
+        let app = fixtureApp(
+            name: "Foo",
+            bundleID: "com.acme.foo",
+            path: "/Applications/Foo.app"
+        )
+        let operationalPath = roots[.preferences]!
+            .appendingPathComponent("com.acme.foo.plist").path
+        var entries = emptyEntries(roots: roots)
+        entries[roots[.preferences]!.path] = [entry(operationalPath, directory: false)]
+        let canonicalizer = ResidualCanonicalizationProbe(
+            watchedPath: operationalPath,
+            alternatingTargets: ["/outside/first", "/outside/second"]
+        )
+
+        let snapshot = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider(),
+            canonicalize: { canonicalizer.canonicalize($0) }
+        ).build(catalog: InstalledApplicationCatalog(applications: [app]))
+
+        let item = try #require(snapshot.residuals(for: app).groups.flatMap(\.items).first)
+        #expect(item.path == operationalPath)
+        #expect(canonicalizer.watchedPathCallCount == 0)
+    }
+
     @Test("mixed ownership evidence always keeps the most conservative risk")
     func mixedOwnershipCannotBecomeBulkSelectable() async throws {
         let roots = fixtureRoots(prefix: "/mixed-ownership")
@@ -585,6 +705,35 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(snapshot.enumerationMetrics.physicalObjectAggregationCount == aggregationCount)
     }
 
+    @Test("5000 non-object siblings publish with one linear item aggregation")
+    func nonPhysicalSiblingPublicationSkipsLegacySummaryBootstrap() async throws {
+        let roots = fixtureRoots(prefix: "/linear-residual-publication")
+        let app = fixtureApp(
+            name: "Foo",
+            bundleID: "com.acme.foo",
+            path: "/Applications/Foo.app"
+        )
+        let preferenceRoot = roots[.preferences]!.path
+        let itemCount = 5_000
+        var entries = emptyEntries(roots: roots)
+        entries[preferenceRoot] = (0..<itemCount).map { index in
+            entry("\(preferenceRoot)/com.acme.foo.item-\(index).plist", directory: false)
+        }
+
+        let snapshot = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: NonPhysicalSiblingMeasurementProvider(bytesPerItem: 4_096)
+        ).build(catalog: InstalledApplicationCatalog(applications: [app]))
+        let residuals = snapshot.residuals(for: app)
+
+        #expect(residuals.totalItemCount == itemCount)
+        #expect(residuals.totalSize == Int64(itemCount) * 4_096)
+        #expect(snapshot.enumerationMetrics.bootstrapSummaryItemScanCount == 0)
+        #expect(snapshot.enumerationMetrics.publicationItemAggregationCount == itemCount)
+    }
+
     @Test("cross-group hard links are assigned once so group subtotals equal app totals")
     func crossGroupHardLinksUseOneDeterministicSubtotal() async throws {
         let temporary = FileManager.default.temporaryDirectory
@@ -662,16 +811,27 @@ struct ResidualDiscoverySnapshotBuilderTests {
         let roots = fixtureRoots(prefix: temporary.appendingPathComponent("roots").path)
         let launchRoot = roots[.launchAgents]!.path
         let programWins = "\(launchRoot)/program-wins.plist"
+        let emptyProgramWins = "\(launchRoot)/empty-program-wins.plist"
         let firstArgumentOnly = "\(launchRoot)/first-argument.plist"
         let nested = "\(launchRoot)/nested.plist"
         let escapedSymlink = "\(launchRoot)/escaped.plist"
         var entries = emptyEntries(roots: roots)
-        entries[launchRoot] = [programWins, firstArgumentOnly, nested, escapedSymlink].map {
+        entries[launchRoot] = [
+            programWins,
+            emptyProgramWins,
+            firstArgumentOnly,
+            nested,
+            escapedSymlink,
+        ].map {
             entry($0, directory: false)
         }
         let fileSystem = CountingResidualFileSystem(entries: entries, data: [
             programWins: launchPlist(
                 program: "/bin/sh",
+                programArguments: [nestedHelper.path]
+            ),
+            emptyProgramWins: launchPlist(
+                program: "   ",
                 programArguments: [nestedHelper.path]
             ),
             firstArgumentOnly: launchPlist(programArguments: ["/bin/sh", "-c", nestedHelper.path]),
@@ -691,8 +851,80 @@ struct ResidualDiscoverySnapshotBuilderTests {
 
         #expect(residualPaths.contains(nested))
         #expect(!residualPaths.contains(programWins))
+        #expect(!residualPaths.contains(emptyProgramWins))
         #expect(!residualPaths.contains(firstArgumentOnly))
         #expect(!residualPaths.contains(escapedSymlink))
+    }
+
+    @Test("launch metadata type errors invalidate every strong ownership field")
+    func launchMetadataRequiresStrictFieldTypes() async throws {
+        let roots = fixtureRoots(prefix: "/launch-strict-fields")
+        let app = fixtureApp(
+            name: "Foo",
+            bundleID: "com.acme.foo",
+            path: "/Applications/Foo.app"
+        )
+        let launchRoot = roots[.launchAgents]!.path
+        let invalidProgram = "\(launchRoot)/com.acme.foo.program.plist"
+        let mixedArguments = "\(launchRoot)/com.acme.foo.arguments.plist"
+        let emptyArguments = "\(launchRoot)/com.acme.foo.empty.plist"
+        let invalidLabel = "\(launchRoot)/com.acme.foo.label.plist"
+        let paths = [invalidProgram, mixedArguments, emptyArguments, invalidLabel]
+        var entries = emptyEntries(roots: roots)
+        entries[launchRoot] = paths.map { entry($0, directory: false) }
+        let fileSystem = CountingResidualFileSystem(entries: entries, data: [
+            invalidProgram: rawLaunchPlist([
+                "Program": 1,
+                "ProgramArguments": ["/Applications/Foo.app/Contents/MacOS/Foo"],
+            ]),
+            mixedArguments: rawLaunchPlist([
+                "ProgramArguments": ["/Applications/Foo.app/Contents/MacOS/Foo", 1],
+            ]),
+            emptyArguments: rawLaunchPlist([
+                "ProgramArguments": [],
+            ]),
+            invalidLabel: rawLaunchPlist([
+                "Label": 1,
+                "Program": "/Applications/Foo.app/Contents/MacOS/Foo",
+            ]),
+        ])
+
+        let snapshot = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: fileSystem,
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider()
+        ).build(catalog: InstalledApplicationCatalog(applications: [app]))
+        let facts = Dictionary(uniqueKeysWithValues: snapshot.candidateFacts.map {
+            ($0.path, $0)
+        })
+        let items = Dictionary(uniqueKeysWithValues: snapshot
+            .residuals(for: app)
+            .groups
+            .flatMap(\.items)
+            .map { ($0.path, $0) })
+        let diagnostics = Dictionary(uniqueKeysWithValues: snapshot.diagnostics.map {
+            ($0.path, $0)
+        })
+
+        #expect(snapshot.enumerationMetrics.launchPlistParseCount == paths.count)
+        for path in paths {
+            #expect(fileSystem.dataReadCount(at: path) == 1)
+            #expect(facts[path]?.launchPlistState == .invalid)
+            #expect(facts[path]?.launchMetadata == nil)
+            let item = try #require(items[path])
+            #expect(item.ownership == .unknown)
+            #expect(!item.canBulkSelect)
+            #expect(item.evidence.contains { $0.code == "launch.invalid-filename" })
+            #expect(!item.evidence.contains {
+                $0.code == "launch.program" || $0.code == "launch.label"
+            })
+            #expect(diagnostics[path]?.reason == .invalidLaunchPlist)
+        }
+        #expect(diagnostics[invalidProgram]?.detail == "Program 必须为 String")
+        #expect(diagnostics[mixedArguments]?.detail == "ProgramArguments 必须为非空 String 数组")
+        #expect(diagnostics[emptyArguments]?.detail == "ProgramArguments 必须为非空 String 数组")
+        #expect(diagnostics[invalidLabel]?.detail == "Label 必须为 String")
     }
 
     @Test("only a complete normalized bundle identifier is strong ownership")
@@ -1150,6 +1382,14 @@ private func launchPlist(
     )
 }
 
+private func rawLaunchPlist(_ object: [String: Any]) -> Data {
+    try! PropertyListSerialization.data(
+        fromPropertyList: object,
+        format: .binary,
+        options: 0
+    )
+}
+
 private final class CountingResidualFileSystem: ResidualDiscoveryFileSystem, @unchecked Sendable {
     private let lock = NSLock()
     private var entries: [String: [ResidualDirectoryEntry]]
@@ -1337,6 +1577,28 @@ private struct SyntheticPhysicalMeasurementProvider: ResidualPathMeasurementProv
     }
 }
 
+private struct NonPhysicalSiblingMeasurementProvider: ResidualPathMeasurementProviding {
+    let bytesPerItem: Int64
+
+    func measurements(
+        for facts: [ResidualCandidateFact],
+        plannedRoots: [String]
+    ) async -> ResidualMeasurementBatch {
+        ResidualMeasurementBatch(measurements: Dictionary(uniqueKeysWithValues: facts
+            .enumerated()
+            .map { index, fact in
+                (fact.path, ResidualPathMeasurement(
+                    allocatedBytes: bytesPerItem,
+                    fileIdentity: FileIdentity(
+                        device: 17,
+                        inode: UInt64(index + 1),
+                        kind: .regularFile
+                    )
+                ))
+            }))
+    }
+}
+
 private final class ResidualBuildCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
@@ -1352,6 +1614,35 @@ private final class ResidualBuildCounter: @unchecked Sendable {
         lock.lock()
         count += 1
         lock.unlock()
+    }
+}
+
+private final class ResidualCanonicalizationProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private let watchedPath: String
+    private let alternatingTargets: [String]
+    private var callCount = 0
+
+    init(watchedPath: String, alternatingTargets: [String]) {
+        self.watchedPath = watchedPath
+        self.alternatingTargets = alternatingTargets
+    }
+
+    func canonicalize(_ path: String) -> String {
+        guard path == watchedPath else { return path }
+        lock.lock()
+        let index = callCount % alternatingTargets.count
+        callCount += 1
+        let target = alternatingTargets[index]
+        lock.unlock()
+        return target
+    }
+
+    var watchedPathCallCount: Int {
+        lock.lock()
+        let value = callCount
+        lock.unlock()
+        return value
     }
 }
 

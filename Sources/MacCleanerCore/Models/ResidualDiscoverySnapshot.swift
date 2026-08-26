@@ -85,6 +85,8 @@ public struct ResidualDiscoveryEnumerationMetrics: Sendable, Equatable {
     public let plannedTraversalRootCount: Int
     public let rulePathProbeCount: Int
     public let physicalObjectAggregationCount: Int
+    public let bootstrapSummaryItemScanCount: Int
+    public let publicationItemAggregationCount: Int
 
     public init(
         rootEnumerationCounts: [ApplicationAssociationRoot: Int],
@@ -94,7 +96,9 @@ public struct ResidualDiscoveryEnumerationMetrics: Sendable, Equatable {
         candidateAssociationCount: Int,
         plannedTraversalRootCount: Int,
         rulePathProbeCount: Int = 0,
-        physicalObjectAggregationCount: Int = 0
+        physicalObjectAggregationCount: Int = 0,
+        bootstrapSummaryItemScanCount: Int = 0,
+        publicationItemAggregationCount: Int = 0
     ) {
         self.rootEnumerationCounts = rootEnumerationCounts
         self.vendorEnumerationCounts = vendorEnumerationCounts
@@ -104,6 +108,8 @@ public struct ResidualDiscoveryEnumerationMetrics: Sendable, Equatable {
         self.plannedTraversalRootCount = plannedTraversalRootCount
         self.rulePathProbeCount = rulePathProbeCount
         self.physicalObjectAggregationCount = physicalObjectAggregationCount
+        self.bootstrapSummaryItemScanCount = bootstrapSummaryItemScanCount
+        self.publicationItemAggregationCount = publicationItemAggregationCount
     }
 }
 

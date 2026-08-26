@@ -149,12 +149,13 @@ public struct AppResidualFiles: Sendable {
     init(
         groups: [ResidualGroup],
         totalSize: Int64,
-        reclaimableSize: Int64
+        reclaimableSize: Int64,
+        totalItemCount: Int
     ) {
         self.groups = groups.filter { !$0.items.isEmpty }
         self.totalSize = totalSize
         self.reclaimableSize = reclaimableSize
-        self.totalItemCount = self.groups.reduce(0) { $0 + $1.items.count }
+        self.totalItemCount = totalItemCount
     }
 }
 
