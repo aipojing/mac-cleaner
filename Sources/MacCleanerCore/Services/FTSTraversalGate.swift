@@ -6,8 +6,8 @@ import Foundation
 /// 上限固定为保守的 2，与文件任务并发解耦，避免模块并发与目录大小计算
 /// 共同放大元数据读取压力。
 ///
-/// 所有遍历都提交到同一个专用阻塞执行器，避免 `fts` 遍历或同步等待占用
-/// Swift cooperative pool。
+/// 所有遍历操作都提交到同一个专用阻塞执行器。async 调用方等待时会挂起；
+/// 遗留同步调用方仍会阻塞当前线程，直到专用 worker 完成操作。
 enum FTSTraversalGate {
     static let maximumConcurrentTraversals = FileTraversalExecutor.shared.maxConcurrentJobs
 
@@ -42,6 +42,13 @@ enum FTSTraversalGate {
         _ operation: @escaping @Sendable () throws -> T
     ) throws -> T {
         try FileTraversalExecutor.shared.runBlocking { _ in try operation() }
+    }
+
+    @discardableResult
+    static func withPermitBlocking<T: Sendable>(
+        _ operation: @escaping @Sendable (TraversalCancellationToken) throws -> T
+    ) throws -> T {
+        try FileTraversalExecutor.shared.runBlocking(operation)
     }
 }
 

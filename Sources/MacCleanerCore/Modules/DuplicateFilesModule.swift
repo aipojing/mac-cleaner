@@ -217,7 +217,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
     // MARK: - Phase 1: 大小分桶
 
     private func groupFilesBySize() async throws -> [Int64: [FileMetadata]] {
-        try await FTSTraversalGate.withPermit {
+        try await FTSTraversalGate.withPermit { cancellation in
             let cPath = scanRoot.withCString { strdup($0) }
             guard let cPath else { return [:] }
             defer { free(cPath) }
@@ -231,7 +231,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
             var groups: [Int64: [FileMetadata]] = [:]
 
             while let entry = fts_read(fts) {
-                if Task.isCancelled { throw CancellationError() }
+                try cancellation.checkCancellation()
 
                 if entry.pointee.fts_info == FTS_D {
                     let dirPath = String(cString: entry.pointee.fts_path)

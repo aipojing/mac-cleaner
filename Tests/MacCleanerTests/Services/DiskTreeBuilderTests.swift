@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import MacCleanerCore
 
-@Suite("Disk tree builder")
+@Suite("Disk tree builder", .serialized)
 struct DiskTreeBuilderTests {
     private func makeFixture() throws -> String {
         let root = NSTemporaryDirectory().appending("tree-builder-\(UUID().uuidString)")
@@ -73,5 +73,41 @@ struct DiskTreeBuilderTests {
         let tree = await DiskTreeBuilder().buildTree(at: root, maxDepth: 2)
 
         #expect(tree.size == 4096, "同一 inode 的两条路径只应计一次，实际 \(tree.size)")
+    }
+
+    @Test("运行中取消构树会返回空树并归还 worker")
+    func cancellationStopsTraversalAndDrainsExecutor() async throws {
+        let root = NSTemporaryDirectory().appending("tree-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        for index in 0..<20_000 {
+            FileManager.default.createFile(
+                atPath: (root as NSString).appendingPathComponent("f\(index)"),
+                contents: Data([0x01])
+            )
+        }
+
+        let entriesBefore = FTSTraversalGate.tracker.snapshot().totalEntries
+        let task = Task {
+            await DiskTreeBuilder().buildTree(at: root, maxDepth: 2)
+        }
+        var traversalStarted = false
+        for _ in 0..<10_000 {
+            let snapshot = FTSTraversalGate.tracker.snapshot()
+            if snapshot.totalEntries > entriesBefore, snapshot.current > 0 {
+                traversalStarted = true
+                break
+            }
+            await Task.yield()
+        }
+        #expect(traversalStarted, "取消必须发生在遍历运行期间")
+
+        task.cancel()
+        let tree = await task.value
+
+        #expect(tree.size == 0)
+        #expect(tree.children.isEmpty)
+        #expect(FileTraversalExecutor.shared.activeJobCount == 0)
+        #expect(FileTraversalExecutor.shared.pendingJobCount == 0)
     }
 }

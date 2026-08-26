@@ -72,7 +72,7 @@ public struct LargeFileScannerModule: CleanerModule {
     private func collectLargeFiles(
         onUpdate: (@Sendable (LargeFileScanUpdate) -> Void)?
     ) async throws -> [FileMetadata] {
-        try await FTSTraversalGate.withPermit {
+        try await FTSTraversalGate.withPermit { cancellation in
             let cPath = scanRoot.withCString { strdup($0) }
             guard let cPath else { return [] }
             defer { free(cPath) }
@@ -115,7 +115,7 @@ public struct LargeFileScannerModule: CleanerModule {
             }
 
             while let entry = fts_read(fts) {
-                if Task.isCancelled { throw CancellationError() }
+                try cancellation.checkCancellation()
 
                 let filePath = String(cString: entry.pointee.fts_path)
                 let name = (filePath as NSString).lastPathComponent
