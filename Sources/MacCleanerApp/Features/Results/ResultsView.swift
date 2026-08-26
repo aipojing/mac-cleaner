@@ -516,11 +516,12 @@ struct ResultsView: View {
             Button {
                 viewModel.toggleModule(result.module)
             } label: {
-                Text(selectedCount == result.items.count ? "取消全选" : "全选")
+                Text(viewModel.allBulkEligibleSelected(for: result.module) ? "取消全选" : "全选")
                     .font(.caption)
                     .foregroundStyle(.blue)
             }
             .buttonStyle(.plain)
+            .disabled(!viewModel.hasBulkEligibleItems(for: result.module))
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

@@ -238,14 +238,52 @@ struct ResultsBulkSelectionTests {
 
         viewModel.selectAllEligible()
         #expect(viewModel.selectedItemIDs == Set([installed.id, developer.id]))
+        #expect(viewModel.hasBulkEligibleItems(for: .applicationCaches))
+        #expect(viewModel.allBulkEligibleSelected(for: .applicationCaches))
 
         viewModel.deselectAll()
+        #expect(!viewModel.allBulkEligibleSelected(for: .applicationCaches))
         viewModel.toggleModule(.applicationCaches)
         #expect(viewModel.selectedItemIDs == Set([installed.id]))
+        #expect(viewModel.allBulkEligibleSelected(for: .applicationCaches))
 
         viewModel.toggleItem(unknown)
         #expect(viewModel.selectedItemIDs == Set([installed.id, unknown.id]))
+        #expect(viewModel.allBulkEligibleSelected(for: .applicationCaches))
 
+        viewModel.toggleModule(.applicationCaches)
+        #expect(viewModel.selectedItemIDs == Set([unknown.id]))
+        #expect(!viewModel.allBulkEligibleSelected(for: .applicationCaches))
+    }
+
+    @Test("模块没有批量资格项时按钮状态禁用且点击无动作")
+    func moduleWithoutBulkEligibleItemsCannotToggle() {
+        let unknown = CleanableItem.appFixture(
+            path: "/tmp/unknown-only",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "unknown"],
+            fileIdentity: FileIdentity(device: 1, inode: 21, kind: .directory)
+        )
+        let systemManaged = CleanableItem.appFixture(
+            path: "/tmp/system-only",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "system-managed"],
+            fileIdentity: FileIdentity(device: 1, inode: 22, kind: .directory)
+        )
+        let viewModel = ResultsViewModel(
+            results: [ScanResult(
+                module: .applicationCaches,
+                items: [unknown, systemManaged]
+            )],
+            aiService: RecordingAIService()
+        )
+
+        #expect(!viewModel.hasBulkEligibleItems(for: .applicationCaches))
+        #expect(!viewModel.allBulkEligibleSelected(for: .applicationCaches))
+        viewModel.toggleModule(.applicationCaches)
+        #expect(viewModel.selectedItemIDs.isEmpty)
+
+        viewModel.toggleItem(unknown)
         viewModel.toggleModule(.applicationCaches)
         #expect(viewModel.selectedItemIDs == Set([unknown.id]))
     }

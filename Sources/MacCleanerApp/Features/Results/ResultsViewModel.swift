@@ -329,14 +329,28 @@ final class ResultsViewModel {
 
     // MARK: - 选择操作
 
-    func toggleModule(_ moduleID: ModuleIdentifier) {
+    private static func isBulkSelectable(_ item: CleanableItem) -> Bool {
+        isLocallyExecutable(item) && CleanupSelectionPolicy.isBulkEligible(item)
+    }
+
+    private func bulkEligibleItems(for moduleID: ModuleIdentifier) -> [CleanableItem] {
         let items = results.first { $0.module == moduleID }?.items ?? []
-        let eligibleItems = items.filter {
-            Self.isLocallyExecutable($0) && CleanupSelectionPolicy.isBulkEligible($0)
-        }
+        return items.filter(Self.isBulkSelectable)
+    }
+
+    func hasBulkEligibleItems(for moduleID: ModuleIdentifier) -> Bool {
+        !bulkEligibleItems(for: moduleID).isEmpty
+    }
+
+    func allBulkEligibleSelected(for moduleID: ModuleIdentifier) -> Bool {
+        let items = bulkEligibleItems(for: moduleID)
+        return !items.isEmpty && items.allSatisfy { selectedItemIDs.contains($0.id) }
+    }
+
+    func toggleModule(_ moduleID: ModuleIdentifier) {
+        let eligibleItems = bulkEligibleItems(for: moduleID)
         guard !eligibleItems.isEmpty else { return }
-        let allSelected = eligibleItems.allSatisfy { selectedItemIDs.contains($0.id) }
-        if allSelected {
+        if allBulkEligibleSelected(for: moduleID) {
             for item in eligibleItems {
                 selectedItemIDs.remove(item.id)
             }
@@ -360,9 +374,7 @@ final class ResultsViewModel {
     func selectAllEligible() {
         selectedItemIDs = CleanupSelectionPolicy.selectAll(
             from: allItems,
-            isEligible: {
-                Self.isLocallyExecutable($0) && CleanupSelectionPolicy.isBulkEligible($0)
-            }
+            isEligible: Self.isBulkSelectable
         )
     }
 
