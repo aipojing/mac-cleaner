@@ -302,6 +302,36 @@ struct TraversalSnapshotStoreTests {
         #expect(await fallback.cancellationCount == 1)
     }
 
+    @Test func cancellingAllFallbackRequestsCancelsWaiterAndAllowsFreshRequest() async throws {
+        let fallback = GatedDirectorySizeMeasurer(size: 24_576)
+        let store = TraversalSnapshotStore(
+            roots: [],
+            builder: CountingTraversalSnapshotBuilder(
+                snapshot: snapshot(root: "/tmp/unused", paths: [])
+            ),
+            fallback: fallback
+        )
+        let path = "/tmp/cancel-all-fallback/item"
+        let request = Task { try await store.measurement(at: path) }
+        while await fallback.measurementCount == 0 {
+            await Task.yield()
+        }
+
+        await store.cancelAll()
+        await fallback.release()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await request.value
+        }
+        #expect(await fallback.cancellationCount == 1)
+
+        let rebuiltMeasurement = try #require(try await store.measurement(at: path))
+
+        #expect(rebuiltMeasurement.allocatedBytes == 24_576)
+        #expect(rebuiltMeasurement.completed)
+        #expect(await fallback.measurementCount == 2)
+    }
+
     @Test func cancellingOneOfTwoFallbackWaitersDoesNotReturnSharedCancellationAsZero() async throws {
         let fallback = GatedDirectorySizeMeasurer(size: 16_384)
         let store = TraversalSnapshotStore(

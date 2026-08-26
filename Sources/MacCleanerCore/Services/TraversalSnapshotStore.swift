@@ -26,14 +26,14 @@ public actor TraversalSnapshotStore {
 
     private struct FallbackRequest {
         let id: UUID
-        let task: Task<Int64, Never>
+        let task: Task<Int64, Error>
         var waiters: Set<UUID>
     }
 
     private struct FallbackWaiter {
         let requestID: UUID
         let waiterID: UUID
-        let task: Task<Int64, Never>
+        let task: Task<Int64, Error>
     }
 
     private let roots: [String]
@@ -70,8 +70,8 @@ public actor TraversalSnapshotStore {
         return snapshot.measurement(at: normalizedPath)
     }
 
-    /// 终止当前 scan 创建且仍在构建的快照。
-    /// 已完成的快照无需处理；单个 waiter 的取消语义保持不变。
+    /// 终止当前 scan 创建且仍在进行中的快照与回退测量。
+    /// 已完成的测量无需处理；单个 waiter 的取消语义保持不变。
     public func cancelAll() {
         for state in rootStates.values {
             if case .building(let building) = state {
@@ -79,6 +79,10 @@ public actor TraversalSnapshotStore {
             }
         }
         rootStates.removeAll()
+        for request in fallbackRequests.values {
+            request.task.cancel()
+        }
+        fallbackRequests.removeAll()
     }
 
     private func deepestCoveringRoot(for path: String) -> String? {
@@ -174,7 +178,11 @@ public actor TraversalSnapshotStore {
         } else {
             let id = UUID()
             let fallback = self.fallback
-            let task = Task { await fallback.directorySizeAsync(at: path) }
+            let task = Task {
+                let size = await fallback.directorySizeAsync(at: path)
+                try Task.checkCancellation()
+                return size
+            }
             request = FallbackRequest(id: id, task: task, waiters: [waiterID])
             fallbackRequests[path] = request
         }
@@ -185,8 +193,8 @@ public actor TraversalSnapshotStore {
         )
 
         do {
-            let size = await withTaskCancellationHandler {
-                await waiter.task.value
+            let size = try await withTaskCancellationHandler {
+                try await waiter.task.value
             } onCancel: {
                 Task {
                     await self.cancelFallbackWaiter(waiter, path: path)
