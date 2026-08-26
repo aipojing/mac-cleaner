@@ -5,7 +5,7 @@ private let applicationCatalogCanonicalPath: @Sendable (URL) -> String = { url i
 }
 
 public actor ApplicationCatalogStore {
-    public typealias DiscoveryHandler = @Sendable (InstalledApp) -> Void
+    public typealias DiscoveryHandler = @Sendable (InstalledApp) async -> Void
 
     private actor EventRelay {
         private weak var store: ApplicationCatalogStore?
@@ -157,7 +157,7 @@ public actor ApplicationCatalogStore {
         if let cached, cached.signatures == signatures {
             if let onDiscovered {
                 for app in cached.catalog.applications {
-                    onDiscovered(app)
+                    await onDiscovered(app)
                 }
             }
             return cached.catalog
@@ -170,7 +170,7 @@ public actor ApplicationCatalogStore {
             if let onDiscovered {
                 building.listeners[listenerID] = onDiscovered
                 for app in building.published {
-                    onDiscovered(app)
+                    await onDiscovered(app)
                 }
             }
             self.building = building
@@ -354,13 +354,13 @@ public actor ApplicationCatalogStore {
         }
     }
 
-    private func publish(_ application: InstalledApp, buildID: UUID) {
+    private func publish(_ application: InstalledApp, buildID: UUID) async {
         guard var building, building.id == buildID else { return }
         building.published.append(application)
         let listeners = Array(building.listeners.values)
         self.building = building
         for listener in listeners {
-            listener(application)
+            await listener(application)
         }
     }
 

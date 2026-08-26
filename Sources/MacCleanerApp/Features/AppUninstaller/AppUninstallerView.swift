@@ -23,7 +23,7 @@ struct AppUninstallerView: View {
             }
         }
         .onAppear { viewModel.loadApps() }
-        .onDisappear { viewModel.cancelInFlightScan() }
+        .onDisappear { viewModel.endSession() }
         .alert("卸载完成", isPresented: .init(
             get: { viewModel.report != nil },
             set: { if !$0 { viewModel.report = nil } }
@@ -80,6 +80,7 @@ struct AppUninstallerView: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("搜索应用...", text: $viewModel.searchText)
                     .textFieldStyle(.plain)
+                    .disabled(viewModel.isUninstalling)
             }
             .padding(8)
             .background(.bar)
@@ -106,6 +107,7 @@ struct AppUninstallerView: View {
                 }
             }
             .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+                guard !viewModel.isUninstalling else { return false }
                 handleDrop(providers)
                 return true
             }
@@ -119,7 +121,7 @@ struct AppUninstallerView: View {
             viewModel.selectApp(app)
         } label: {
             HStack(spacing: 10) {
-                Image(nsImage: viewModel.appIcon(for: app))
+                Image(nsImage: viewModel.cachedIcon(for: app))
                     .resizable()
                     .frame(width: 32, height: 32)
 
@@ -140,6 +142,7 @@ struct AppUninstallerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(viewModel.isUninstalling)
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) {
@@ -203,7 +206,7 @@ struct AppUninstallerView: View {
 
     private func appDetailHeader(_ app: InstalledApp) -> some View {
         HStack(spacing: 12) {
-            Image(nsImage: viewModel.appIcon(for: app))
+            Image(nsImage: viewModel.cachedIcon(for: app))
                 .resizable()
                 .frame(width: 48, height: 48)
 
@@ -223,18 +226,18 @@ struct AppUninstallerView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
-                    Text("残留文件 \(viewModel.selectedSelectableResidualCount)/\(viewModel.selectableResidualCount) 项已选")
+                    Text("残留文件 \(viewModel.selectedSelectableResidualCount)/\(viewModel.selectableResidualCount) 项已选 · 专属可批量 \(viewModel.bulkSelectableResidualCount) 项")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     Spacer()
 
-                    Button(viewModel.areAllSelectableResidualsSelected ? "取消全选" : "全选") {
+                    Button(viewModel.bulkSelectionActionTitle) {
                         viewModel.toggleSelectAllResiduals()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!viewModel.hasSelectableResiduals)
+                    .disabled(!viewModel.hasSelectableResiduals || viewModel.isUninstalling)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
@@ -277,7 +280,7 @@ struct AppUninstallerView: View {
                         : Color.secondary.opacity(0.4))
             }
             .buttonStyle(.plain)
-            .disabled(!selectable)
+            .disabled(!selectable || viewModel.isUninstalling)
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
@@ -328,13 +331,26 @@ struct AppUninstallerView: View {
             Text("残留文件 \(SizeFormatter.format(bytes: viewModel.selectedResidualSize))")
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
-            Button("卸载 \(app.name)", role: .destructive) {
+            Button(role: .destructive) {
                 showConfirm = true
+            } label: {
+                if viewModel.isUninstalling {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("正在卸载…")
+                    }
+                } else {
+                    Text("卸载 \(app.name)")
+                }
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
+            .disabled(viewModel.isUninstalling)
             .confirmationDialog("确认卸载", isPresented: $showConfirm) {
-                Button("卸载并清理残留", role: .destructive) { viewModel.uninstall() }
+                Button("卸载并清理残留", role: .destructive) {
+                    showConfirm = false
+                    viewModel.uninstall()
+                }
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("将移除 \(app.name) 及选中的残留文件到废纸篓\n可从废纸篓恢复")

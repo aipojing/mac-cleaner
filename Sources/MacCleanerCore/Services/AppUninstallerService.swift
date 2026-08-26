@@ -191,15 +191,10 @@ public actor AppUninstallerService {
             let relay = EventRelay(service: self)
             let task = Task.detached {
                 let startedAt = Date()
-                let catalog = try await catalogStore.catalog()
-                try Task.checkCancellation()
-
-                // Catalog store 在最终大小可用后才发布应用。本层按最终 catalog
-                // 稳定顺序发布 discovered；因此没有“0 -> 0”的伪大小更新事件。
-                for application in catalog.applications {
-                    try Task.checkCancellation()
+                let catalog = try await catalogStore.catalog { application in
                     await relay.publish(.discovered(application), buildID: id)
                 }
+                try Task.checkCancellation()
 
                 let total = catalog.applications.count
                 await relay.publish(
@@ -492,6 +487,7 @@ public protocol AppUninstalling: Sendable {
     func scanApplications(
         onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
     ) async -> ApplicationScanSnapshot
+    func refreshApplications() async
     func findResiduals(for app: InstalledApp) async -> AppResidualFiles
     func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport
 }

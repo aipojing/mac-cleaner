@@ -4,6 +4,127 @@ import Testing
 
 @Suite(.serialized)
 struct ApplicationScanSnapshotTests {
+    @Test("生产 service 在慢 fallback 校准完成前流式发布已完成应用")
+    func serviceStreamsFastApplicationBeforeSlowCalibrationCompletes() async throws {
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("application-streaming-\(UUID().uuidString)", isDirectory: true)
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let home = temporary.appendingPathComponent("Home", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        try createApplicationScanFixtureApp(
+            name: "Fast",
+            bundleID: "com.example.fast",
+            root: applications
+        )
+        try createApplicationScanFixtureApp(
+            name: "Slow",
+            bundleID: "com.example.slow",
+            root: applications
+        )
+
+        let traversalGate = ApplicationScanAsyncTraversalGate()
+        let sizeProvider = SelectiveApplicationScanSizeProvider(
+            sizesByName: ["Fast.app": 1_024]
+        )
+        let catalogStore = ApplicationCatalogStore(
+            roots: [applications.path],
+            sizeProvider: sizeProvider,
+            traversalBuilder: GatedApplicationScanTraversalBuilder(gate: traversalGate),
+            identityProvider: POSIXFileIdentityProvider()
+        )
+        let roots = ApplicationAssociationRuleStore.defaultRootURLs(homeDirectory: home.path)
+        let service = AppUninstallerService(
+            catalogStore: catalogStore,
+            residualSnapshotStore: ResidualDiscoverySnapshotStore(
+                builder: ResidualDiscoverySnapshotBuilder(
+                    rootURLs: roots,
+                    fileSystem: ApplicationScanResidualFileSystem(),
+                    ruleStore: ApplicationAssociationRuleStore(
+                        data: Data(#"{"version":1,"applications":[]}"#.utf8),
+                        rootURLs: roots
+                    ),
+                    measurementProvider: EmptyApplicationScanMeasurementProvider()
+                )
+            ),
+            configuredApplicationRoots: [applications.path],
+            identityProvider: POSIXFileIdentityProvider(),
+            homeDirectory: home.path
+        )
+        let events = LockedApplicationScanEvents()
+        let scan = Task {
+            await service.scanApplications { events.append($0) }
+        }
+
+        await traversalGate.waitUntilStarted()
+
+        #expect(events.values == [.discovered("Fast", 1_024)])
+        await traversalGate.release()
+        let snapshot = await scan.value
+        #expect(snapshot.catalog.applications.map(\.name) == ["Fast", "Slow"])
+    }
+
+    @Test("协议级显式刷新在父目录 mtime 不变时仍重建 generation 和大小")
+    func protocolRefreshInvalidatesRealStoresWithoutParentMTimeChange() async throws {
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("application-explicit-refresh-\(UUID().uuidString)", isDirectory: true)
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let home = temporary.appendingPathComponent("Home", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let appURL = try createApplicationScanFixtureApp(
+            name: "Mutable",
+            bundleID: "com.example.mutable",
+            root: applications
+        )
+        let payload = appURL.appendingPathComponent("Contents/Payload")
+        try Data(repeating: 0x1, count: 32).write(to: payload)
+        let rootDate = try #require(
+            FileManager.default.attributesOfItem(atPath: applications.path)[.modificationDate] as? Date
+        )
+        let catalogStore = ApplicationCatalogStore(
+            roots: [applications.path],
+            sizeProvider: PayloadApplicationScanSizeProvider(),
+            traversalBuilder: EmptyApplicationScanTraversalBuilder(),
+            identityProvider: POSIXFileIdentityProvider()
+        )
+        let roots = ApplicationAssociationRuleStore.defaultRootURLs(homeDirectory: home.path)
+        let concrete = AppUninstallerService(
+            catalogStore: catalogStore,
+            residualSnapshotStore: ResidualDiscoverySnapshotStore(
+                builder: ResidualDiscoverySnapshotBuilder(
+                    rootURLs: roots,
+                    fileSystem: ApplicationScanResidualFileSystem(),
+                    ruleStore: ApplicationAssociationRuleStore(
+                        data: Data(#"{"version":1,"applications":[]}"#.utf8),
+                        rootURLs: roots
+                    ),
+                    measurementProvider: EmptyApplicationScanMeasurementProvider()
+                )
+            ),
+            configuredApplicationRoots: [applications.path],
+            identityProvider: POSIXFileIdentityProvider(),
+            homeDirectory: home.path
+        )
+        let service: any AppUninstalling = concrete
+
+        let first = await service.scanApplications(onEvent: nil)
+        try Data(repeating: 0x2, count: 96).write(to: payload)
+        try FileManager.default.setAttributes(
+            [.modificationDate: rootDate],
+            ofItemAtPath: applications.path
+        )
+
+        await service.refreshApplications()
+        let second = await service.scanApplications(onEvent: nil)
+
+        #expect(first.catalog.generation != second.catalog.generation)
+        #expect(first.catalog.applications.first?.bundleSize == 32)
+        #expect(second.catalog.applications.first?.bundleSize == 96)
+    }
+
     @Test("并发完整扫描只构建一个 generation，晚订阅者收到确定性重放")
     func concurrentScansShareBuildAndReplayEvents() async throws {
         try await withApplicationScanFixture(applicationCount: 3, gatedResidualBuild: true) { fixture in
@@ -407,6 +528,74 @@ private final class CountingApplicationScanSizeProvider: ApplicationBundleSizePr
     }
 }
 
+private struct SelectiveApplicationScanSizeProvider: ApplicationBundleSizeProviding {
+    let sizesByName: [String: Int64]
+
+    func physicalSize(at appURL: URL) -> Int64? {
+        sizesByName[appURL.lastPathComponent]
+    }
+}
+
+private struct PayloadApplicationScanSizeProvider: ApplicationBundleSizeProviding {
+    func physicalSize(at appURL: URL) -> Int64? {
+        let payload = appURL.appendingPathComponent("Contents/Payload")
+        let size = try? FileManager.default.attributesOfItem(atPath: payload.path)[.size] as? NSNumber
+        return size?.int64Value
+    }
+}
+
+private actor ApplicationScanAsyncTraversalGate {
+    private var started = false
+    private var released = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var releaseWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func wait() async {
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        guard !released else { return }
+        await withCheckedContinuation { releaseWaiters.append($0) }
+    }
+
+    func waitUntilStarted() async {
+        guard !started else { return }
+        await withCheckedContinuation { startWaiters.append($0) }
+    }
+
+    func release() {
+        released = true
+        let waiters = releaseWaiters
+        releaseWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+    }
+}
+
+private actor GatedApplicationScanTraversalBuilder: TraversalSnapshotBuilding {
+    let gate: ApplicationScanAsyncTraversalGate
+
+    init(gate: ApplicationScanAsyncTraversalGate) {
+        self.gate = gate
+    }
+
+    func build(root: String) async throws -> TraversalSnapshot {
+        await gate.wait()
+        return TraversalSnapshot(
+            root: root,
+            directories: [
+                TraversalRootPlanner.normalized(root): DirectorySizeMeasurement(
+                    allocatedBytes: 2_048,
+                    entryCount: 1,
+                    completed: true
+                ),
+            ],
+            identities: [:],
+            visitedEntryCount: 1
+        )
+    }
+}
+
 private final class ApplicationScanBuildGate: @unchecked Sendable {
     private let condition = NSCondition()
     private var started = false
@@ -661,11 +850,12 @@ private func withApplicationScanFixture(
     ))
 }
 
+@discardableResult
 private func createApplicationScanFixtureApp(
     name: String,
     bundleID: String,
     root: URL
-) throws {
+) throws -> URL {
     let contents = root
         .appendingPathComponent("\(name).app", isDirectory: true)
         .appendingPathComponent("Contents", isDirectory: true)
@@ -680,4 +870,5 @@ private func createApplicationScanFixtureApp(
         options: 0
     )
     try data.write(to: contents.appendingPathComponent("Info.plist"))
+    return contents.deletingLastPathComponent()
 }

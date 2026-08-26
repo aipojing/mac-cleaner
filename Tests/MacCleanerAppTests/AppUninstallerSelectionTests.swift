@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import MacCleanerCore
 import Testing
@@ -31,6 +32,8 @@ private actor ImmediateSnapshotService: AppUninstalling {
             completedAt: .now
         )
     }
+
+    func refreshApplications() async {}
 
     func scanApplications(
         onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
@@ -73,6 +76,15 @@ private actor CompletionGate {
     func wait(for expected: Int = 1) async {
         guard count < expected else { return }
         await withCheckedContinuation { waiters.append((expected, $0)) }
+    }
+}
+
+private final class CountingApplicationIconProvider: ApplicationIconProviding {
+    private(set) var callCount = 0
+
+    func icon(for app: InstalledApp) -> NSImage {
+        callCount += 1
+        return NSImage(size: NSSize(width: 32, height: 32))
     }
 }
 
@@ -159,9 +171,14 @@ struct AppUninstallerSelectionTests {
         await gate.wait()
         viewModel.selectApp(app)
 
+        #expect(viewModel.bulkSelectableResidualCount == 1)
+        #expect(viewModel.selectedBulkResidualCount == 0)
+        #expect(viewModel.bulkSelectionActionTitle == "选择专属项")
         viewModel.toggleSelectAllResiduals()
         #expect(viewModel.selectedResidualPaths == [exclusive.path])
         #expect(viewModel.areAllSelectableResidualsSelected)
+        #expect(viewModel.selectedBulkResidualCount == 1)
+        #expect(viewModel.bulkSelectionActionTitle == "取消选择专属项")
 
         for item in [shared, heuristic, unknown] {
             #expect(viewModel.canSelect(item))
@@ -175,6 +192,8 @@ struct AppUninstallerSelectionTests {
         viewModel.toggleSelectAllResiduals()
         #expect(!viewModel.selectedResidualPaths.contains(exclusive.path))
         #expect(viewModel.selectedResidualPaths == [shared.path, heuristic.path, unknown.path])
+        #expect(viewModel.selectedBulkResidualCount == 0)
+        #expect(viewModel.bulkSelectionActionTitle == "选择专属项")
     }
 
     @Test("搜索只过滤内存 catalog 且不改变当前选择")
@@ -194,6 +213,35 @@ struct AppUninstallerSelectionTests {
         #expect(viewModel.selectedResidualPaths.isEmpty)
         #expect(await service.scanCallCount == 1)
         #expect(await service.findResidualsCallCount == 0)
+    }
+
+    @Test("图标每个 catalogKey 每个会话只加载一次，渲染与切换只读字典")
+    func iconLookupUsesSessionMemoryCache() async {
+        let first = selectionApp(name: "First", bundleID: "com.example.first")
+        let second = selectionApp(name: "Second", bundleID: "com.example.second")
+        let service = ImmediateSnapshotService(apps: [first, second], residualsByKey: [:])
+        let provider = CountingApplicationIconProvider()
+        let gate = CompletionGate()
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            iconProvider: provider
+        ) { event in
+            await gate.record(event)
+        }
+
+        viewModel.loadApps()
+        await gate.wait()
+        #expect(provider.callCount == 2)
+
+        for index in 0..<200 {
+            let app = index.isMultiple(of: 2) ? first : second
+            viewModel.selectApp(app)
+            _ = viewModel.cachedIcon(for: app)
+            _ = viewModel.cachedIcon(for: app)
+        }
+
+        #expect(provider.callCount == 2)
+        #expect(await service.scanCallCount == 1)
     }
 
     private func makeViewModel(
