@@ -14,7 +14,8 @@ let package = Package(
     targets: [
         .target(
             name: "MacCleanerCore",
-            dependencies: []
+            dependencies: [],
+            resources: [.process("Resources")]
         ),
         .executableTarget(
             name: "MacCleanerCLI",
