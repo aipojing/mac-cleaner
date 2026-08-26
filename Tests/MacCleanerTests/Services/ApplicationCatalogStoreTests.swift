@@ -125,6 +125,49 @@ struct ApplicationCatalogStoreTests {
         }
     }
 
+    @Test("类型检查后变成根外符号链接的 app 会在 canonicalize 后拒绝")
+    func rejectsApplicationReplacedByOutsideSymlinkBeforeCanonicalization() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            let candidate = try createApplication(
+                named: "Candidate",
+                bundleID: "com.example.candidate",
+                in: applications
+            )
+            let external = temporary.appendingPathComponent("External", isDirectory: true)
+            let externalApp = try createApplication(
+                named: "External",
+                bundleID: "com.example.external",
+                in: external
+            )
+            let canonicalizer = ReplacingCatalogCanonicalizer(
+                candidate: candidate,
+                replacement: externalApp
+            )
+            let sizes = RecordingApplicationBundleSizeProvider(size: 100)
+            let traversals = CatalogCountingTraversalSnapshotBuilder(sizes: [:])
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: sizes,
+                traversalBuilder: traversals,
+                identityProvider: StubFileIdentityProvider(),
+                pathCanonicalizer: { [canonicalizer] url in
+                    canonicalizer.canonicalPath(url)
+                }
+            )
+
+            let catalog = try await store.catalog()
+
+            #expect(catalog.applications.isEmpty)
+            #expect(catalog.diagnostics.contains {
+                $0.reason == .outsideConfiguredRoot
+                    && $0.detail.contains(canonicalPath(externalApp))
+            })
+            #expect(sizes.requestedPaths.isEmpty)
+            #expect(await traversals.totalBuildCount == 0)
+        }
+    }
+
     @Test("本地化名称优先级与既有 resolvedName 一致")
     func localizedDisplayNameHasHighestPriority() async throws {
         try await withCatalogTemporaryDirectory { temporary in
@@ -264,6 +307,115 @@ struct ApplicationCatalogStoreTests {
         }
     }
 
+    @Test("中途加入共享 build 的 listener 会 replay 已发布应用")
+    func concurrentListenerReplaysPublishedApplications() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            _ = try createApplication(named: "A-First", bundleID: "com.example.first", in: applications)
+            _ = try createApplication(named: "B-Second", bundleID: "com.example.second", in: applications)
+            let sizes = SecondCallGatedApplicationBundleSizeProvider(size: 41)
+            let firstEvents = LockedCatalogEvents()
+            let secondEvents = LockedCatalogEvents()
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: sizes,
+                traversalBuilder: CatalogCountingTraversalSnapshotBuilder(sizes: [:]),
+                identityProvider: StubFileIdentityProvider()
+            )
+            let first = Task {
+                try await store.catalog { app in
+                    firstEvents.append(name: app.name, size: app.bundleSize)
+                }
+            }
+            await sizes.waitUntilSecondCallStarts()
+
+            let second = Task {
+                try await store.catalog { app in
+                    secondEvents.append(name: app.name, size: app.bundleSize)
+                }
+            }
+            #expect(await waitForCatalogEventCount(1, in: secondEvents))
+            sizes.releaseSecondCall()
+            let (firstCatalog, secondCatalog) = try await (first.value, second.value)
+
+            #expect(firstCatalog.generation == secondCatalog.generation)
+            #expect(firstEvents.values.map(\.name) == ["A-First", "B-Second"])
+            #expect(secondEvents.values.map(\.name) == ["A-First", "B-Second"])
+            #expect(sizes.totalCallCount == 2)
+        }
+    }
+
+    @Test("单个 waiter 取消会移除 listener 但共享 build 继续")
+    func cancellingOneWaiterKeepsSharedBuildAlive() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            _ = try createApplication(named: "Shared", bundleID: "com.example.shared", in: applications)
+            let sizes = GatedApplicationBundleSizeProvider(size: 53)
+            let cancelledEvents = LockedCatalogEvents()
+            let cancelledCompletion = CatalogCompletionFlag()
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: sizes,
+                traversalBuilder: CatalogCountingTraversalSnapshotBuilder(sizes: [:]),
+                identityProvider: StubFileIdentityProvider()
+            )
+            let cancelled = Task {
+                try await store.catalog { app in
+                    cancelledEvents.append(name: app.name, size: app.bundleSize)
+                }
+            }
+            Task.detached {
+                _ = await cancelled.result
+                await cancelledCompletion.markCompleted()
+            }
+            await sizes.waitUntilFirstCallStarts()
+            let survivor = Task { try await store.catalog() }
+            await Task.yield()
+
+            cancelled.cancel()
+            let cancelledPromptly = await waitForCatalogCompletion(cancelledCompletion)
+            sizes.releaseFirstCall()
+            let catalog = try await survivor.value
+
+            #expect(cancelledPromptly)
+            #expect(catalog.applications.map(\.name) == ["Shared"])
+            #expect(cancelledEvents.values.isEmpty)
+            #expect(!sizes.firstCallWasCancelled)
+            #expect(sizes.totalCallCount == 1)
+        }
+    }
+
+    @Test("失败 build 不进入 catalog 缓存")
+    func buildFailureIsNotCached() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            let app = try createApplication(named: "Retry", bundleID: "com.example.retry", in: applications)
+            let appPath = canonicalPath(app)
+            let traversals = FailOnceCatalogTraversalSnapshotBuilder(size: 65)
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: StubApplicationBundleSizeProvider(values: [:]),
+                traversalBuilder: traversals,
+                identityProvider: StubFileIdentityProvider()
+            )
+
+            do {
+                _ = try await store.catalog()
+                Issue.record("第一次 build 应失败")
+            } catch is CancellationError {
+                // Expected.
+            }
+            let retried = try await store.catalog()
+
+            #expect(retried.applications.first?.path == appPath)
+            #expect(retried.applications.first?.bundleSize == 65)
+            #expect(await traversals.totalBuildCount == 2)
+        }
+    }
+
     @Test("只有根 mtime 变化或 refresh 才失效")
     func cacheInvalidatesOnRootModificationOrRefresh() async throws {
         try await withCatalogTemporaryDirectory { temporary in
@@ -323,6 +475,97 @@ struct ApplicationCatalogStoreTests {
             } catch is CancellationError {
                 // Expected.
             }
+        }
+    }
+
+    @Test("refresh 发生在最后一次 Spotlight 查询期间时旧 catalog 不会返回或发布")
+    func refreshRejectsOldGenerationBlockedInLastSizeLookup() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            _ = try createApplication(
+                named: "Generation",
+                bundleID: "com.example.generation",
+                in: applications
+            )
+            let sizes = GatedApplicationBundleSizeProvider(size: 77)
+            let oldEvents = LockedCatalogEvents()
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: sizes,
+                traversalBuilder: CatalogCountingTraversalSnapshotBuilder(sizes: [:]),
+                identityProvider: StubFileIdentityProvider()
+            )
+            let oldGeneration = Task {
+                try await store.catalog { app in
+                    oldEvents.append(name: app.name, size: app.bundleSize)
+                }
+            }
+            await sizes.waitUntilFirstCallStarts()
+
+            await store.refresh()
+            let refreshed = try await store.catalog()
+            sizes.releaseFirstCall()
+
+            do {
+                _ = try await oldGeneration.value
+                Issue.record("旧 generation 不应在 refresh 后返回 stale catalog")
+            } catch is CancellationError {
+                // Expected.
+            }
+            let cached = try await store.catalog()
+            #expect(cached.generation == refreshed.generation)
+            #expect(oldEvents.values.isEmpty)
+        }
+    }
+
+    @Test("store 释放会取消不合作 build 且不保留 listener")
+    func releasingStoreCancelsBuildAndReleasesListener() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            _ = try createApplication(
+                named: "Lifecycle",
+                bundleID: "com.example.lifecycle",
+                in: applications
+            )
+            let sizes = GatedApplicationBundleSizeProvider(size: 91)
+            let storeReference = WeakCatalogReference<ApplicationCatalogStore>()
+            let listenerReference = WeakCatalogReference<CatalogListenerProbe>()
+            let requestCompletion = CatalogCompletionFlag()
+
+            do {
+                let store = ApplicationCatalogStore(
+                    roots: [applications.path],
+                    sizeProvider: sizes,
+                    traversalBuilder: CatalogCountingTraversalSnapshotBuilder(sizes: [:]),
+                    identityProvider: StubFileIdentityProvider()
+                )
+                let listener = CatalogListenerProbe()
+                storeReference.value = store
+                listenerReference.value = listener
+                let request = Task {
+                    try await store.catalog { [listener] _ in
+                        listener.recordEvent()
+                    }
+                }
+                Task.detached {
+                    _ = await request.result
+                    await requestCompletion.markCompleted()
+                }
+                await sizes.waitUntilFirstCallStarts()
+
+                request.cancel()
+                #expect(await waitForCatalogCompletion(requestCompletion))
+            }
+
+            await Task.yield()
+            #expect(storeReference.value == nil)
+            #expect(listenerReference.value == nil)
+
+            sizes.releaseFirstCall()
+            await sizes.waitUntilFirstCallFinishes()
+            #expect(sizes.firstCallWasCancelled)
         }
     }
 
@@ -390,6 +633,233 @@ private struct StubApplicationBundleSizeProvider: ApplicationBundleSizeProviding
     }
 }
 
+private final class RecordingApplicationBundleSizeProvider: ApplicationBundleSizeProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private let size: Int64
+    private var paths: [String] = []
+
+    init(size: Int64) {
+        self.size = size
+    }
+
+    var requestedPaths: [String] {
+        lock.withLock { paths }
+    }
+
+    func physicalSize(at appURL: URL) -> Int64? {
+        lock.withLock { paths.append(canonicalPath(appURL)) }
+        return size
+    }
+}
+
+private final class ReplacingCatalogCanonicalizer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let candidate: URL
+    private let replacement: URL
+    private var replaced = false
+
+    init(candidate: URL, replacement: URL) {
+        self.candidate = candidate.standardizedFileURL
+        self.replacement = replacement
+    }
+
+    func canonicalPath(_ url: URL) -> String {
+        lock.withLock {
+            if !replaced && url.standardizedFileURL.path == candidate.path {
+                replaced = true
+                try? FileManager.default.removeItem(at: candidate)
+                try? FileManager.default.createSymbolicLink(
+                    at: candidate,
+                    withDestinationURL: replacement
+                )
+            }
+            return url.resolvingSymlinksInPath().standardizedFileURL.path
+        }
+    }
+}
+
+private final class GatedApplicationBundleSizeProvider: ApplicationBundleSizeProviding, @unchecked Sendable {
+    private let condition = NSCondition()
+    private let size: Int64
+    private var callCount = 0
+    private var firstCallStarted = false
+    private var firstCallReleased = false
+    private var firstCallFinished = false
+    private var firstCallObservedCancellation = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+    private var finishWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(size: Int64) {
+        self.size = size
+    }
+
+    func physicalSize(at appURL: URL) -> Int64? {
+        condition.lock()
+        callCount += 1
+        guard callCount == 1 else {
+            condition.unlock()
+            return size
+        }
+
+        firstCallStarted = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+        while !firstCallReleased {
+            condition.wait()
+        }
+        firstCallObservedCancellation = Task.isCancelled
+        firstCallFinished = true
+        let finishWaiters = finishWaiters
+        self.finishWaiters.removeAll()
+        condition.unlock()
+        for waiter in finishWaiters { waiter.resume() }
+        return size
+    }
+
+    func waitUntilFirstCallStarts() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if firstCallStarted {
+                condition.unlock()
+                continuation.resume()
+            } else {
+                startWaiters.append(continuation)
+                condition.unlock()
+            }
+        }
+    }
+
+    func releaseFirstCall() {
+        condition.lock()
+        firstCallReleased = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func waitUntilFirstCallFinishes() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if firstCallFinished {
+                condition.unlock()
+                continuation.resume()
+            } else {
+                finishWaiters.append(continuation)
+                condition.unlock()
+            }
+        }
+    }
+
+    var firstCallWasCancelled: Bool {
+        condition.withLock { firstCallObservedCancellation }
+    }
+
+    var totalCallCount: Int {
+        condition.withLock { callCount }
+    }
+}
+
+private final class SecondCallGatedApplicationBundleSizeProvider: ApplicationBundleSizeProviding, @unchecked Sendable {
+    private let condition = NSCondition()
+    private let size: Int64
+    private var callCount = 0
+    private var secondCallStarted = false
+    private var secondCallReleased = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+
+    init(size: Int64) {
+        self.size = size
+    }
+
+    func physicalSize(at appURL: URL) -> Int64? {
+        condition.lock()
+        callCount += 1
+        guard callCount == 2 else {
+            condition.unlock()
+            return size
+        }
+        secondCallStarted = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+        while !secondCallReleased {
+            condition.wait()
+        }
+        condition.unlock()
+        return size
+    }
+
+    func waitUntilSecondCallStarts() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if secondCallStarted {
+                condition.unlock()
+                continuation.resume()
+            } else {
+                startWaiters.append(continuation)
+                condition.unlock()
+            }
+        }
+    }
+
+    func releaseSecondCall() {
+        condition.lock()
+        secondCallReleased = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    var totalCallCount: Int {
+        condition.withLock { callCount }
+    }
+}
+
+private final class WeakCatalogReference<Value: AnyObject>: @unchecked Sendable {
+    weak var value: Value?
+}
+
+private final class CatalogListenerProbe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var eventCount = 0
+
+    func recordEvent() {
+        lock.withLock { eventCount += 1 }
+    }
+}
+
+private actor CatalogCompletionFlag {
+    private var completed = false
+
+    func markCompleted() {
+        completed = true
+    }
+
+    var isCompleted: Bool { completed }
+}
+
+private func waitForCatalogCompletion(
+    _ completion: CatalogCompletionFlag,
+    attempts: Int = 40
+) async -> Bool {
+    for _ in 0..<attempts {
+        if await completion.isCompleted { return true }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return await completion.isCompleted
+}
+
+private func waitForCatalogEventCount(
+    _ expectedCount: Int,
+    in events: LockedCatalogEvents,
+    attempts: Int = 40
+) async -> Bool {
+    for _ in 0..<attempts {
+        if events.values.count >= expectedCount { return true }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return events.values.count >= expectedCount
+}
+
 private actor CatalogCountingTraversalSnapshotBuilder: TraversalSnapshotBuilding {
     private let sizes: [String: Int64]
     private let delayNanoseconds: UInt64
@@ -413,6 +883,37 @@ private actor CatalogCountingTraversalSnapshotBuilder: TraversalSnapshotBuilding
             directories: [
                 root: DirectorySizeMeasurement(
                     allocatedBytes: sizes[root] ?? 0,
+                    entryCount: 1,
+                    completed: true
+                ),
+            ],
+            identities: [:],
+            visitedEntryCount: 1
+        )
+    }
+}
+
+private actor FailOnceCatalogTraversalSnapshotBuilder: TraversalSnapshotBuilding {
+    private let size: Int64
+    private var buildCount = 0
+
+    init(size: Int64) {
+        self.size = size
+    }
+
+    var totalBuildCount: Int { buildCount }
+
+    func build(root: String) async throws -> TraversalSnapshot {
+        buildCount += 1
+        if buildCount == 1 {
+            throw CancellationError()
+        }
+        let root = TraversalRootPlanner.normalized(root)
+        return TraversalSnapshot(
+            root: root,
+            directories: [
+                root: DirectorySizeMeasurement(
+                    allocatedBytes: size,
                     entryCount: 1,
                     completed: true
                 ),

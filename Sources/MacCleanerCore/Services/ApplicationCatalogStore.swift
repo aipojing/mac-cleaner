@@ -1,7 +1,24 @@
 import Foundation
 
+private let applicationCatalogCanonicalPath: @Sendable (URL) -> String = { url in
+    url.resolvingSymlinksInPath().standardizedFileURL.path
+}
+
 public actor ApplicationCatalogStore {
     public typealias DiscoveryHandler = @Sendable (InstalledApp) -> Void
+
+    private actor EventRelay {
+        private weak var store: ApplicationCatalogStore?
+
+        init(store: ApplicationCatalogStore) {
+            self.store = store
+        }
+
+        func publish(_ application: InstalledApp, buildID: UUID) async {
+            guard let store else { return }
+            await store.publish(application, buildID: buildID)
+        }
+    }
 
     private struct RootSignature: Hashable, Sendable {
         let path: String
@@ -62,10 +79,16 @@ public actor ApplicationCatalogStore {
         let diagnostic: ApplicationCatalogDiagnostic?
     }
 
+    private struct ApplicationCandidate: Sendable {
+        let sourcePath: String
+        let canonicalRoot: String
+    }
+
     private let roots: [String]
     private let sizeProvider: any ApplicationBundleSizeProviding
     private let traversalBuilder: any TraversalSnapshotBuilding
     private let identityProvider: any FileIdentityProviding
+    private let pathCanonicalizer: @Sendable (URL) -> String
     private var cached: CachedCatalog?
     private var building: BuildingCatalog?
 
@@ -85,6 +108,7 @@ public actor ApplicationCatalogStore {
         self.sizeProvider = sizeProvider
         self.traversalBuilder = TraversalSnapshotBuilder()
         self.identityProvider = identityProvider
+        self.pathCanonicalizer = applicationCatalogCanonicalPath
     }
 
     public init(
@@ -96,24 +120,31 @@ public actor ApplicationCatalogStore {
         self.sizeProvider = sizeProvider
         self.traversalBuilder = TraversalSnapshotBuilder()
         self.identityProvider = identityProvider
+        self.pathCanonicalizer = applicationCatalogCanonicalPath
     }
 
     init(
         roots: [String],
         sizeProvider: any ApplicationBundleSizeProviding,
         traversalBuilder: any TraversalSnapshotBuilding,
-        identityProvider: any FileIdentityProviding
+        identityProvider: any FileIdentityProviding,
+        pathCanonicalizer: @escaping @Sendable (URL) -> String = applicationCatalogCanonicalPath
     ) {
         self.roots = Self.normalizedRoots(roots)
         self.sizeProvider = sizeProvider
         self.traversalBuilder = traversalBuilder
         self.identityProvider = identityProvider
+        self.pathCanonicalizer = pathCanonicalizer
+    }
+
+    deinit {
+        building?.task.cancel()
     }
 
     public func catalog(
         onDiscovered: DiscoveryHandler? = nil
     ) async throws -> InstalledApplicationCatalog {
-        let signatures = Self.rootSignatures(roots)
+        let signatures = Self.rootSignatures(roots, canonicalize: pathCanonicalizer)
         if let cached, cached.signatures == signatures {
             if let onDiscovered {
                 for app in cached.catalog.applications {
@@ -144,16 +175,18 @@ public actor ApplicationCatalogStore {
             let sizeProvider = self.sizeProvider
             let traversalBuilder = self.traversalBuilder
             let identityProvider = self.identityProvider
-            let catalogStore = self
+            let pathCanonicalizer = self.pathCanonicalizer
+            let eventRelay = EventRelay(store: self)
             let task = Task.detached {
                 try await Self.buildCatalog(
                     generation: generation,
                     roots: roots,
                     sizeProvider: sizeProvider,
                     traversalBuilder: traversalBuilder,
-                    identityProvider: identityProvider
+                    identityProvider: identityProvider,
+                    canonicalize: pathCanonicalizer
                 ) { app in
-                    await catalogStore.publish(app, buildID: id)
+                    await eventRelay.publish(app, buildID: id)
                 }
             }
             self.building = BuildingCatalog(
@@ -165,10 +198,20 @@ public actor ApplicationCatalogStore {
             )
             self.cached = nil
             buildID = id
-            return try await finish(task: task, buildID: buildID, signatures: signatures)
+            return try await finish(
+                task: task,
+                buildID: buildID,
+                listenerID: listenerID,
+                signatures: signatures
+            )
         }
 
-        return try await finish(task: task, buildID: buildID, signatures: signatures)
+        return try await finish(
+            task: task,
+            buildID: buildID,
+            listenerID: listenerID,
+            signatures: signatures
+        )
     }
 
     public func refresh() {
@@ -180,20 +223,46 @@ public actor ApplicationCatalogStore {
     private func finish(
         task: Task<InstalledApplicationCatalog, Error>,
         buildID: UUID,
+        listenerID: UUID,
         signatures: [RootSignature]
     ) async throws -> InstalledApplicationCatalog {
+        defer { removeListener(listenerID, buildID: buildID) }
         do {
-            let catalog = try await task.value
+            let catalog = try await Self.waitForSharedBuild(task)
+            try Task.checkCancellation()
+            let isCurrentBuild = building?.id == buildID
+            let isCommittedBuild = cached?.signatures == signatures
+                && cached?.catalog.generation == catalog.generation
+            guard isCurrentBuild || isCommittedBuild else {
+                throw CancellationError()
+            }
             if building?.id == buildID {
                 cached = CachedCatalog(signatures: signatures, catalog: catalog)
                 building = nil
             }
             return catalog
         } catch {
-            if building?.id == buildID {
+            if !Task.isCancelled, building?.id == buildID {
                 building = nil
             }
             throw error
+        }
+    }
+
+    private func removeListener(_ listenerID: UUID, buildID: UUID) {
+        guard var building, building.id == buildID else { return }
+        building.listeners.removeValue(forKey: listenerID)
+        self.building = building
+    }
+
+    private nonisolated static func waitForSharedBuild(
+        _ task: Task<InstalledApplicationCatalog, Error>
+    ) async throws -> InstalledApplicationCatalog {
+        let waiter = CatalogBuildWaiter<InstalledApplicationCatalog>()
+        return try await withTaskCancellationHandler {
+            try await waiter.value(of: task)
+        } onCancel: {
+            waiter.cancel()
         }
     }
 
@@ -213,10 +282,11 @@ public actor ApplicationCatalogStore {
         sizeProvider: any ApplicationBundleSizeProviding,
         traversalBuilder: any TraversalSnapshotBuilding,
         identityProvider: any FileIdentityProviding,
+        canonicalize: @escaping @Sendable (URL) -> String,
         publish: @escaping @Sendable (InstalledApp) async -> Void
     ) async throws -> InstalledApplicationCatalog {
         try Task.checkCancellation()
-        let discovery = discoverApplicationPaths(roots: roots)
+        let discovery = discoverApplicationPaths(roots: roots, canonicalize: canonicalize)
         var applications: [InstalledApp] = []
         var missing: [ApplicationDraft] = []
         var diagnostics = discovery.diagnostics
@@ -226,10 +296,14 @@ public actor ApplicationCatalogStore {
             let outcome = parseApplication(at: path, identityProvider: identityProvider)
             diagnostics.append(contentsOf: outcome.diagnostics)
             guard let draft = outcome.draft else { continue }
-            if let size = sizeProvider.physicalSize(at: URL(fileURLWithPath: draft.path)), size > 0 {
+            let spotlightSize = sizeProvider.physicalSize(at: URL(fileURLWithPath: draft.path))
+            try Task.checkCancellation()
+            if let size = spotlightSize, size > 0 {
                 let app = draft.application(size: size)
                 applications.append(app)
+                try Task.checkCancellation()
                 await publish(app)
+                try Task.checkCancellation()
             } else {
                 missing.append(draft)
             }
@@ -276,7 +350,9 @@ public actor ApplicationCatalogStore {
                     if let diagnostic = outcome.diagnostic {
                         diagnostics.append(diagnostic)
                     }
+                    try Task.checkCancellation()
                     await publish(outcome.application)
+                    try Task.checkCancellation()
                 }
             }
         }
@@ -290,6 +366,7 @@ public actor ApplicationCatalogStore {
         diagnostics.sort {
             $0.path == $1.path ? $0.reason.rawValue < $1.reason.rawValue : $0.path < $1.path
         }
+        try Task.checkCancellation()
         return InstalledApplicationCatalog(
             generation: generation,
             applications: applications,
@@ -298,16 +375,17 @@ public actor ApplicationCatalogStore {
     }
 
     private nonisolated static func discoverApplicationPaths(
-        roots: [String]
+        roots: [String],
+        canonicalize: @Sendable (URL) -> String
     ) -> (paths: [String], diagnostics: [ApplicationCatalogDiagnostic]) {
         let fileManager = FileManager.default
-        var candidates: [String] = []
+        var candidates: [ApplicationCandidate] = []
         var diagnostics: [ApplicationCatalogDiagnostic] = []
 
         for root in roots.sorted() {
             if root == "/System/Applications" { continue }
             let rootURL = URL(fileURLWithPath: root, isDirectory: true)
-            let canonicalRoot = canonicalPath(rootURL)
+            let canonicalRoot = canonicalize(rootURL)
             let directItems: [URL]
             do {
                 directItems = try directoryContents(at: rootURL, fileManager: fileManager)
@@ -324,23 +402,39 @@ public actor ApplicationCatalogStore {
 
             for item in directItems {
                 if isApplication(item) {
-                    candidates.append(item.path)
+                    candidates.append(ApplicationCandidate(
+                        sourcePath: item.path,
+                        canonicalRoot: canonicalRoot
+                    ))
                     continue
                 }
                 guard isDirectory(item),
-                      TraversalRootPlanner.contains(canonicalRoot, path: canonicalPath(item))
+                      TraversalRootPlanner.contains(canonicalRoot, path: canonicalize(item))
                 else { continue }
                 guard let nestedItems = try? directoryContents(at: item, fileManager: fileManager) else {
                     continue
                 }
-                candidates.append(contentsOf: nestedItems.filter(isApplication).map(\.path))
+                candidates.append(contentsOf: nestedItems.filter(isApplication).map {
+                    ApplicationCandidate(
+                        sourcePath: $0.path,
+                        canonicalRoot: canonicalRoot
+                    )
+                })
             }
         }
 
         var seenCanonicalPaths: Set<String> = []
         var paths: [String] = []
-        for candidate in candidates.sorted() {
-            let path = canonicalPath(URL(fileURLWithPath: candidate, isDirectory: true))
+        for candidate in candidates.sorted(by: { $0.sourcePath < $1.sourcePath }) {
+            let path = canonicalize(URL(fileURLWithPath: candidate.sourcePath, isDirectory: true))
+            guard TraversalRootPlanner.contains(candidate.canonicalRoot, path: path) else {
+                diagnostics.append(ApplicationCatalogDiagnostic(
+                    path: candidate.sourcePath,
+                    reason: .outsideConfiguredRoot,
+                    detail: "Canonical path escaped configured root: \(path)"
+                ))
+                continue
+            }
             guard seenCanonicalPaths.insert(path).inserted else { continue }
             paths.append(path)
         }
@@ -502,15 +596,14 @@ public actor ApplicationCatalogStore {
         (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
     }
 
-    private nonisolated static func canonicalPath(_ url: URL) -> String {
-        url.resolvingSymlinksInPath().standardizedFileURL.path
-    }
-
     private nonisolated static func normalizedRoots(_ roots: [String]) -> [String] {
         Array(Set(roots.map { TraversalRootPlanner.normalized($0) })).sorted()
     }
 
-    private nonisolated static func rootSignatures(_ roots: [String]) -> [RootSignature] {
+    private nonisolated static func rootSignatures(
+        _ roots: [String],
+        canonicalize: @Sendable (URL) -> String
+    ) -> [RootSignature] {
         var signatures: [RootSignature] = []
         for root in roots where root != "/System/Applications" {
             let rootState = rootSignature(at: root)
@@ -518,13 +611,13 @@ public actor ApplicationCatalogStore {
             guard rootState.exists else { continue }
 
             let rootURL = URL(fileURLWithPath: root, isDirectory: true)
-            let canonicalRoot = canonicalPath(rootURL)
+            let canonicalRoot = canonicalize(rootURL)
             guard let items = try? directoryContents(
                 at: rootURL,
                 fileManager: FileManager.default
             ) else { continue }
             for item in items where !isApplication(item) && isDirectory(item) {
-                let categoryPath = canonicalPath(item)
+                let categoryPath = canonicalize(item)
                 guard TraversalRootPlanner.contains(canonicalRoot, path: categoryPath) else {
                     continue
                 }
@@ -551,5 +644,51 @@ public actor ApplicationCatalogStore {
             modificationNanoseconds: Int64((date?.timeIntervalSince1970 ?? 0) * 1_000_000_000),
             fileNumber: fileNumber
         )
+    }
+}
+
+private final class CatalogBuildWaiter<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Result<Value, Error>, Never>?
+    private var result: Result<Value, Error>?
+
+    func value(of task: Task<Value, Error>) async throws -> Value {
+        Task.detached { [self] in
+            complete(await task.result)
+        }
+        let result = await withCheckedContinuation { continuation in
+            install(continuation)
+        }
+        return try result.get()
+    }
+
+    func cancel() {
+        complete(.failure(CancellationError()))
+    }
+
+    private func install(
+        _ continuation: CheckedContinuation<Result<Value, Error>, Never>
+    ) {
+        lock.lock()
+        if let result {
+            lock.unlock()
+            continuation.resume(returning: result)
+        } else {
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    private func complete(_ result: Result<Value, Error>) {
+        lock.lock()
+        guard self.result == nil else {
+            lock.unlock()
+            return
+        }
+        self.result = result
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: result)
     }
 }

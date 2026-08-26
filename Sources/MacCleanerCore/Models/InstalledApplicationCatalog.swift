@@ -12,6 +12,7 @@ public struct ApplicationCatalogKey: Hashable, Sendable, Codable {
 
 public enum ApplicationCatalogDiagnosticReason: String, Sendable, Codable {
     case unreadableRoot
+    case outsideConfiguredRoot
     case unreadableInfoPlist
     case invalidInfoPlist
     case missingBundleIdentifier
