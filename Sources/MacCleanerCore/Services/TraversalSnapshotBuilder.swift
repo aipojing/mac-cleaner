@@ -5,23 +5,44 @@ protocol TraversalSnapshotBuilding: Sendable {
     func build(root: String) async throws -> TraversalSnapshot
 }
 
+enum TraversalObjectAccounting: Sendable {
+    case disabled
+    case residualPhysicalObjects
+}
+
 public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
     private let executor: FileTraversalExecutor
+    private let objectAccounting: TraversalObjectAccounting
 
     public init() {
         self.executor = .shared
+        self.objectAccounting = .disabled
     }
 
     package init(executor: FileTraversalExecutor) {
         self.executor = executor
+        self.objectAccounting = .disabled
+    }
+
+    init(
+        executor: FileTraversalExecutor = .shared,
+        objectAccounting: TraversalObjectAccounting
+    ) {
+        self.executor = executor
+        self.objectAccounting = objectAccounting
     }
 
     var usesSharedTraversalExecutor: Bool { executor === FileTraversalExecutor.shared }
 
     public func build(root: String) async throws -> TraversalSnapshot {
         let normalizedRoot = TraversalRootPlanner.normalized(root)
+        let objectAccounting = objectAccounting
         return try await executor.run { cancellation in
-            try Self.buildSynchronously(root: normalizedRoot, cancellation: cancellation)
+            try Self.buildSynchronously(
+                root: normalizedRoot,
+                cancellation: cancellation,
+                objectAccounting: objectAccounting
+            )
         }
     }
 
@@ -38,17 +59,18 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
 
     private static func buildSynchronously(
         root: String,
-        cancellation: TraversalCancellationToken
+        cancellation: TraversalCancellationToken,
+        objectAccounting: TraversalObjectAccounting
     ) throws -> TraversalSnapshot {
         let cPath = root.withCString { strdup($0) }
         guard let cPath else {
-            return incompleteSnapshot(root: root)
+            return incompleteSnapshot(root: root, objectAccounting: objectAccounting)
         }
         defer { free(cPath) }
 
         var paths: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
         guard let traversal = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else {
-            return incompleteSnapshot(root: root)
+            return incompleteSnapshot(root: root, objectAccounting: objectAccounting)
         }
         defer { fts_close(traversal) }
 
@@ -96,12 +118,15 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
                 let size = seenObjects.insert(objectIdentity).inserted
                     ? max(0, Int64(statValue.st_blocks)) * 512
                     : 0
-                objectRecords.append(TraversalObjectRecord(
-                    path: path,
-                    identity: fileIdentity,
-                    allocatedBytes: max(0, Int64(statValue.st_blocks)) * 512,
-                    linkCount: UInt64(statValue.st_nlink)
-                ))
+                if objectAccounting == .residualPhysicalObjects {
+                    objectRecords.append(TraversalObjectRecord(
+                        path: path,
+                        device: fileIdentity.device,
+                        inode: fileIdentity.inode,
+                        allocatedBytes: max(0, Int64(statValue.st_blocks)) * 512,
+                        linkCount: UInt64(statValue.st_nlink)
+                    ))
+                }
                 addEntry(size: size, to: parentPath(of: path), accumulators: &accumulators)
                 ScanProgress.shared.report(path: path)
 
@@ -130,12 +155,20 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
                 completed: false
             )
         }
+        if objectAccounting == .residualPhysicalObjects {
+            return TraversalSnapshot(
+                root: root,
+                directories: directories,
+                identities: identities,
+                visitedEntryCount: visitedEntryCount,
+                objectRecords: objectRecords
+            )
+        }
         return TraversalSnapshot(
             root: root,
             directories: directories,
             identities: identities,
-            visitedEntryCount: visitedEntryCount,
-            objectRecords: objectRecords
+            visitedEntryCount: visitedEntryCount
         )
     }
 
@@ -197,8 +230,11 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
         return parent.isEmpty ? "/" : parent
     }
 
-    private static func incompleteSnapshot(root: String) -> TraversalSnapshot {
-        TraversalSnapshot(
+    private static func incompleteSnapshot(
+        root: String,
+        objectAccounting: TraversalObjectAccounting
+    ) -> TraversalSnapshot {
+        let snapshot = TraversalSnapshot(
             root: root,
             directories: [
                 root: DirectorySizeMeasurement(
@@ -209,6 +245,14 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
             ],
             identities: [:],
             visitedEntryCount: 0
+        )
+        guard objectAccounting == .residualPhysicalObjects else { return snapshot }
+        return TraversalSnapshot(
+            root: snapshot.root,
+            directories: snapshot.directories,
+            identities: snapshot.identities,
+            visitedEntryCount: snapshot.visitedEntryCount,
+            objectRecords: []
         )
     }
 }

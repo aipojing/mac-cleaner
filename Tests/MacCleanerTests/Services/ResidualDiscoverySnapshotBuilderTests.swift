@@ -115,6 +115,41 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(await measurements.callCount == measurementCallsBeforeQueries)
     }
 
+    @Test("launch program ownership scales with app path depth instead of installed app count")
+    func launchProgramLookupUsesCanonicalPathIndex() async throws {
+        let roots = fixtureRoots(prefix: "/launch-path-index")
+        let applications = (0..<200).map { index in
+            fixtureApp(
+                name: "Product\(index)",
+                bundleID: "com.vendor\(index).product\(index)",
+                path: "/Applications/Product\(index).app"
+            )
+        }
+        let launchRoot = roots[.launchAgents]!.path
+        let launchPaths = (0..<1_000).map { "\(launchRoot)/helper-\($0).plist" }
+        var entries = emptyEntries(roots: roots)
+        entries[launchRoot] = launchPaths.map { entry($0, directory: false) }
+        let data = Dictionary(uniqueKeysWithValues: launchPaths.enumerated().map { index, path in
+            (
+                path,
+                launchPlist(program: "\(applications[0].path)/Contents/Helpers/Nested.app/Contents/MacOS/helper-\(index)")
+            )
+        })
+        let fileSystem = CountingResidualFileSystem(entries: entries, data: data)
+
+        let snapshot = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: fileSystem,
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider()
+        ).build(catalog: InstalledApplicationCatalog(applications: applications))
+
+        #expect(snapshot.enumerationMetrics.launchPlistParseCount == launchPaths.count)
+        #expect(snapshot.enumerationMetrics.launchAppPathLookupCount == launchPaths.count * 2)
+        #expect(snapshot.residuals(for: applications[0]).totalItemCount == launchPaths.count)
+        #expect(launchPaths.allSatisfy { fileSystem.dataReadCount(at: $0) == 1 })
+    }
+
     @Test("ownership is conservative and rule plus generic hits deduplicate by canonical path")
     func ownershipEvidenceAndDeduplication() async throws {
         let roots = fixtureRoots(prefix: "/ownership-fixture")
@@ -239,6 +274,50 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(snapshot.diagnostics.contains { $0.path == unreadableLaunchPath })
     }
 
+    @Test("mixed ownership evidence always keeps the most conservative risk")
+    func mixedOwnershipCannotBecomeBulkSelectable() async throws {
+        let roots = fixtureRoots(prefix: "/mixed-ownership")
+        let app = fixtureApp(
+            name: "Foo",
+            bundleID: "com.acme.foo",
+            path: "/Applications/Foo.app"
+        )
+        let heuristicAndExclusive = roots[.caches]!.appendingPathComponent("Foo").path
+        let unknownAndExclusive = roots[.launchDaemons]!
+            .appendingPathComponent("com.acme.foo.plist").path
+        let sharedAndExclusive = roots[.groupContainers]!
+            .appendingPathComponent("group.com.acme.foo").path
+        var entries = emptyEntries(roots: roots)
+        entries[roots[.caches]!.path] = [entry(heuristicAndExclusive, directory: true)]
+        entries[roots[.launchDaemons]!.path] = [entry(unknownAndExclusive, directory: false)]
+        entries[roots[.groupContainers]!.path] = [entry(sharedAndExclusive, directory: true)]
+        let rules = ruleStore(
+            roots: roots,
+            bundleID: app.bundleID,
+            paths: [
+                ["root": "caches", "template": "Foo", "ownership": "exclusive"],
+                ["root": "launchDaemons", "template": "com.acme.foo.plist", "ownership": "exclusive"],
+                ["root": "groupContainers", "template": "group.com.acme.foo", "ownership": "exclusive"],
+            ]
+        )
+
+        let items = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: rules,
+            measurementProvider: CountingResidualMeasurementProvider()
+        ).build(catalog: InstalledApplicationCatalog(applications: [app]))
+            .residuals(for: app)
+            .groups
+            .flatMap(\.items)
+        let byPath = Dictionary(uniqueKeysWithValues: items.map { ($0.path, $0) })
+
+        #expect(byPath[heuristicAndExclusive]?.ownership == .heuristic)
+        #expect(byPath[unknownAndExclusive]?.ownership == .unknown)
+        #expect(byPath[sharedAndExclusive]?.ownership == .shared)
+        #expect(byPath.values.allSatisfy { !$0.canBulkSelect })
+    }
+
     @Test("incomplete or missing measurements never keep size identity or bulk eligibility")
     func incompleteMeasurementsRemainVisibleButUnselectable() async throws {
         let roots = fixtureRoots(prefix: "/measurement-fixture")
@@ -328,6 +407,34 @@ struct ResidualDiscoverySnapshotBuilderTests {
         await store.uninstallDidComplete()
         _ = try await store.snapshot(for: catalog)
         #expect(buildCounter.value == 5)
+    }
+
+    @Test("root replacement invalidates cache even when modification time is unchanged")
+    func rootIdentityReplacementInvalidatesSnapshot() async throws {
+        let roots = fixtureRoots(prefix: "/root-identity")
+        let app = fixtureApp(
+            name: "Foo",
+            bundleID: "com.acme.foo",
+            path: "/Applications/Foo.app"
+        )
+        let fileSystem = CountingResidualFileSystem(entries: emptyEntries(roots: roots))
+        let cacheRoot = roots[.caches]!.path
+        fileSystem.setIdentity(device: 1, inode: 10, at: cacheRoot)
+        let buildCounter = ResidualBuildCounter()
+        let store = ResidualDiscoverySnapshotStore(builder: ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: fileSystem,
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider(),
+            buildDidStart: { buildCounter.increment() }
+        ))
+        let catalog = InstalledApplicationCatalog(applications: [app])
+
+        _ = try await store.snapshot(for: catalog)
+        fileSystem.setIdentity(device: 1, inode: 11, at: cacheRoot)
+        _ = try await store.snapshot(for: catalog)
+
+        #expect(buildCounter.value == 2)
     }
 
     @Test("real temporary fixture keeps per-item physical sizes after root minimization")
@@ -435,6 +542,95 @@ struct ResidualDiscoverySnapshotBuilderTests {
             .residuals(for: app)
         #expect(oneLinkResiduals.totalSize == expectedBytes)
         #expect(oneLinkResiduals.reclaimableSize == 0)
+    }
+
+    @Test("100000 physical objects aggregate once and totals stay constant time after publication")
+    func publishedTotalsDoNotReaggregatePhysicalObjects() async throws {
+        let roots = fixtureRoots(prefix: "/constant-time-totals")
+        let app = fixtureApp(
+            name: "Widget",
+            bundleID: "com.acme.widget",
+            path: "/Applications/Widget.app"
+        )
+        let cache = roots[.caches]!.appendingPathComponent(app.bundleID).path
+        var entries = emptyEntries(roots: roots)
+        entries[roots[.caches]!.path] = [entry(cache, directory: true)]
+        let objectCount = 100_000
+        let bytesPerObject: Int64 = 4_096
+        let provider = SyntheticPhysicalMeasurementProvider(
+            candidatePath: cache,
+            objectCount: objectCount,
+            bytesPerObject: bytesPerObject
+        )
+
+        let snapshot = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: provider
+        ).build(catalog: InstalledApplicationCatalog(applications: [app]))
+        let residuals = snapshot.residuals(for: app)
+        let expected = Int64(objectCount) * bytesPerObject
+        let aggregationCount = snapshot.enumerationMetrics.physicalObjectAggregationCount
+
+        #expect(aggregationCount == objectCount)
+        #expect(residuals.totalSize == expected)
+        #expect(residuals.reclaimableSize == expected)
+        #expect(residuals.groups.reduce(Int64(0)) { $0 + $1.totalSize } == expected)
+        for _ in 0..<1_000 {
+            #expect(residuals.totalSize == expected)
+            #expect(residuals.reclaimableSize == expected)
+            #expect(residuals.groups[0].totalSize == expected)
+        }
+        #expect(snapshot.enumerationMetrics.physicalObjectAggregationCount == aggregationCount)
+    }
+
+    @Test("cross-group hard links are assigned once so group subtotals equal app totals")
+    func crossGroupHardLinksUseOneDeterministicSubtotal() async throws {
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("residual-cross-group-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let roots = fixtureRoots(prefix: temporary.path)
+        for root in roots.values {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        }
+        let app = fixtureApp(
+            name: "Widget",
+            bundleID: "com.acme.widget",
+            path: "/Applications/Widget.app"
+        )
+        let cache = roots[.caches]!.appendingPathComponent("cache-data", isDirectory: true)
+        let logs = roots[.logs]!.appendingPathComponent("log-data", isDirectory: true)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: logs, withIntermediateDirectories: true)
+        let original = cache.appendingPathComponent("shared.bin")
+        let linked = logs.appendingPathComponent("shared.bin")
+        try Data(repeating: 4, count: 16_384).write(to: original)
+        try FileManager.default.linkItem(at: original, to: linked)
+        let expectedBytes = try #require(
+            try? POSIXFileMetadataProvider().metadataSync(at: original.path)
+        ).allocatedSize
+        let rules = ruleStore(
+            roots: roots,
+            bundleID: app.bundleID,
+            paths: [
+                ["root": "caches", "template": "cache-data", "ownership": "exclusive"],
+                ["root": "logs", "template": "log-data", "ownership": "exclusive"],
+            ]
+        )
+
+        let residuals = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            ruleStore: rules
+        ).build(catalog: InstalledApplicationCatalog(applications: [app]))
+            .residuals(for: app)
+
+        #expect(residuals.groups.flatMap(\.items).map(\.size) == [expectedBytes, expectedBytes])
+        #expect(residuals.totalSize == expectedBytes)
+        #expect(residuals.reclaimableSize == expectedBytes)
+        #expect(residuals.groups.reduce(Int64(0)) { $0 + $1.totalSize } == residuals.totalSize)
+        #expect(residuals.groups.reduce(Int64(0)) { $0 + $1.reclaimableSize }
+            == residuals.reclaimableSize)
     }
 
     @Test("launch ownership uses Program or the first argument and canonical installed app containment")
@@ -553,6 +749,43 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(otherItems[suffixOther]?.evidence.contains { $0.code == "bundle.boundary" } == true)
         #expect(otherItems[exactOther]?.ownership == .shared)
         #expect(otherItems[unicodeName]?.ownership == .heuristic)
+    }
+
+    @Test("name heuristics require an exact normalized token and accept two Han characters")
+    func nameHeuristicsUseInformationBearingExactTokens() async throws {
+        let roots = fixtureRoots(prefix: "/name-heuristics")
+        let foo = fixtureApp(
+            name: "Foo",
+            bundleID: "com.acme.foo",
+            path: "/Applications/Foo.app"
+        )
+        let chinese = fixtureApp(
+            name: "微信",
+            bundleID: "com.tencent.xinWeChat",
+            path: "/Applications/WeChat.app"
+        )
+        let deceptive = roots[.logs]!.appendingPathComponent("Foo.app.evil").path
+        let exactChinese = roots[.logs]!.appendingPathComponent("微信").path
+        var entries = emptyEntries(roots: roots)
+        entries[roots[.logs]!.path] = [
+            entry(deceptive, directory: true),
+            entry(exactChinese, directory: true),
+        ]
+
+        let snapshot = try await ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider()
+        ).build(catalog: InstalledApplicationCatalog(applications: [foo, chinese]))
+
+        #expect(!snapshot.residuals(for: foo).groups.flatMap(\.items).contains {
+            $0.path == deceptive
+        })
+        let chineseItem = snapshot.residuals(for: chinese).groups
+            .flatMap(\.items)
+            .first { $0.path == exactChinese }
+        #expect(chineseItem?.ownership == .heuristic)
     }
 
     @Test("resolved rules probe exact bounded paths even when shallow discovery cannot see them")
@@ -926,6 +1159,7 @@ private final class CountingResidualFileSystem: ResidualDiscoveryFileSystem, @un
     private var dataReadCounts: [String: Int] = [:]
     private var probeCounts: [String: Int] = [:]
     private var modificationNanoseconds: [String: Int64] = [:]
+    private var identities: [String: (device: UInt64, inode: UInt64)] = [:]
 
     init(
         entries: [String: [ResidualDirectoryEntry]],
@@ -964,8 +1198,15 @@ private final class CountingResidualFileSystem: ResidualDiscoveryFileSystem, @un
     func rootSignature(at path: String) -> ResidualRootSignature {
         lock.lock()
         let modification = modificationNanoseconds[path] ?? 1
+        let identity = identities[path]
         lock.unlock()
-        return ResidualRootSignature(path: path, exists: true, modificationNanoseconds: modification)
+        return ResidualRootSignature(
+            path: path,
+            exists: true,
+            modificationNanoseconds: modification,
+            device: identity?.device,
+            inode: identity?.inode
+        )
     }
 
     func enumerationCount(at path: String) -> Int {
@@ -1009,6 +1250,12 @@ private final class CountingResidualFileSystem: ResidualDiscoveryFileSystem, @un
         lock.unlock()
     }
 
+    func setIdentity(device: UInt64, inode: UInt64, at path: String) {
+        lock.lock()
+        identities[path] = (device, inode)
+        lock.unlock()
+    }
+
     func setEntries(_ value: [ResidualDirectoryEntry], at path: String) {
         lock.lock()
         entries[path] = value
@@ -1034,7 +1281,7 @@ private actor CountingResidualMeasurementProvider: ResidualPathMeasurementProvid
     nonisolated func measurements(
         for facts: [ResidualCandidateFact],
         plannedRoots: [String]
-    ) async -> [String: ResidualPathMeasurement] {
+    ) async -> ResidualMeasurementBatch {
         await record(plannedRoots: plannedRoots)
         var result: [String: ResidualPathMeasurement] = [:]
         for fact in facts {
@@ -1042,7 +1289,7 @@ private actor CountingResidualMeasurementProvider: ResidualPathMeasurementProvid
                 result[fact.path] = measurement
             }
         }
-        return result
+        return ResidualMeasurementBatch(measurements: result)
     }
 
     func setMeasurement(_ measurement: ResidualPathMeasurement, at path: String) {
@@ -1056,6 +1303,37 @@ private actor CountingResidualMeasurementProvider: ResidualPathMeasurementProvid
 
     private func measurement(at path: String) -> ResidualPathMeasurement? {
         measurements[path] ?? defaultMeasurement
+    }
+}
+
+private struct SyntheticPhysicalMeasurementProvider: ResidualPathMeasurementProviding {
+    let candidatePath: String
+    let objectCount: Int
+    let bytesPerObject: Int64
+
+    func measurements(
+        for facts: [ResidualCandidateFact],
+        plannedRoots: [String]
+    ) async -> ResidualMeasurementBatch {
+        let identity = FileIdentity(device: 7, inode: 1, kind: .directory)
+        return ResidualMeasurementBatch(
+            measurements: [
+                candidatePath: ResidualPathMeasurement(
+                    allocatedBytes: Int64(objectCount) * bytesPerObject,
+                    fileIdentity: identity,
+                    physicalAccountingComplete: true
+                )
+            ],
+            physicalObjects: (0..<objectCount).map { index in
+                ResidualPhysicalObjectFact(
+                    path: "\(candidatePath)/object-\(index)",
+                    device: 7,
+                    inode: UInt64(index + 10),
+                    allocatedBytes: bytesPerObject,
+                    linkCount: 1
+                )
+            }
+        )
     }
 }
 
@@ -1090,12 +1368,13 @@ private actor GatedResidualMeasurementProvider: ResidualPathMeasurementProviding
     nonisolated func measurements(
         for facts: [ResidualCandidateFact],
         plannedRoots: [String]
-    ) async -> [String: ResidualPathMeasurement] {
-        await withTaskCancellationHandler {
+    ) async -> ResidualMeasurementBatch {
+        let result = await withTaskCancellationHandler {
             await measure(facts: facts)
         } onCancel: {
             Task { await self.markFirstCallCancelled() }
         }
+        return ResidualMeasurementBatch(measurements: result)
     }
 
     private func measure(

@@ -122,6 +122,29 @@ struct TraversalSnapshotStoreTests {
         }
     }
 
+    @Test func physicalObjectAccountingIsOptInForResidualDiscoveryOnly() async throws {
+        try await withTemporaryDirectory { root in
+            let file = root.appendingPathComponent("payload.bin")
+            try Data(repeating: 0xE, count: 8_192).write(to: file)
+
+            let ordinary = try await TraversalSnapshotBuilder().build(root: root.path)
+            let residual = try await TraversalSnapshotBuilder(
+                objectAccounting: .residualPhysicalObjects
+            ).build(root: root.path)
+
+            #expect(!ordinary.objectAccountingEnabled)
+            #expect(ordinary.objectRecords.isEmpty)
+            #expect(residual.objectAccountingEnabled)
+            #expect(residual.objectRecords.count == 1)
+            #expect(residual.objectRecords.first?.path == file.path)
+            var metadata = stat()
+            #expect(lstat(file.path, &metadata) == 0)
+            #expect(residual.objectRecords.first?.device == UInt64(metadata.st_dev))
+            #expect(residual.objectRecords.first?.inode == UInt64(metadata.st_ino))
+            #expect(ordinary.identities[file.path]?.inode == UInt64(metadata.st_ino))
+        }
+    }
+
     @Test func cancellingQueuedBuilderThrowsWithoutReturningSnapshot() async throws {
         try await withTemporaryDirectory { root in
             let executor = FileTraversalExecutor(maxConcurrentJobs: 1)

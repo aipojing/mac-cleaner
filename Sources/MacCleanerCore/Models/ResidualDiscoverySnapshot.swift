@@ -4,11 +4,21 @@ public struct ResidualRootSignature: Sendable, Hashable, Codable {
     public let path: String
     public let exists: Bool
     public let modificationNanoseconds: Int64
+    public let device: UInt64?
+    public let inode: UInt64?
 
-    public init(path: String, exists: Bool, modificationNanoseconds: Int64) {
+    public init(
+        path: String,
+        exists: Bool,
+        modificationNanoseconds: Int64,
+        device: UInt64? = nil,
+        inode: UInt64? = nil
+    ) {
         self.path = path
         self.exists = exists
         self.modificationNanoseconds = modificationNanoseconds
+        self.device = device
+        self.inode = inode
     }
 }
 
@@ -70,24 +80,30 @@ public struct ResidualDiscoveryEnumerationMetrics: Sendable, Equatable {
     public let rootEnumerationCounts: [ApplicationAssociationRoot: Int]
     public let vendorEnumerationCounts: [ApplicationAssociationRoot: Int]
     public let launchPlistParseCount: Int
+    public let launchAppPathLookupCount: Int
     public let candidateAssociationCount: Int
     public let plannedTraversalRootCount: Int
     public let rulePathProbeCount: Int
+    public let physicalObjectAggregationCount: Int
 
     public init(
         rootEnumerationCounts: [ApplicationAssociationRoot: Int],
         vendorEnumerationCounts: [ApplicationAssociationRoot: Int],
         launchPlistParseCount: Int,
+        launchAppPathLookupCount: Int = 0,
         candidateAssociationCount: Int,
         plannedTraversalRootCount: Int,
-        rulePathProbeCount: Int = 0
+        rulePathProbeCount: Int = 0,
+        physicalObjectAggregationCount: Int = 0
     ) {
         self.rootEnumerationCounts = rootEnumerationCounts
         self.vendorEnumerationCounts = vendorEnumerationCounts
         self.launchPlistParseCount = launchPlistParseCount
+        self.launchAppPathLookupCount = launchAppPathLookupCount
         self.candidateAssociationCount = candidateAssociationCount
         self.plannedTraversalRootCount = plannedTraversalRootCount
         self.rulePathProbeCount = rulePathProbeCount
+        self.physicalObjectAggregationCount = physicalObjectAggregationCount
     }
 }
 

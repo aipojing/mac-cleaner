@@ -14,7 +14,8 @@ public struct DirectorySizeMeasurement: Sendable, Equatable {
 
 struct TraversalObjectRecord: Sendable, Equatable {
     let path: String
-    let identity: FileIdentity
+    let device: UInt64
+    let inode: UInt64
     let allocatedBytes: Int64
     let linkCount: UInt64
 }
@@ -25,6 +26,7 @@ public struct TraversalSnapshot: Sendable {
     public let identities: [String: FileIdentity]
     public let visitedEntryCount: Int
     let objectRecords: [TraversalObjectRecord]
+    let objectAccountingEnabled: Bool
 
     public init(
         root: String,
@@ -37,6 +39,7 @@ public struct TraversalSnapshot: Sendable {
         self.identities = identities
         self.visitedEntryCount = visitedEntryCount
         self.objectRecords = []
+        self.objectAccountingEnabled = false
     }
 
     init(
@@ -51,6 +54,7 @@ public struct TraversalSnapshot: Sendable {
         self.identities = identities
         self.visitedEntryCount = visitedEntryCount
         self.objectRecords = objectRecords
+        self.objectAccountingEnabled = true
     }
 
     public func measurement(at path: String) -> DirectorySizeMeasurement? {
