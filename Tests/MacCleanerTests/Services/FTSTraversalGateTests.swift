@@ -13,7 +13,7 @@ struct FTSTraversalGateAsyncTests {
         var holders: [Task<Void, Error>] = []
         for _ in 0..<FTSTraversalGate.maximumConcurrentTraversals {
             holders.append(Task {
-                try await FTSTraversalGate.withPermit {
+                try await FTSTraversalGate.withPermit { _ in
                     entered.signal()
                     holdGate.wait()
                 }
@@ -25,7 +25,7 @@ struct FTSTraversalGateAsyncTests {
 
         // 第三个任务排队等待许可（许可被占满，必然进入等待队列）
         let waiter = Task {
-            try await FTSTraversalGate.withPermit { }
+            try await FTSTraversalGate.withPermit { _ in }
         }
         // 轮询等待队列，不依赖固定 sleep 时序
         while FTSTraversalGate.pendingWaiterCount == 0 {
@@ -54,10 +54,10 @@ struct FTSTraversalGateAsyncTests {
     func permitReleasedAfterThrow() async throws {
         struct Boom: Error {}
         await #expect(throws: Boom.self) {
-            try await FTSTraversalGate.withPermit { throw Boom() }
+            try await FTSTraversalGate.withPermit { _ in throw Boom() }
         }
         // 许可已归还：能立即再获取（若泄漏，此处将等到超时）。
         // 不做 tracker.current 绝对值断言——其他套件并行持有许可。
-        try await FTSTraversalGate.withPermit { }
+        try await FTSTraversalGate.withPermit { _ in }
     }
 }
