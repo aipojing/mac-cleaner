@@ -1,0 +1,463 @@
+import Foundation
+import Testing
+@testable import MacCleanerCore
+
+@Suite(.serialized)
+struct ApplicationScanSnapshotTests {
+    @Test("并发完整扫描只构建一个 generation，晚订阅者收到确定性重放")
+    func concurrentScansShareBuildAndReplayEvents() async throws {
+        try await withApplicationScanFixture(applicationCount: 3, gatedResidualBuild: true) { fixture in
+            let firstEvents = LockedApplicationScanEvents()
+            let secondEvents = LockedApplicationScanEvents()
+
+            let first = Task {
+                await fixture.service.scanApplications { firstEvents.append($0) }
+            }
+            await fixture.buildGate.waitUntilStarted()
+
+            let second = Task {
+                await fixture.service.scanApplications { secondEvents.append($0) }
+            }
+            fixture.buildGate.release()
+
+            let firstSnapshot = await first.value
+            let secondSnapshot = await second.value
+
+            #expect(firstSnapshot.catalog.generation == secondSnapshot.catalog.generation)
+            #expect(firstSnapshot.residuals.catalogGeneration == firstSnapshot.catalog.generation)
+            #expect(fixture.sizeProvider.callCount == 3)
+            #expect(fixture.residualBuildCounter.value == 1)
+            #expect(firstEvents.values == secondEvents.values)
+            #expect(firstEvents.values == [
+                .discovered("App-000", 1_024),
+                .discovered("App-001", 1_024),
+                .discovered("App-002", 1_024),
+                .progress(0, 3),
+                .progress(3, 3),
+            ])
+            #expect(!firstEvents.values.contains { event in
+                if case .sizeUpdated = event { return true }
+                return false
+            }, "catalog 已提供最终大小时不能伪造 appSizeUpdated")
+        }
+    }
+
+    @Test("取消一个完整扫描 waiter 不会取消共享 build")
+    func cancellingOneWaiterKeepsSharedBuildAlive() async throws {
+        try await withApplicationScanFixture(applicationCount: 1, gatedResidualBuild: true) { fixture in
+            let cancelledCompletion = ApplicationScanCompletionFlag()
+            let cancelled = Task {
+                _ = await fixture.service.scanApplications(onEvent: nil)
+                await cancelledCompletion.markCompleted()
+            }
+            await fixture.buildGate.waitUntilStarted()
+
+            let survivor = Task {
+                await fixture.service.scanApplications(onEvent: nil)
+            }
+            cancelled.cancel()
+
+            let cancelledPromptly = await waitForApplicationScanCompletion(cancelledCompletion)
+            fixture.buildGate.release()
+            _ = await cancelled.value
+            let survivingSnapshot = await survivor.value
+
+            #expect(cancelledPromptly, "取消 caller 应立即退出，不能等待共享磁盘扫描完成")
+            #expect(survivingSnapshot.catalog.applications.count == 1)
+            #expect(fixture.residualBuildCounter.value == 1)
+        }
+    }
+
+    @Test("完整扫描后 200 个应用查询残留不再访问文件系统")
+    func residualLookupForTwoHundredAppsIsPureMemory() async throws {
+        try await withApplicationScanFixture(applicationCount: 200) { fixture in
+            let snapshot = await fixture.service.scanApplications(onEvent: nil)
+            let ioAfterScan = fixture.fileSystem.totalIOCount
+            let buildCountAfterScan = fixture.residualBuildCounter.value
+
+            for app in snapshot.catalog.applications {
+                _ = await fixture.service.findResiduals(for: app)
+            }
+
+            #expect(snapshot.catalog.applications.count == 200)
+            #expect(fixture.fileSystem.totalIOCount == ioAfterScan)
+            #expect(fixture.residualBuildCounter.value == buildCountAfterScan)
+        }
+    }
+
+    @Test("显式刷新使 catalog 与 residual composite 进入新 generation")
+    func refreshStartsANewGeneration() async throws {
+        try await withApplicationScanFixture(applicationCount: 2) { fixture in
+            let first = await fixture.service.scanApplications(onEvent: nil)
+
+            await fixture.service.refreshApplications()
+            let second = await fixture.service.scanApplications(onEvent: nil)
+
+            #expect(first.catalog.generation != second.catalog.generation)
+            #expect(second.residuals.catalogGeneration == second.catalog.generation)
+            #expect(fixture.sizeProvider.callCount == 4)
+            #expect(fixture.residualBuildCounter.value == 2)
+        }
+    }
+
+    @Test("已完成快照向新订阅者重放且不重建")
+    func completedSnapshotReplaysWithoutRebuild() async throws {
+        try await withApplicationScanFixture(applicationCount: 2) { fixture in
+            let firstEvents = LockedApplicationScanEvents()
+            let secondEvents = LockedApplicationScanEvents()
+
+            let first = await fixture.service.scanApplications { firstEvents.append($0) }
+            let second = await fixture.service.scanApplications { secondEvents.append($0) }
+
+            #expect(first.catalog.generation == second.catalog.generation)
+            #expect(firstEvents.values == secondEvents.values)
+            #expect(fixture.sizeProvider.callCount == 2)
+            #expect(fixture.residualBuildCounter.value == 1)
+        }
+    }
+
+    @Test("一次卸载尝试完成后失效 composite 与两个底层 store")
+    func uninstallCompletionInvalidatesSnapshot() async throws {
+        try await withApplicationScanFixture(applicationCount: 1) { fixture in
+            let first = await fixture.service.scanApplications(onEvent: nil)
+            let app = try #require(first.catalog.applications.first)
+
+            _ = await fixture.service.uninstall(
+                app: app.withFileIdentity(nil),
+                residualItems: []
+            )
+            let second = await fixture.service.scanApplications(onEvent: nil)
+
+            #expect(first.catalog.generation != second.catalog.generation)
+            #expect(fixture.sizeProvider.callCount == 2)
+            #expect(fixture.residualBuildCounter.value == 2)
+        }
+    }
+
+    @Test("刷新中的旧 build 不得发布为当前快照")
+    func refreshRejectsStaleInFlightBuild() async throws {
+        try await withApplicationScanFixture(applicationCount: 1, gatedResidualBuild: true) { fixture in
+            let stale = Task {
+                await fixture.service.scanApplications(onEvent: nil)
+            }
+            await fixture.buildGate.waitUntilStarted()
+
+            await fixture.service.refreshApplications()
+            fixture.buildGate.release()
+            let staleResult = await stale.value
+            let current = await fixture.service.scanApplications(onEvent: nil)
+
+            #expect(staleResult.catalog.applications.isEmpty)
+            #expect(current.catalog.applications.count == 1)
+            #expect(current.residuals.catalogGeneration == current.catalog.generation)
+            #expect(fixture.residualBuildCounter.value == 2)
+        }
+    }
+
+    @Test("service 释放会取消 build 且 listener 不形成强引用环")
+    func releasingServiceDoesNotRetainCompositeBuild() async throws {
+        let temporary = FileManager.default.temporaryDirectory
+            .appendingPathComponent("application-scan-lifecycle-\(UUID().uuidString)", isDirectory: true)
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let home = temporary.appendingPathComponent("Home", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try createApplicationScanFixtureApp(
+            name: "Lifecycle",
+            bundleID: "com.example.lifecycle",
+            root: applications
+        )
+        defer { try? FileManager.default.removeItem(at: temporary) }
+
+        let gate = ApplicationScanBuildGate()
+        let weakService = WeakApplicationScanServiceReference()
+        let completion = ApplicationScanCompletionFlag()
+        do {
+            let sizeProvider = CountingApplicationScanSizeProvider()
+            let catalogStore = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: sizeProvider,
+                traversalBuilder: EmptyApplicationScanTraversalBuilder(),
+                identityProvider: POSIXFileIdentityProvider()
+            )
+            let roots = ApplicationAssociationRuleStore.defaultRootURLs(homeDirectory: home.path)
+            let builder = ResidualDiscoverySnapshotBuilder(
+                rootURLs: roots,
+                fileSystem: ApplicationScanResidualFileSystem(),
+                ruleStore: ApplicationAssociationRuleStore(
+                    data: Data(#"{"version":1,"applications":[]}"#.utf8),
+                    rootURLs: roots
+                ),
+                measurementProvider: EmptyApplicationScanMeasurementProvider(),
+                buildDidStart: { gate.blockIfNeeded() }
+            )
+            let service = AppUninstallerService(
+                catalogStore: catalogStore,
+                residualSnapshotStore: ResidualDiscoverySnapshotStore(builder: builder),
+                configuredApplicationRoots: [applications.path],
+                identityProvider: POSIXFileIdentityProvider(),
+                homeDirectory: home.path
+            )
+            weakService.value = service
+            let listener = LockedApplicationScanEvents()
+            let request = Task {
+                _ = await service.scanApplications { listener.append($0) }
+            }
+            Task.detached {
+                _ = await request.result
+                await completion.markCompleted()
+            }
+            await gate.waitUntilStarted()
+            request.cancel()
+            #expect(await waitForApplicationScanCompletion(completion))
+        }
+
+        await Task.yield()
+        #expect(weakService.value == nil)
+        gate.release()
+    }
+}
+
+private enum RecordedApplicationScanEvent: Equatable {
+    case discovered(String, Int64)
+    case sizeUpdated(String, Int64)
+    case progress(Int, Int)
+}
+
+private final class LockedApplicationScanEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [RecordedApplicationScanEvent] = []
+
+    var values: [RecordedApplicationScanEvent] {
+        lock.withLock { storage }
+    }
+
+    func append(_ event: ApplicationScanEvent) {
+        lock.withLock {
+            switch event {
+            case .discovered(let app):
+                storage.append(.discovered(app.name, app.bundleSize))
+            case .appSizeUpdated(let key, let size):
+                storage.append(.sizeUpdated(key.canonicalPath, size))
+            case .associationProgress(let completed, let total):
+                storage.append(.progress(completed, total))
+            }
+        }
+    }
+}
+
+private final class CountingApplicationScanSizeProvider: ApplicationBundleSizeProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+
+    var callCount: Int { lock.withLock { calls } }
+
+    func physicalSize(at appURL: URL) -> Int64? {
+        lock.withLock { calls += 1 }
+        return 1_024
+    }
+}
+
+private final class ApplicationScanBuildGate: @unchecked Sendable {
+    private let condition = NSCondition()
+    private var started = false
+    private var released = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+
+    func blockIfNeeded() {
+        condition.lock()
+        started = true
+        let waiters = startWaiters
+        startWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        while !released {
+            condition.wait()
+        }
+        condition.unlock()
+    }
+
+    func waitUntilStarted() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if started {
+                condition.unlock()
+                continuation.resume()
+            } else {
+                startWaiters.append(continuation)
+                condition.unlock()
+            }
+        }
+    }
+
+    func release() {
+        condition.lock()
+        released = true
+        condition.broadcast()
+        condition.unlock()
+    }
+}
+
+private final class ApplicationScanBuildCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int { lock.withLock { count } }
+
+    func increment() {
+        lock.withLock { count += 1 }
+    }
+}
+
+private final class WeakApplicationScanServiceReference: @unchecked Sendable {
+    weak var value: AppUninstallerService?
+}
+
+private final class ApplicationScanResidualFileSystem: ResidualDiscoveryFileSystem, @unchecked Sendable {
+    private let lock = NSLock()
+    private var ioCount = 0
+
+    var totalIOCount: Int { lock.withLock { ioCount } }
+
+    func directoryEntries(at path: String) throws -> [ResidualDirectoryEntry] {
+        lock.withLock { ioCount += 1 }
+        return []
+    }
+
+    func entry(at path: String) throws -> ResidualDirectoryEntry? {
+        lock.withLock { ioCount += 1 }
+        return nil
+    }
+
+    func data(at path: String) -> Data? {
+        lock.withLock { ioCount += 1 }
+        return nil
+    }
+
+    func rootSignature(at path: String) -> ResidualRootSignature {
+        ResidualRootSignature(path: path, exists: true, modificationNanoseconds: 1)
+    }
+}
+
+private struct EmptyApplicationScanMeasurementProvider: ResidualPathMeasurementProviding {
+    func measurements(
+        for facts: [ResidualCandidateFact],
+        plannedRoots: [String]
+    ) async -> ResidualMeasurementBatch {
+        ResidualMeasurementBatch(measurements: [:])
+    }
+}
+
+private actor EmptyApplicationScanTraversalBuilder: TraversalSnapshotBuilding {
+    func build(root: String) async throws -> TraversalSnapshot {
+        TraversalSnapshot(root: root, directories: [:], identities: [:], visitedEntryCount: 0)
+    }
+}
+
+private actor ApplicationScanCompletionFlag {
+    private var completed = false
+
+    func markCompleted() { completed = true }
+    var isCompleted: Bool { completed }
+}
+
+private func waitForApplicationScanCompletion(
+    _ flag: ApplicationScanCompletionFlag,
+    attempts: Int = 40
+) async -> Bool {
+    for _ in 0..<attempts {
+        if await flag.isCompleted { return true }
+        try? await Task.sleep(nanoseconds: 5_000_000)
+    }
+    return await flag.isCompleted
+}
+
+private struct ApplicationScanFixture: Sendable {
+    let service: AppUninstallerService
+    let sizeProvider: CountingApplicationScanSizeProvider
+    let fileSystem: ApplicationScanResidualFileSystem
+    let residualBuildCounter: ApplicationScanBuildCounter
+    let buildGate: ApplicationScanBuildGate
+}
+
+private func withApplicationScanFixture(
+    applicationCount: Int,
+    gatedResidualBuild: Bool = false,
+    operation: (ApplicationScanFixture) async throws -> Void
+) async throws {
+    let temporary = FileManager.default.temporaryDirectory
+        .appendingPathComponent("application-scan-service-\(UUID().uuidString)", isDirectory: true)
+    let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+    let home = temporary.appendingPathComponent("Home", isDirectory: true)
+    try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+
+    for index in 0..<applicationCount {
+        try createApplicationScanFixtureApp(
+            name: String(format: "App-%03d", index),
+            bundleID: String(format: "com.example.app%03d", index),
+            root: applications
+        )
+    }
+
+    let sizeProvider = CountingApplicationScanSizeProvider()
+    let catalogStore = ApplicationCatalogStore(
+        roots: [applications.path],
+        sizeProvider: sizeProvider,
+        traversalBuilder: EmptyApplicationScanTraversalBuilder(),
+        identityProvider: POSIXFileIdentityProvider()
+    )
+    let roots = ApplicationAssociationRuleStore.defaultRootURLs(homeDirectory: home.path)
+    let fileSystem = ApplicationScanResidualFileSystem()
+    let buildCounter = ApplicationScanBuildCounter()
+    let gate = ApplicationScanBuildGate()
+    let emptyRules = Data(#"{"version":1,"applications":[]}"#.utf8)
+    let ruleStore = ApplicationAssociationRuleStore(data: emptyRules, rootURLs: roots)
+    let builder = ResidualDiscoverySnapshotBuilder(
+        rootURLs: roots,
+        fileSystem: fileSystem,
+        ruleStore: ruleStore,
+        measurementProvider: EmptyApplicationScanMeasurementProvider(),
+        buildDidStart: {
+            buildCounter.increment()
+            if gatedResidualBuild { gate.blockIfNeeded() }
+        }
+    )
+    let residualStore = ResidualDiscoverySnapshotStore(builder: builder)
+    let service = AppUninstallerService(
+        catalogStore: catalogStore,
+        residualSnapshotStore: residualStore,
+        configuredApplicationRoots: [applications.path],
+        identityProvider: POSIXFileIdentityProvider(),
+        homeDirectory: home.path
+    )
+
+    try await operation(ApplicationScanFixture(
+        service: service,
+        sizeProvider: sizeProvider,
+        fileSystem: fileSystem,
+        residualBuildCounter: buildCounter,
+        buildGate: gate
+    ))
+}
+
+private func createApplicationScanFixtureApp(
+    name: String,
+    bundleID: String,
+    root: URL
+) throws {
+    let contents = root
+        .appendingPathComponent("\(name).app", isDirectory: true)
+        .appendingPathComponent("Contents", isDirectory: true)
+    try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+    let data = try PropertyListSerialization.data(
+        fromPropertyList: [
+            "CFBundleIdentifier": bundleID,
+            "CFBundleDisplayName": name,
+            "CFBundleShortVersionString": "1.0",
+        ],
+        format: .xml,
+        options: 0
+    )
+    try data.write(to: contents.appendingPathComponent("Info.plist"))
+}

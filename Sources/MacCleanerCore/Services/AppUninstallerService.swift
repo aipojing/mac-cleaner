@@ -1,35 +1,126 @@
 import Foundation
 
+public enum ApplicationScanEvent: Sendable {
+    case discovered(InstalledApp)
+    case appSizeUpdated(ApplicationCatalogKey, Int64)
+    case associationProgress(completed: Int, total: Int)
+}
+
+public struct ApplicationScanSnapshot: Sendable {
+    public let catalog: InstalledApplicationCatalog
+    public let residuals: ResidualDiscoverySnapshot
+    public let startedAt: Date
+    public let completedAt: Date
+
+    public init(
+        catalog: InstalledApplicationCatalog,
+        residuals: ResidualDiscoverySnapshot,
+        startedAt: Date,
+        completedAt: Date
+    ) {
+        self.catalog = catalog
+        self.residuals = residuals
+        self.startedAt = startedAt
+        self.completedAt = completedAt
+    }
+}
+
 public actor AppUninstallerService {
-    private let scanner: DiskScanner
+    public typealias ApplicationScanEventHandler = @Sendable (ApplicationScanEvent) -> Void
+
+    private actor EventRelay {
+        private weak var service: AppUninstallerService?
+
+        init(service: AppUninstallerService) {
+            self.service = service
+        }
+
+        func publish(_ event: ApplicationScanEvent, buildID: UUID) async {
+            guard let service else { return }
+            await service.publish(event, buildID: buildID)
+        }
+    }
+
+    private struct CachedScan {
+        let snapshot: ApplicationScanSnapshot
+        let events: [ApplicationScanEvent]
+    }
+
+    private struct BuildingScan {
+        let id: UUID
+        let epoch: UUID
+        let task: Task<ApplicationScanSnapshot, Error>
+        var listeners: [UUID: ApplicationScanEventHandler]
+        var publishedEvents: [ApplicationScanEvent]
+    }
+
+    private let catalogStore: ApplicationCatalogStore
+    private let residualSnapshotStore: ResidualDiscoverySnapshotStore
     private let home: String
+    private let configuredApplicationRoots: [String]
     private let identityProvider: any FileIdentityProviding
+    private var epoch = UUID()
+    private var cached: CachedScan?
+    private var building: BuildingScan?
 
     public init(
         scanner: DiskScanner = DiskScanner(),
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
         homeDirectory: String = DiskScanner.homeDirectory
     ) {
-        self.scanner = scanner
+        _ = scanner // 旧参数仅保留源码兼容；扫描已迁移到会话级 stores。
+        let applicationRoots = ApplicationCatalogStore.defaultRoots(homeDirectory: homeDirectory)
+        let associationRoots = ApplicationAssociationRuleStore.defaultRootURLs(
+            homeDirectory: homeDirectory
+        )
+        let ruleStore = ApplicationAssociationRuleStore(rootURLs: associationRoots)
+        self.catalogStore = ApplicationCatalogStore(
+            homeDirectory: homeDirectory,
+            identityProvider: identityProvider
+        )
+        self.residualSnapshotStore = ResidualDiscoverySnapshotStore(
+            builder: ResidualDiscoverySnapshotBuilder(
+                rootURLs: associationRoots,
+                ruleStore: ruleStore
+            )
+        )
         self.home = homeDirectory
+        self.configuredApplicationRoots = applicationRoots.map(identityProvider.resolvedPath)
         self.identityProvider = identityProvider
+    }
+
+    /// 测试/package 内注入 seam。生产公开初始化器始终固定为系统级和当前用户级
+    /// Applications 根，不能借此开放任意删除根。
+    init(
+        catalogStore: ApplicationCatalogStore,
+        residualSnapshotStore: ResidualDiscoverySnapshotStore,
+        configuredApplicationRoots: [String],
+        identityProvider: any FileIdentityProviding,
+        homeDirectory: String
+    ) {
+        self.catalogStore = catalogStore
+        self.residualSnapshotStore = residualSnapshotStore
+        self.home = homeDirectory
+        self.configuredApplicationRoots = configuredApplicationRoots.map(
+            identityProvider.resolvedPath
+        )
+        self.identityProvider = identityProvider
+    }
+
+    deinit {
+        building?.task.cancel()
     }
 
     // MARK: - 删除策略
 
-    /// App bundle 只允许 /Applications 与 ~/Applications 的直接 .app 子项。
     private var appBundlePolicy: DeletionPolicy {
         DeletionPolicy(
-            allowedRoots: ["/Applications", "\(home)/Applications"],
+            allowedRoots: configuredApplicationRoots,
             protectedExactPaths: ["/", home],
             protectedSubtrees: Self.protectedSubtrees
         )
     }
 
-    /// 残留只允许明确的 Application Support、Preferences、Caches、Logs、
-    /// LaunchAgents、LaunchDaemons、Saved Application State、Containers、
-    /// Group Containers、Application Scripts、HTTPStorages、WebKit 与
-    /// DiagnosticReports 根目录。
     private var residualPolicy: DeletionPolicy {
         DeletionPolicy(
             allowedRoots: [
@@ -67,62 +158,325 @@ public actor AppUninstallerService {
         )
     }
 
-    // MARK: - 扫描已安装应用
+    // MARK: - 一次完整 Applications 扫描
 
-    public func scanApplications() async -> [InstalledApp] {
-        let appDirs = ["/Applications", "\(home)/Applications"]
-        var apps: [InstalledApp] = []
-
-        for dir in appDirs {
-            guard scanner.directoryExists(at: dir) else { continue }
-            let fm = FileManager.default
-            guard let contents = try? fm.contentsOfDirectory(atPath: dir) else { continue }
-
-            let appPaths = contents
-                .filter { $0.hasSuffix(".app") }
-                .map { (dir as NSString).appendingPathComponent($0) }
-
-            // 并行计算应用大小
-            let sizes = scanner.directorySizesBatch(paths: appPaths)
-
-            for appPath in appPaths {
-                guard let app = parseApp(at: appPath, size: sizes[appPath] ?? 0) else { continue }
-                apps.append(app)
+    public func scanApplications(
+        onEvent: ApplicationScanEventHandler?
+    ) async -> ApplicationScanSnapshot {
+        let listenerID = UUID()
+        if let cached {
+            if let onEvent {
+                cached.events.forEach(onEvent)
             }
+            return cached.snapshot
         }
 
-        return apps.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-    }
+        let task: Task<ApplicationScanSnapshot, Error>
+        let buildID: UUID
+        let scanEpoch: UUID
+        if var building {
+            if let onEvent {
+                building.listeners[listenerID] = onEvent
+                building.publishedEvents.forEach(onEvent)
+            }
+            self.building = building
+            task = building.task
+            buildID = building.id
+            scanEpoch = building.epoch
+        } else {
+            let id = UUID()
+            let currentEpoch = epoch
+            let catalogStore = self.catalogStore
+            let residualSnapshotStore = self.residualSnapshotStore
+            let relay = EventRelay(service: self)
+            let task = Task.detached {
+                let startedAt = Date()
+                let catalog = try await catalogStore.catalog()
+                try Task.checkCancellation()
 
-    private func parseApp(at path: String, size: Int64) -> InstalledApp? {
-        let plistPath = (path as NSString).appendingPathComponent("Contents/Info.plist")
-        guard let data = FileManager.default.contents(atPath: plistPath),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        else { return nil }
+                // Catalog store 在最终大小可用后才发布应用。本层按最终 catalog
+                // 稳定顺序发布 discovered；因此没有“0 -> 0”的伪大小更新事件。
+                for application in catalog.applications {
+                    try Task.checkCancellation()
+                    await relay.publish(.discovered(application), buildID: id)
+                }
 
-        let bundleID = plist["CFBundleIdentifier"] as? String ?? ""
-        guard !bundleID.isEmpty else { return nil }
-
-        let name = Self.resolvedName(plist: plist, bundle: Bundle(path: path), path: path)
-        let version = plist["CFBundleShortVersionString"] as? String ?? ""
-
-        let iconFile = plist["CFBundleIconFile"] as? String
-        let iconPath = iconFile.map {
-            (path as NSString).appendingPathComponent("Contents/Resources/\($0)")
+                let total = catalog.applications.count
+                await relay.publish(
+                    .associationProgress(completed: 0, total: total),
+                    buildID: id
+                )
+                let residuals = try await residualSnapshotStore.snapshot(for: catalog)
+                try Task.checkCancellation()
+                guard residuals.catalogGeneration == catalog.generation else {
+                    throw CancellationError()
+                }
+                if total > 0 {
+                    await relay.publish(
+                        .associationProgress(completed: total, total: total),
+                        buildID: id
+                    )
+                }
+                return ApplicationScanSnapshot(
+                    catalog: catalog,
+                    residuals: residuals,
+                    startedAt: startedAt,
+                    completedAt: Date()
+                )
+            }
+            self.building = BuildingScan(
+                id: id,
+                epoch: currentEpoch,
+                task: task,
+                listeners: onEvent.map { [listenerID: $0] } ?? [:],
+                publishedEvents: []
+            )
+            buildID = id
+            scanEpoch = currentEpoch
+            return await finishOrEmpty(
+                task: task,
+                buildID: buildID,
+                epoch: scanEpoch,
+                listenerID: listenerID
+            )
         }
 
-        // 记录扫描身份；失败时保持 nil，卸载确认页禁用该条目选择。
-        let identity = try? identityProvider.identity(at: path)
-
-        return InstalledApp(
-            name: name, bundleID: bundleID, version: version,
-            path: path, bundleSize: size, iconPath: iconPath,
-            fileIdentity: identity
+        return await finishOrEmpty(
+            task: task,
+            buildID: buildID,
+            epoch: scanEpoch,
+            listenerID: listenerID
         )
     }
 
-    /// 解析应用显示名：优先本地化 InfoPlist.strings（如「微信开发者工具」），
-    /// 再退到 Info.plist 的 CFBundleDisplayName/CFBundleName，最后用文件名。
+    /// 兼容旧调用点；真正的扫描仍是一次 catalog + residual composite build。
+    public func scanApplications() async -> [InstalledApp] {
+        await scanApplications(onEvent: nil).catalog.applications
+    }
+
+    /// 有完整快照时只做字典查询；无快照时触发一次完整 Applications 扫描。
+    /// 不再执行任何逐应用 Preferences/Launch/Group/Crash/vendor 枚举。
+    public func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        if let cached {
+            return cached.snapshot.residuals.residuals(for: app.catalogKey)
+        }
+        let snapshot = await scanApplications(onEvent: nil)
+        return snapshot.residuals.residuals(for: app.catalogKey)
+    }
+
+    public func refreshApplications() async {
+        epoch = UUID()
+        building?.task.cancel()
+        building = nil
+        cached = nil
+        await catalogStore.refresh()
+        await residualSnapshotStore.refresh()
+    }
+
+    private func finishOrEmpty(
+        task: Task<ApplicationScanSnapshot, Error>,
+        buildID: UUID,
+        epoch scanEpoch: UUID,
+        listenerID: UUID
+    ) async -> ApplicationScanSnapshot {
+        do {
+            return try await finish(
+                task: task,
+                buildID: buildID,
+                epoch: scanEpoch,
+                listenerID: listenerID
+            )
+        } catch {
+            return Self.emptySnapshot()
+        }
+    }
+
+    private func finish(
+        task: Task<ApplicationScanSnapshot, Error>,
+        buildID: UUID,
+        epoch scanEpoch: UUID,
+        listenerID: UUID
+    ) async throws -> ApplicationScanSnapshot {
+        defer { removeListener(listenerID, buildID: buildID) }
+        do {
+            let snapshot = try await Self.waitForSharedBuild(task)
+            try Task.checkCancellation()
+            guard epoch == scanEpoch else { throw CancellationError() }
+            let isCurrentBuild = building?.id == buildID
+            let isCommittedBuild = cached?.snapshot.catalog.generation
+                == snapshot.catalog.generation
+            guard isCurrentBuild || isCommittedBuild else {
+                throw CancellationError()
+            }
+            if isCurrentBuild {
+                cached = CachedScan(
+                    snapshot: snapshot,
+                    events: building?.publishedEvents ?? []
+                )
+                building = nil
+            }
+            return snapshot
+        } catch {
+            if !Task.isCancelled, building?.id == buildID {
+                building = nil
+            }
+            if Task.isCancelled { throw CancellationError() }
+            throw error
+        }
+    }
+
+    private func publish(_ event: ApplicationScanEvent, buildID: UUID) {
+        guard var building, building.id == buildID else { return }
+        building.publishedEvents.append(event)
+        let listeners = Array(building.listeners.values)
+        self.building = building
+        listeners.forEach { $0(event) }
+    }
+
+    private func removeListener(_ listenerID: UUID, buildID: UUID) {
+        guard var building, building.id == buildID else { return }
+        building.listeners.removeValue(forKey: listenerID)
+        self.building = building
+    }
+
+    private nonisolated static func waitForSharedBuild(
+        _ task: Task<ApplicationScanSnapshot, Error>
+    ) async throws -> ApplicationScanSnapshot {
+        let waiter = ApplicationScanBuildWaiter<ApplicationScanSnapshot>()
+        return try await withTaskCancellationHandler {
+            try await waiter.value(of: task)
+        } onCancel: {
+            waiter.cancel()
+        }
+    }
+
+    private nonisolated static func emptySnapshot() -> ApplicationScanSnapshot {
+        let generation = UUID()
+        let catalog = InstalledApplicationCatalog(
+            generation: generation,
+            applications: []
+        )
+        let residuals = ResidualDiscoverySnapshot(
+            residualsByApplicationKey: [:],
+            rootSignatures: [:],
+            catalogGeneration: generation,
+            scannedAt: Date(),
+            enumerationMetrics: ResidualDiscoveryEnumerationMetrics(
+                rootEnumerationCounts: [:],
+                vendorEnumerationCounts: [:],
+                launchPlistParseCount: 0,
+                candidateAssociationCount: 0,
+                plannedTraversalRootCount: 0
+            ),
+            candidateFacts: [],
+            diagnostics: []
+        )
+        let now = Date()
+        return ApplicationScanSnapshot(
+            catalog: catalog,
+            residuals: residuals,
+            startedAt: now,
+            completedAt: now
+        )
+    }
+
+    // MARK: - 卸载
+
+    public func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem]
+    ) async -> UninstallReport {
+        let fileManager = FileManager.default
+        var bytesMovedToTrash: Int64 = 0
+        var appRemoved = false
+        var removed = 0
+        var failures = 0
+
+        let appGuard = makeGuard(for: appBundlePolicy)
+        if app.fileIdentity != nil,
+           let validated = try? appGuard.validatedTarget(
+               path: app.path,
+               expectedIdentity: app.fileIdentity
+           ),
+           isAllowedApplicationBundle(
+               validatedPath: validated.canonicalPath,
+               catalogKey: app.catalogKey
+           ) {
+            do {
+                try fileManager.trashItem(
+                    at: URL(fileURLWithPath: validated.canonicalPath),
+                    resultingItemURL: nil
+                )
+                bytesMovedToTrash += app.bundleSize
+                appRemoved = true
+            } catch {
+                failures += 1
+            }
+        } else {
+            failures += 1
+        }
+
+        let residualGuard = makeGuard(for: residualPolicy)
+        for item in residualItems {
+            guard item.fileIdentity != nil,
+                  let validated = try? residualGuard.validatedTarget(
+                      path: item.path,
+                      expectedIdentity: item.fileIdentity
+                  )
+            else {
+                failures += 1
+                continue
+            }
+            do {
+                try fileManager.trashItem(
+                    at: URL(fileURLWithPath: validated.canonicalPath),
+                    resultingItemURL: nil
+                )
+                bytesMovedToTrash += item.size
+                removed += 1
+            } catch {
+                failures += 1
+            }
+        }
+
+        let report = UninstallReport(
+            appName: app.name,
+            appRemoved: appRemoved,
+            residualsRemoved: removed,
+            failures: failures,
+            bytesMovedToTrash: bytesMovedToTrash
+        )
+        await refreshApplications()
+        return report
+    }
+
+    private func isAllowedApplicationBundle(
+        validatedPath: String,
+        catalogKey: ApplicationCatalogKey
+    ) -> Bool {
+        guard (validatedPath as NSString).pathExtension
+            .caseInsensitiveCompare("app") == .orderedSame else { return false }
+
+        let catalogPath = identityProvider.resolvedPath(catalogKey.canonicalPath)
+        guard catalogPath == validatedPath else { return false }
+
+        for root in configuredApplicationRoots {
+            guard TraversalRootPlanner.contains(root, path: validatedPath),
+                  validatedPath != root else { continue }
+            let relative = String(validatedPath.dropFirst(root.count))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let components = (relative as NSString).pathComponents
+            if components.count == 1 { return true }
+            if components.count == 2,
+               (components[0] as NSString).pathExtension
+                   .caseInsensitiveCompare("app") != .orderedSame {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 旧测试与外部调用的名称解析兼容入口；catalog store 使用同一优先级。
     static func resolvedName(plist: [String: Any], bundle: Bundle?, path: String) -> String {
         let localized = bundle?.localizedInfoDictionary
         return localized?["CFBundleDisplayName"] as? String
@@ -131,347 +485,66 @@ public actor AppUninstallerService {
             ?? plist["CFBundleName"] as? String
             ?? ((path as NSString).lastPathComponent as NSString).deletingPathExtension
     }
-
-    // MARK: - 查找残留文件
-
-    public func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
-        let applicationSupportPaths = [
-            "\(home)/Library/Application Support/\(app.bundleID)",
-            "\(home)/Library/Application Support/\(app.name)",
-        ] + findNestedVendorProductDirectories(
-            root: "\(home)/Library/Application Support",
-            app: app
-        )
-        let cachePaths = [
-            "\(home)/Library/Caches/\(app.bundleID)",
-        ] + findNestedVendorProductDirectories(
-            root: "\(home)/Library/Caches",
-            app: app
-        )
-        let logPaths = [
-            "\(home)/Library/Logs/\(app.bundleID)",
-            "\(home)/Library/Logs/\(app.name)",
-        ] + findNestedVendorProductDirectories(
-            root: "\(home)/Library/Logs",
-            app: app
-        )
-        let locations: [(id: String, label: String, paths: [String])] = [
-            ("app-support", "Application Support", applicationSupportPaths),
-            ("preferences", "Preferences",
-                findMatchingPreferences(appName: app.name, bundleID: app.bundleID)
-            ),
-            ("caches", "Caches", cachePaths),
-            ("logs", "Logs", logPaths),
-            ("launch-agents", "LaunchAgents",
-                findMatchingLaunchAgents(app: app)
-            ),
-            ("launch-daemons", "LaunchDaemons",
-                findMatchingLaunchDaemons(app: app)
-            ),
-            ("saved-state", "Saved Application State", [
-                "\(home)/Library/Saved Application State/\(app.bundleID).savedState",
-            ]),
-            ("containers", "Containers", [
-                "\(home)/Library/Containers/\(app.bundleID)",
-            ]),
-            ("group-containers", "Group Containers",
-                findMatchingGroupContainers(bundleID: app.bundleID)
-            ),
-            ("app-scripts", "Application Scripts", [
-                "\(home)/Library/Application Scripts/\(app.bundleID)",
-            ]),
-            ("http-storages", "HTTPStorages", [
-                "\(home)/Library/HTTPStorages/\(app.bundleID)",
-            ]),
-            ("webkit", "WebKit", [
-                "\(home)/Library/WebKit/\(app.bundleID)",
-            ]),
-            ("crash-reports", "Crash Reports",
-                findMatchingCrashReports(appName: app.name, bundleID: app.bundleID)
-            ),
-        ]
-
-        let groups = await withTaskGroup(of: ResidualGroup?.self) { group in
-            for loc in locations {
-                let locID = loc.id
-                let locLabel = loc.label
-                let locPaths = loc.paths
-                group.addTask {
-                    let items = self.probeLocation(paths: locPaths)
-                    guard !items.isEmpty else { return nil }
-                    return ResidualGroup(id: locID, label: locLabel, items: items)
-                }
-            }
-
-            var results: [ResidualGroup] = []
-            for await result in group {
-                if let result { results.append(result) }
-            }
-            return results
-        }
-
-        return AppResidualFiles(groups: groups)
-    }
-
-    private nonisolated func probeLocation(paths: [String]) -> [ResidualItem] {
-        paths
-            .flatMap(residualItems(at:))
-            .sorted {
-                if $0.size != $1.size { return $0.size > $1.size }
-                return $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending
-            }
-    }
-
-    /// 目录残留展示为第一层真实内容，而不是一个不可审查的大目录。
-    ///
-    /// 例如 `Application Support/Google/Chrome` 会列出它的 Profile、配置和
-    /// 缓存分区；每个目录的大小仍递归统计。只展开一层，避免把浏览器数十万
-    /// 个内部文件全部塞进界面，也让每项都能独立勾选并移入废纸篓。
-    private nonisolated func residualItems(at path: String) -> [ResidualItem] {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: path) else { return [] }
-
-        let identity = try? identityProvider.identity(at: path)
-        guard identity?.kind == .directory,
-              let names = try? fm.contentsOfDirectory(atPath: path),
-              !names.isEmpty
-        else {
-            return makeResidualItem(at: path, identity: identity).map { [$0] } ?? []
-        }
-
-        let children = names.map { (path as NSString).appendingPathComponent($0) }
-        return children.compactMap { makeResidualItem(at: $0) }
-    }
-
-    private nonisolated func makeResidualItem(
-        at path: String,
-        identity suppliedIdentity: FileIdentity? = nil
-    ) -> ResidualItem? {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: path) else { return nil }
-
-        // 记录扫描身份；失败时保持 nil，卸载执行会被 guard 拒绝。
-        let identity = suppliedIdentity ?? (try? identityProvider.identity(at: path))
-        let size: Int64
-        if identity?.kind == .directory {
-            size = scanner.directorySize(at: path)
-        } else {
-            let attrs = try? fm.attributesOfItem(atPath: path)
-            size = attrs?[.size] as? Int64 ?? 0
-        }
-
-        return ResidualItem(
-            path: path,
-            name: (path as NSString).lastPathComponent,
-            size: size,
-            fileIdentity: identity,
-            ownership: .unknown,
-            associatedApplicationKeys: [],
-            evidence: [ResidualEvidence(
-                code: "legacy.per-application-scan",
-                detail: "旧版逐应用发现尚未提供可验证归属"
-            )]
-        )
-    }
-
-    /// 有些应用把数据置于厂商/产品两层目录，例如
-    /// `Library/Application Support/Google/Chrome`。只返回产品子目录，
-    /// 不将整个厂商目录（可能包含其他应用数据）作为卸载候选。
-    private func findNestedVendorProductDirectories(root: String, app: InstalledApp) -> [String] {
-        let bundleComponents = app.bundleID.split(separator: ".").map(String.init)
-        guard bundleComponents.count >= 2,
-              let vendor = bundleComponents.dropLast().last,
-              let bundleProduct = bundleComponents.last
-        else { return [] }
-
-        let productNames = [
-            bundleProduct,
-            app.name,
-            app.name.split(whereSeparator: \.isWhitespace).last.map(String.init),
-        ].compactMap { $0 }
-
-        let fm = FileManager.default
-        guard let vendorName = try? fm.contentsOfDirectory(atPath: root).first(where: {
-            $0.localizedCaseInsensitiveCompare(vendor) == .orderedSame
-        }) else { return [] }
-
-        let vendorPath = (root as NSString).appendingPathComponent(vendorName)
-        guard let contents = try? fm.contentsOfDirectory(atPath: vendorPath) else { return [] }
-        return contents.compactMap { name in
-            guard productNames.contains(where: {
-                name.localizedCaseInsensitiveCompare($0) == .orderedSame
-            }) else { return nil }
-
-            let path = (vendorPath as NSString).appendingPathComponent(name)
-            var isDirectory = ObjCBool(false)
-            guard fm.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
-                return nil
-            }
-            return path
-        }
-    }
-
-    // MARK: - 边界匹配（替代旧子串匹配）
-
-    /// Preferences 目录：bundle ID 边界匹配或精确 App 名匹配。
-    private func findMatchingPreferences(appName: String, bundleID: String) -> [String] {
-        let prefPath = "\(home)/Library/Preferences"
-        guard let contents = try? FileManager.default.contentsOfDirectory(atPath: prefPath) else { return [] }
-        return contents
-            .filter { filename in
-                AppResidualMatcher.matchesFilename(filename, bundleID: bundleID)
-                    || AppResidualMatcher.matchesAppNameFilename(filename, appName: appName)
-            }
-            .map { (prefPath as NSString).appendingPathComponent($0) }
-    }
-
-    /// LaunchAgents：解析 plist 的 Label / Program / ProgramArguments，
-    /// 只有 bundle ID 边界匹配或程序路径位于 app bundle 内才返回。
-    private func findMatchingLaunchAgents(app: InstalledApp) -> [String] {
-        matchingLaunchItems(
-            directory: "\(home)/Library/LaunchAgents",
-            app: app
-        )
-    }
-
-    private func findMatchingLaunchDaemons(app: InstalledApp) -> [String] {
-        matchingLaunchItems(
-            directory: "/Library/LaunchDaemons",
-            app: app
-        )
-    }
-
-    private func matchingLaunchItems(directory: String, app: InstalledApp) -> [String] {
-        guard let contents = try? FileManager.default.contentsOfDirectory(atPath: directory) else { return [] }
-
-        var results: [String] = []
-        for filename in contents where filename.hasSuffix(".plist") {
-            let path = (directory as NSString).appendingPathComponent(filename)
-            guard launchItemMatches(path: path, app: app) else { continue }
-            results.append(path)
-        }
-        return results
-    }
-
-    private func launchItemMatches(path: String, app: InstalledApp) -> Bool {
-        guard let data = FileManager.default.contents(atPath: path),
-              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        else { return false }
-
-        // 1) Label 边界匹配
-        if let label = plist["Label"] as? String,
-           AppResidualMatcher.matchesLaunchAgentLabel(label, bundleID: app.bundleID) {
-            return true
-        }
-
-        // 2) Program 或 ProgramArguments[0] 位于 app bundle 内
-        let programPaths: [String]
-        if let program = plist["Program"] as? String {
-            programPaths = [program]
-        } else if let args = plist["ProgramArguments"] as? [String], let first = args.first {
-            programPaths = [first]
-        } else {
-            programPaths = []
-        }
-        return programPaths.contains {
-            AppResidualMatcher.launchAgentProgramIsInsideAppBundle(programPath: $0, appPath: app.path)
-        }
-    }
-
-    /// Group Containers：只接受 "group.<bundleID>" 或 "group.<bundleID>.<suffix>"。
-    private func findMatchingGroupContainers(bundleID: String) -> [String] {
-        let gcPath = "\(home)/Library/Group Containers"
-        guard let contents = try? FileManager.default.contentsOfDirectory(atPath: gcPath) else { return [] }
-        return contents
-            .filter { AppResidualMatcher.matchesGroupContainer($0, bundleID: bundleID) }
-            .map { (gcPath as NSString).appendingPathComponent($0) }
-    }
-
-    /// 崩溃报告：只接受精确 app 名 stem 或 bundle ID 边界，不使用任意位置子串。
-    private func findMatchingCrashReports(appName: String, bundleID: String) -> [String] {
-        var results: [String] = []
-        let reportDirs = [
-            "\(home)/Library/Logs/DiagnosticReports",
-            "/Library/Logs/DiagnosticReports",
-        ]
-        for dir in reportDirs {
-            guard let contents = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
-            let matches = contents.filter {
-                AppResidualMatcher.matchesAppNameFilename($0, appName: appName)
-                    || AppResidualMatcher.matchesFilename($0, bundleID: bundleID)
-            }
-            results.append(contentsOf: matches.map { (dir as NSString).appendingPathComponent($0) })
-        }
-        return results
-    }
-
-    // MARK: - 卸载
-
-    public func uninstall(app: InstalledApp, residualItems: [ResidualItem]) -> UninstallReport {
-        let fm = FileManager.default
-        var bytesMovedToTrash: Int64 = 0
-        var appRemoved = false
-        var removed = 0
-        var failures = 0
-
-        // 移动 .app 到废纸篓。执行前验证：
-        // 允许根（/Applications、~/Applications）+ 直接 .app 子项 + 扫描身份一致。
-        let appGuard = makeGuard(for: appBundlePolicy)
-        let appParent = (app.path as NSString).deletingLastPathComponent
-        let isDirectAppBundle = app.path.hasSuffix(".app")
-            && (appParent == "/Applications" || appParent == "\(home)/Applications")
-
-        if isDirectAppBundle,
-           app.fileIdentity != nil,
-           let _ = try? appGuard.validate(path: app.path, expectedIdentity: app.fileIdentity) {
-            // 删除前检查存在性（guard 已验证，这里防御并发变化）
-            if fm.fileExists(atPath: app.path) {
-                do {
-                    try fm.trashItem(at: URL(fileURLWithPath: app.path), resultingItemURL: nil)
-                    bytesMovedToTrash += app.bundleSize
-                    appRemoved = true
-                } catch {
-                    failures += 1
-                }
-            } else {
-                failures += 1
-            }
-        } else {
-            failures += 1
-        }
-
-        // 删除残留文件：每个目标必须同时满足发现时 identity 与执行时 identity 一致。
-        let residualGuard = makeGuard(for: residualPolicy)
-        for item in residualItems {
-            guard item.fileIdentity != nil,
-                  let _ = try? residualGuard.validate(path: item.path, expectedIdentity: item.fileIdentity)
-            else {
-                failures += 1
-                continue
-            }
-            guard fm.fileExists(atPath: item.path) else { continue }
-            do {
-                try fm.trashItem(at: URL(fileURLWithPath: item.path), resultingItemURL: nil)
-                bytesMovedToTrash += item.size
-                removed += 1
-            } catch {
-                failures += 1
-            }
-        }
-
-        return UninstallReport(
-            appName: app.name, appRemoved: appRemoved,
-            residualsRemoved: removed, failures: failures,
-            bytesMovedToTrash: bytesMovedToTrash
-        )
-    }
 }
 
-/// 应用卸载服务抽象：ViewModel 依赖本协议，测试可替换为内存实现。
 public protocol AppUninstalling: Sendable {
-    func scanApplications() async -> [InstalledApp]
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot
     func findResiduals(for app: InstalledApp) async -> AppResidualFiles
     func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport
 }
 
+public extension AppUninstalling {
+    func scanApplications() async -> [InstalledApp] {
+        await scanApplications(onEvent: nil).catalog.applications
+    }
+}
+
 extension AppUninstallerService: AppUninstalling {}
+
+private final class ApplicationScanBuildWaiter<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Result<Value, Error>, Never>?
+    private var result: Result<Value, Error>?
+
+    func value(of task: Task<Value, Error>) async throws -> Value {
+        Task.detached { [self] in
+            complete(await task.result)
+        }
+        let result = await withCheckedContinuation { continuation in
+            install(continuation)
+        }
+        return try result.get()
+    }
+
+    func cancel() {
+        complete(.failure(CancellationError()))
+    }
+
+    private func install(
+        _ continuation: CheckedContinuation<Result<Value, Error>, Never>
+    ) {
+        lock.lock()
+        if let result {
+            lock.unlock()
+            continuation.resume(returning: result)
+        } else {
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    private func complete(_ result: Result<Value, Error>) {
+        lock.lock()
+        guard self.result == nil else {
+            lock.unlock()
+            return
+        }
+        self.result = result
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: result)
+    }
+}

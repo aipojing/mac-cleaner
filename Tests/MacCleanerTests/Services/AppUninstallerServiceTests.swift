@@ -12,43 +12,79 @@ struct AppUninstallerServiceTests {
         return path
     }
 
-    @Test("将厂商目录下匹配产品的支持文件和缓存拆为可单独选择的子项")
-    func expandsNestedVendorProductResiduals() async throws {
-        let uniqueSuffix = UUID().uuidString
-        let vendor = "UninstallerTestVendor\(uniqueSuffix)"
-        let product = "Browser"
-        let home = makeTempDir()
-        let applicationSupportVendor = "\(home)/Library/Application Support/\(vendor)"
-        let cacheVendor = "\(home)/Library/Caches/\(vendor)"
-        let applicationSupportProduct = "\(applicationSupportVendor)/\(product)"
-        let cacheProduct = "\(cacheVendor)/\(product)"
-        let unrelatedProduct = "\(applicationSupportVendor)/OtherApp"
-        defer {
-            try? FileManager.default.removeItem(atPath: home)
+    @Test("应用本体只允许 Applications 直接或一层分类目录")
+    func applicationBundleDepthPolicy() async throws {
+        let temporary = URL(fileURLWithPath: makeTempDir(), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let category = applications.appendingPathComponent("Browsers", isDirectory: true)
+        let deeper = category.appendingPathComponent("More", isDirectory: true)
+        let direct = applications.appendingPathComponent("Direct.app", isDirectory: true)
+        let nested = category.appendingPathComponent("Nested.app", isDirectory: true)
+        let tooDeep = deeper.appendingPathComponent("TooDeep.app", isDirectory: true)
+        for path in [direct, nested, tooDeep] {
+            try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
         }
 
-        for path in [applicationSupportProduct, cacheProduct, unrelatedProduct] {
-            try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-            let file = (path as NSString).appendingPathComponent("fixture")
-            try Data(repeating: 0x1, count: 1_024).write(to: URL(fileURLWithPath: file))
-        }
-
-        let app = InstalledApp(
-            name: "\(vendor) \(product)",
-            bundleID: "com.\(vendor).\(product)",
-            version: "1.0",
-            path: "/Applications/\(product).app",
-            bundleSize: 0
+        let service = makeDeletionTestService(
+            applicationsRoot: applications.path,
+            home: temporary.path
+        )
+        let directReport = await service.uninstall(
+            app: try makeInstalledApp(at: direct, bundleID: "com.example.direct"),
+            residualItems: []
+        )
+        let nestedReport = await service.uninstall(
+            app: try makeInstalledApp(at: nested, bundleID: "com.example.nested"),
+            residualItems: []
+        )
+        let deepReport = await service.uninstall(
+            app: try makeInstalledApp(at: tooDeep, bundleID: "com.example.deep"),
+            residualItems: []
         )
 
-        let residuals = await AppUninstallerService(homeDirectory: home).findResiduals(for: app)
-        let paths = Set(residuals.groups.flatMap(\.items).map(\.path))
+        #expect(directReport.appRemoved)
+        #expect(nestedReport.appRemoved)
+        #expect(!deepReport.appRemoved)
+        #expect(FileManager.default.fileExists(atPath: tooDeep.path))
+    }
 
-        #expect(paths.contains("\(applicationSupportProduct)/fixture"))
-        #expect(paths.contains("\(cacheProduct)/fixture"))
-        #expect(!paths.contains(applicationSupportProduct), "产品目录应展开为直接子项，便于逐项审查")
-        #expect(!paths.contains(cacheProduct), "产品目录应展开为直接子项，便于逐项审查")
-        #expect(!paths.contains(unrelatedProduct))
+    @Test("符号链接父目录逃逸和同名替换均拒绝卸载")
+    func applicationBundleCanonicalAndIdentityGuards() async throws {
+        let temporary = URL(fileURLWithPath: makeTempDir(), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let outside = temporary.appendingPathComponent("Outside", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+
+        let escapedApp = outside.appendingPathComponent("Escaped.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: escapedApp, withIntermediateDirectories: true)
+        let categoryLink = applications.appendingPathComponent("LinkedCategory", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: categoryLink, withDestinationURL: outside)
+        let escapedOperationalPath = categoryLink.appendingPathComponent("Escaped.app")
+
+        let replaced = applications.appendingPathComponent("Replaced.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: true)
+        let stale = try makeInstalledApp(at: replaced, bundleID: "com.example.replaced")
+        try FileManager.default.removeItem(at: replaced)
+        try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: true)
+
+        let service = makeDeletionTestService(
+            applicationsRoot: applications.path,
+            home: temporary.path
+        )
+        let escaped = try makeInstalledApp(
+            at: escapedOperationalPath,
+            bundleID: "com.example.escaped"
+        )
+        let escapedReport = await service.uninstall(app: escaped, residualItems: [])
+        let replacementReport = await service.uninstall(app: stale, residualItems: [])
+
+        #expect(!escapedReport.appRemoved)
+        #expect(!replacementReport.appRemoved)
+        #expect(FileManager.default.fileExists(atPath: escapedApp.path))
+        #expect(FileManager.default.fileExists(atPath: replaced.path))
     }
 
     @Test("残留在扫描后被替换时不进入废纸篓")
@@ -105,6 +141,46 @@ struct AppUninstallerServiceTests {
         #expect(report.residualsRemoved == 0)
         #expect(FileManager.default.fileExists(atPath: residualPath))
     }
+}
+
+private func makeDeletionTestService(
+    applicationsRoot: String,
+    home: String
+) -> AppUninstallerService {
+    let catalogStore = ApplicationCatalogStore(roots: [applicationsRoot])
+    let roots = ApplicationAssociationRuleStore.defaultRootURLs(homeDirectory: home)
+    return AppUninstallerService(
+        catalogStore: catalogStore,
+        residualSnapshotStore: ResidualDiscoverySnapshotStore(
+            builder: ResidualDiscoverySnapshotBuilder(
+                rootURLs: roots,
+                ruleStore: ApplicationAssociationRuleStore(rootURLs: roots)
+            )
+        ),
+        configuredApplicationRoots: [applicationsRoot],
+        identityProvider: POSIXFileIdentityProvider(),
+        homeDirectory: home
+    )
+}
+
+private func makeInstalledApp(at url: URL, bundleID: String) throws -> InstalledApp {
+    let path = url.resolvingSymlinksInPath().standardizedFileURL.path
+    return InstalledApp(
+        catalogKey: ApplicationCatalogKey(
+            bundleIdentifier: bundleID,
+            canonicalPath: path
+        ),
+        name: url.deletingPathExtension().lastPathComponent,
+        executableName: nil,
+        bundleID: bundleID,
+        version: "1.0",
+        path: url.path,
+        bundleSize: 1,
+        iconPath: nil,
+        vendorToken: "example",
+        productToken: url.deletingPathExtension().lastPathComponent.lowercased(),
+        fileIdentity: try POSIXFileIdentityProvider().identity(at: url.path)
+    )
 }
 
 @Suite("App display name resolution")

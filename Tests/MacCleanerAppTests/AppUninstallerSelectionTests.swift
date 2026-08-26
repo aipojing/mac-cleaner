@@ -7,7 +7,32 @@ import MacCleanerCore
 private struct StubAppUninstalling: AppUninstalling {
     let residuals: AppResidualFiles
 
-    func scanApplications() async -> [InstalledApp] { [] }
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        let catalog = InstalledApplicationCatalog(applications: [])
+        let snapshot = ResidualDiscoverySnapshot(
+            residualsByApplicationKey: [:],
+            rootSignatures: [:],
+            catalogGeneration: catalog.generation,
+            scannedAt: .now,
+            enumerationMetrics: ResidualDiscoveryEnumerationMetrics(
+                rootEnumerationCounts: [:],
+                vendorEnumerationCounts: [:],
+                launchPlistParseCount: 0,
+                candidateAssociationCount: 0,
+                plannedTraversalRootCount: 0
+            ),
+            candidateFacts: [],
+            diagnostics: []
+        )
+        return ApplicationScanSnapshot(
+            catalog: catalog,
+            residuals: snapshot,
+            startedAt: .now,
+            completedAt: .now
+        )
+    }
     func findResiduals(for app: InstalledApp) async -> AppResidualFiles { residuals }
     func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
         UninstallReport(
@@ -66,22 +91,39 @@ struct AppUninstallerSelectionTests {
     }
 
     @Test("全选仅选择可验证的残留，并可再次取消全选")
-    func selectAllResidualsOnlySelectsSafeItems() async {
+    func selectAllResidualsOnlySelectsSafeItems() async throws {
         let identity = FileIdentity(device: 1, inode: 2, kind: .regularFile)
-        let service = StubAppUninstalling(
-            residuals: AppResidualFiles(groups: [
-                ResidualGroup(id: "mixed", label: "Mixed", items: [
-                    ResidualItem(path: "/tmp/safe-a", name: "safe-a", size: 10, fileIdentity: identity),
-                    ResidualItem(path: "/tmp/unverifiable", name: "unverifiable", size: 20, fileIdentity: nil),
-                    ResidualItem(path: "/tmp/safe-b", name: "safe-b", size: 30, fileIdentity: identity),
-                ]),
-            ])
-        )
-        let viewModel = AppUninstallerViewModel(service: service)
         let app = InstalledApp(
             name: "Demo", bundleID: "com.example.demo", version: "1.0",
             path: "/Applications/Demo.app", bundleSize: 100, fileIdentity: nil
         )
+        let service = StubAppUninstalling(
+            residuals: AppResidualFiles(groups: [
+                ResidualGroup(id: "mixed", label: "Mixed", items: [
+                    ResidualItem(
+                        path: "/tmp/safe-a", name: "safe-a", size: 10,
+                        fileIdentity: identity, ownership: .exclusive,
+                        associatedApplicationKeys: [app.catalogKey], evidence: []
+                    ),
+                    ResidualItem(
+                        path: "/tmp/unverifiable", name: "unverifiable", size: 20,
+                        fileIdentity: nil, ownership: .exclusive,
+                        associatedApplicationKeys: [app.catalogKey], evidence: []
+                    ),
+                    ResidualItem(
+                        path: "/tmp/heuristic", name: "heuristic", size: 25,
+                        fileIdentity: identity, ownership: .heuristic,
+                        associatedApplicationKeys: [app.catalogKey], evidence: []
+                    ),
+                    ResidualItem(
+                        path: "/tmp/safe-b", name: "safe-b", size: 30,
+                        fileIdentity: identity, ownership: .exclusive,
+                        associatedApplicationKeys: [app.catalogKey], evidence: []
+                    ),
+                ]),
+            ])
+        )
+        let viewModel = AppUninstallerViewModel(service: service)
 
         await viewModel.selectAppForTesting(app)
 
@@ -90,8 +132,14 @@ struct AppUninstallerSelectionTests {
         #expect(viewModel.selectedResidualSize == 40)
         #expect(viewModel.areAllSelectableResidualsSelected)
 
+        viewModel.toggleResidual(try #require(
+            viewModel.residuals?.groups.first?.items.first { $0.path == "/tmp/heuristic" }
+        ))
+        #expect(viewModel.selectedResidualPaths.contains("/tmp/heuristic"),
+                "heuristic 项只能由用户逐项确认，不能进入全选")
+
         viewModel.toggleSelectAllResiduals()
-        #expect(viewModel.selectedResidualPaths.isEmpty)
+        #expect(viewModel.selectedResidualPaths == ["/tmp/heuristic"])
         #expect(!viewModel.areAllSelectableResidualsSelected)
     }
 }
