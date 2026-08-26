@@ -20,9 +20,13 @@ public struct ModuleRegistry {
             androidModule = AndroidSDKModule()
         }
 
-        return [
-            developerModule,
-            IOSSimulatorsModule(homeDirectory: homeDirectory),
+        var modules: [any CleanerModule] = [developerModule]
+        if homeDirectory == nil {
+            // iOS 模拟器的扫描范围由系统 simctl 返回，无法用替代 home
+            // 形成文件系统隔离；隔离运行中不注册这个系统级模块。
+            modules.append(IOSSimulatorsModule())
+        }
+        modules.append(contentsOf: [
             XcodeModule(homeDirectory: homeDirectory),
             AIToolCachesModule(homeDirectory: homeDirectory),
             ApplicationCachesModule(homeDirectory: homeDirectory),
@@ -33,7 +37,8 @@ public struct ModuleRegistry {
                 scanRoot: homeDirectory?.path ?? DiskScanner.homeDirectory,
                 minAllocatedSize: largeFileMinimumAllocatedSize
             ),
-        ]
+        ])
+        return modules
     }
 
     public static func availableModules() -> [any CleanerModule] {
