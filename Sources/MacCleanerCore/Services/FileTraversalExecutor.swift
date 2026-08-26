@@ -17,6 +17,25 @@ public final class TraversalCancellationToken: @unchecked Sendable {
     }
 }
 
+public struct FileTraversalDiagnostics: Sendable, Equatable {
+    public let activeJobs: Int
+    public let pendingJobs: Int
+    public let peakConcurrentJobs: Int
+    public let totalStartedJobs: Int
+
+    public init(
+        activeJobs: Int,
+        pendingJobs: Int,
+        peakConcurrentJobs: Int,
+        totalStartedJobs: Int
+    ) {
+        self.activeJobs = activeJobs
+        self.pendingJobs = pendingJobs
+        self.peakConcurrentJobs = peakConcurrentJobs
+        self.totalStartedJobs = totalStartedJobs
+    }
+}
+
 public final class FileTraversalExecutor: @unchecked Sendable {
     public static let shared = FileTraversalExecutor(maxConcurrentJobs: 2)
     public let maxConcurrentJobs: Int
@@ -43,6 +62,7 @@ public final class FileTraversalExecutor: @unchecked Sendable {
     )
     private let workerQueueKey = DispatchSpecificKey<UUID>()
     private let workerQueueID = UUID()
+    private let operationWillStart: (@Sendable (TraversalCancellationToken) -> Void)?
     private let lock = NSLock()
     private var activeJobs = 0
     private var pendingJobs: [PendingJob] = []
@@ -64,9 +84,31 @@ public final class FileTraversalExecutor: @unchecked Sendable {
     }
 
     public init(maxConcurrentJobs: Int) {
+        self.operationWillStart = nil
         precondition(maxConcurrentJobs > 0)
         self.maxConcurrentJobs = maxConcurrentJobs
         queue.setSpecific(key: workerQueueKey, value: workerQueueID)
+    }
+
+    init(
+        maxConcurrentJobs: Int,
+        operationWillStart: @escaping @Sendable (TraversalCancellationToken) -> Void
+    ) {
+        self.operationWillStart = operationWillStart
+        precondition(maxConcurrentJobs > 0)
+        self.maxConcurrentJobs = maxConcurrentJobs
+        queue.setSpecific(key: workerQueueKey, value: workerQueueID)
+    }
+
+    public var diagnostics: FileTraversalDiagnostics {
+        let queueState = lock.withLock { (active: activeJobs, pending: pendingJobs.count) }
+        let traversalState = tracker.snapshot()
+        return FileTraversalDiagnostics(
+            activeJobs: queueState.active,
+            pendingJobs: queueState.pending,
+            peakConcurrentJobs: traversalState.peak,
+            totalStartedJobs: traversalState.totalEntries
+        )
     }
 
     public func run<T: Sendable>(
@@ -84,6 +126,7 @@ public final class FileTraversalExecutor: @unchecked Sendable {
                     id: id,
                     start: { [self] in
                         tracker.enter()
+                        operationWillStart?(token)
                         let result = Result { try operation(token) }
                         tracker.exit()
                         finish(id: id) {
@@ -117,6 +160,7 @@ public final class FileTraversalExecutor: @unchecked Sendable {
             id: id,
             start: { [self] in
                 tracker.enter()
+                operationWillStart?(token)
                 let result = Result { try operation(token) }
                 tracker.exit()
                 finish(id: id) {

@@ -155,6 +155,18 @@ swift test
 
 `swift test` 只覆盖 `Tests/MacCleanerTests`（Core 与 CLI）；`Tests/MacCleanerAppTests` 不在 SwiftPM 测试目标内，CI 或完整验证需要额外运行 `xcodebuild test -project MacCleaner.xcodeproj -scheme MacCleanerApp -destination 'platform=macOS'`。
 
+### 性能基准
+
+```bash
+# 默认搜索基准（等同于 --suite search）
+swift run -c release MacCleanerBenchmarks
+
+# 共享目录遍历基准
+swift run -c release MacCleanerBenchmarks --suite traversal
+```
+
+`traversal` 会在临时目录生成八个模块重复命中两个扫描根的合成场景，对比逐路径 FTS 与单次扫描共享快照。命令只有在大小结果稳定、FTS 入口至少减少 50%、峰值并发不超过 2，并且取消后执行器的运行中/排队任务都归零时才以状态码 0 退出。输出为单行 JSON，便于 CI 采集；基准不会读取真实用户主目录，也不会建立持久化文件索引。
+
 新增清理规则时，请优先在 `MacCleanerCore` 中实现模块逻辑，并为扫描范围、过滤逻辑和删除边界补充确定性的测试。涉及真实删除时，先以 `--dry-run` 验证实际候选路径。
 
 ## 隐私

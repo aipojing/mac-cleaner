@@ -12,15 +12,18 @@ public struct LargeFileScannerModule: CleanerModule {
     private let scanRoot: String
     public let minimumAllocatedSize: Int64
     private let limit: Int
+    private let traversalExecutor: FileTraversalExecutor
 
     public init(
         scanRoot: String = DiskScanner.homeDirectory,
         minAllocatedSize: Int64 = defaultMinimumAllocatedSize,
-        limit: Int = 50
+        limit: Int = 50,
+        traversalExecutor: FileTraversalExecutor = .shared
     ) {
         self.scanRoot = scanRoot
         self.minimumAllocatedSize = minAllocatedSize
         self.limit = limit
+        self.traversalExecutor = traversalExecutor
     }
 
     public func isAvailable() -> Bool { true }
@@ -72,7 +75,7 @@ public struct LargeFileScannerModule: CleanerModule {
     private func collectLargeFiles(
         onUpdate: (@Sendable (LargeFileScanUpdate) -> Void)?
     ) async throws -> [FileMetadata] {
-        try await FTSTraversalGate.withPermit { cancellation in
+        try await traversalExecutor.run { cancellation in
             let cPath = scanRoot.withCString { strdup($0) }
             guard let cPath else { return [] }
             defer { free(cPath) }

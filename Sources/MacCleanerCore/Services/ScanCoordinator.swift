@@ -35,6 +35,7 @@ public struct ScanCoordinator: Sendable {
     public let maxConcurrentModules: Int
     public let maxConcurrentFileTasks: Int
     public let maxConcurrentHashTasks: Int
+    private let traversalExecutor: FileTraversalExecutor
     private let progressHandler: (@Sendable (ScanModuleOutcome) -> Void)?
     private let largeFileUpdateHandler: (@Sendable (LargeFileScanUpdate) -> Void)?
 
@@ -43,6 +44,7 @@ public struct ScanCoordinator: Sendable {
         maxConcurrentModules: Int = 4,
         maxConcurrentFileTasks: Int = ScanContext.defaultFileTaskLimit,
         maxConcurrentHashTasks: Int = ScanContext.defaultHashTaskLimit,
+        traversalExecutor: FileTraversalExecutor = .shared,
         onModuleFinished: (@Sendable (ScanModuleOutcome) -> Void)? = nil,
         onLargeFileUpdate: (@Sendable (LargeFileScanUpdate) -> Void)? = nil
     ) {
@@ -50,6 +52,7 @@ public struct ScanCoordinator: Sendable {
         self.maxConcurrentModules = max(1, maxConcurrentModules)
         self.maxConcurrentFileTasks = maxConcurrentFileTasks
         self.maxConcurrentHashTasks = maxConcurrentHashTasks
+        self.traversalExecutor = traversalExecutor
         self.progressHandler = onModuleFinished
         self.largeFileUpdateHandler = onLargeFileUpdate
     }
@@ -59,7 +62,7 @@ public struct ScanCoordinator: Sendable {
         try Task.checkCancellation()
 
         let roots = TraversalRootPlanner.minimalRoots(modules.flatMap(\.directorySizeRoots))
-        let traversalStore = TraversalSnapshotStore(roots: roots)
+        let traversalStore = TraversalSnapshotStore(roots: roots, executor: traversalExecutor)
         let context = ScanContext(
             traversalStore: traversalStore,
             fileTaskLimit: maxConcurrentFileTasks,

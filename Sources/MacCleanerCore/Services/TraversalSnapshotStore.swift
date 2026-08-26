@@ -42,10 +42,13 @@ public actor TraversalSnapshotStore {
     private var rootStates: [String: RootState] = [:]
     private var fallbackRequests: [String: FallbackRequest] = [:]
 
-    public init(roots: [String]) {
+    public init(
+        roots: [String],
+        executor: FileTraversalExecutor = .shared
+    ) {
         self.roots = Array(Set(roots.map(TraversalRootPlanner.normalized))).sorted()
-        self.builder = TraversalSnapshotBuilder()
-        self.fallback = DiskScanner()
+        self.builder = TraversalSnapshotBuilder(executor: executor)
+        self.fallback = DiskScanner(executor: executor)
     }
 
     init(

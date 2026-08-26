@@ -29,16 +29,16 @@ struct SharedTraversalIntegrationTests {
                 recorder: recorder
             ),
         ]
-        let entriesBefore = FTSTraversalGate.tracker.snapshot().totalEntries
+        let executor = FileTraversalExecutor(maxConcurrentJobs: 2)
 
         let results = try await ScanCoordinator(
             modules: modules,
-            maxConcurrentModules: 2
+            maxConcurrentModules: 2,
+            traversalExecutor: executor
         ).scan()
 
-        let entriesAfter = FTSTraversalGate.tracker.snapshot().totalEntries
         let measurements = await recorder.measurements
-        #expect(entriesAfter - entriesBefore == 1)
+        #expect(executor.diagnostics.totalStartedJobs == 1)
         #expect(measurements.count == 2)
         #expect(measurements[0] == measurements[1])
         #expect(results.map(\.module) == [.developerCaches, .xcode])

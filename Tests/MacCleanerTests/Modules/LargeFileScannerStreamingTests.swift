@@ -127,37 +127,31 @@ struct LargeFileScannerStreamingTests {
         let root = NSTemporaryDirectory().appending("large-cancel-\(UUID().uuidString)")
         try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: root) }
-        for index in 0..<20_000 {
-            FileManager.default.createFile(
-                atPath: (root as NSString).appendingPathComponent("f\(index)"),
-                contents: Data([0x01])
-            )
-        }
+        FileManager.default.createFile(
+            atPath: (root as NSString).appendingPathComponent("fixture"),
+            contents: Data([0x01])
+        )
 
-        let entriesBefore = FTSTraversalGate.tracker.snapshot().totalEntries
+        let gate = TraversalOperationStartGate()
+        let executor = FileTraversalExecutor(
+            maxConcurrentJobs: 2,
+            operationWillStart: { token in gate.waitUntilCancelled(token) }
+        )
         let task = Task {
             try await LargeFileScannerModule(
                 scanRoot: root,
                 minAllocatedSize: 1,
-                limit: 50
+                limit: 50,
+                traversalExecutor: executor
             ).scan(context: ScanContext())
         }
-        var traversalStarted = false
-        for _ in 0..<10_000 {
-            let snapshot = FTSTraversalGate.tracker.snapshot()
-            if snapshot.totalEntries > entriesBefore, snapshot.current > 0 {
-                traversalStarted = true
-                break
-            }
-            await Task.yield()
-        }
-        #expect(traversalStarted, "取消必须发生在遍历运行期间")
+        await gate.waitUntilStarted()
 
         task.cancel()
         await #expect(throws: CancellationError.self) {
             try await task.value
         }
-        #expect(FileTraversalExecutor.shared.activeJobCount == 0)
-        #expect(FileTraversalExecutor.shared.pendingJobCount == 0)
+        #expect(executor.diagnostics.activeJobs == 0)
+        #expect(executor.diagnostics.pendingJobs == 0)
     }
 }

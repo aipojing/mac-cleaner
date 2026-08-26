@@ -80,34 +80,27 @@ struct DiskTreeBuilderTests {
         let root = NSTemporaryDirectory().appending("tree-cancel-\(UUID().uuidString)")
         try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: root) }
-        for index in 0..<20_000 {
-            FileManager.default.createFile(
-                atPath: (root as NSString).appendingPathComponent("f\(index)"),
-                contents: Data([0x01])
-            )
-        }
+        FileManager.default.createFile(
+            atPath: (root as NSString).appendingPathComponent("fixture"),
+            contents: Data([0x01])
+        )
 
-        let entriesBefore = FTSTraversalGate.tracker.snapshot().totalEntries
+        let gate = TraversalOperationStartGate()
+        let executor = FileTraversalExecutor(
+            maxConcurrentJobs: 2,
+            operationWillStart: { token in gate.waitUntilCancelled(token) }
+        )
         let task = Task {
-            await DiskTreeBuilder().buildTree(at: root, maxDepth: 2)
+            await DiskTreeBuilder(executor: executor).buildTree(at: root, maxDepth: 2)
         }
-        var traversalStarted = false
-        for _ in 0..<10_000 {
-            let snapshot = FTSTraversalGate.tracker.snapshot()
-            if snapshot.totalEntries > entriesBefore, snapshot.current > 0 {
-                traversalStarted = true
-                break
-            }
-            await Task.yield()
-        }
-        #expect(traversalStarted, "取消必须发生在遍历运行期间")
+        await gate.waitUntilStarted()
 
         task.cancel()
         let tree = await task.value
 
         #expect(tree.size == 0)
         #expect(tree.children.isEmpty)
-        #expect(FileTraversalExecutor.shared.activeJobCount == 0)
-        #expect(FileTraversalExecutor.shared.pendingJobCount == 0)
+        #expect(executor.diagnostics.activeJobs == 0)
+        #expect(executor.diagnostics.pendingJobs == 0)
     }
 }

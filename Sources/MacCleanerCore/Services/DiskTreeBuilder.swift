@@ -1,7 +1,11 @@
 import Foundation
 
 public struct DiskTreeBuilder: Sendable {
-    public init() {}
+    private let executor: FileTraversalExecutor
+
+    public init(executor: FileTraversalExecutor = .shared) {
+        self.executor = executor
+    }
 
     /// 用 fts 构建深度有限的目录树。
     /// 遍历在专用 worker 上执行：页面关闭取消任务后，许可等待立即抛
@@ -22,7 +26,7 @@ public struct DiskTreeBuilder: Sendable {
 
     /// 单次 fts 遍历构建目录树：自底向上累计每个目录的 allocated size，
     /// 不再对每个子目录重复遍历其子树（旧实现是 O(深度) 次全树遍历）。
-    /// 整个遍历只占用一个 FTSTraversalGate 许可；可取消。
+    /// 整个遍历只占用一个共享遍历执行器许可；可取消。
     private func buildTreeFTS(at rootPath: String, maxDepth: Int) async throws -> DirectoryNode {
         let skipNames: Set<String> = [".Trash", ".Spotlight-V100", ".fseventsd"]
         let rootName = (rootPath as NSString).lastPathComponent
@@ -33,7 +37,7 @@ public struct DiskTreeBuilder: Sendable {
             var childRecords: [String: [(name: String, path: String, isDir: Bool, size: Int64)]] = [:]
         }
 
-        let traversal = try await FTSTraversalGate.withPermit { cancellation in
+        let traversal = try await executor.run { cancellation in
             var result = TraversalResult()
 
             let cPath = rootPath.withCString { strdup($0) }

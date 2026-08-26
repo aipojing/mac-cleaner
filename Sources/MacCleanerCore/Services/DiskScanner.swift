@@ -1,17 +1,21 @@
 import Foundation
 
 public struct DiskScanner: Sendable {
+    private let executor: FileTraversalExecutor
+
     /// 兼容现有测试入口；实际探针归统一的 FTSTraversalGate 所有。
     static var ftsConcurrencyTracker: FTSConcurrencyTracker {
         FTSTraversalGate.tracker
     }
 
-    public init() {}
+    public init(executor: FileTraversalExecutor = .shared) {
+        self.executor = executor
+    }
 
     /// 同步入口（遗留调用点）：遍历在专用 worker 上执行，但调用线程仍会
     /// 阻塞等待结果。async 代码请使用 `directorySizeAsync(at:)`（等待挂起、可取消）。
     public func directorySize(at path: String) -> Int64 {
-        (try? FTSTraversalGate.withPermitBlocking { cancellation in
+        (try? executor.runBlocking { cancellation in
             try ftsDirectorySize(at: path, cancellation: cancellation)
         }) ?? 0
     }
@@ -22,7 +26,7 @@ public struct DiskScanner: Sendable {
 
     /// async 入口：许可等待挂起而非阻塞线程，等待中被取消立即生效（返回 0）。
     public func directorySizeAsync(at path: String) async -> Int64 {
-        (try? await FTSTraversalGate.withPermit { cancellation in
+        (try? await executor.run { cancellation in
             try self.ftsDirectorySize(at: path, cancellation: cancellation)
         }) ?? 0
     }
@@ -80,7 +84,7 @@ public struct DiskScanner: Sendable {
     /// job 内顺序遍历路径；遗留同步调用方会阻塞等待该 job 完成。
     public func directorySizesBatch(paths: [String]) -> [String: Int64] {
         guard !paths.isEmpty else { return [:] }
-        return (try? FTSTraversalGate.withPermitBlocking { cancellation in
+        return (try? executor.runBlocking { cancellation in
             var results: [String: Int64] = [:]
             results.reserveCapacity(paths.count)
             for path in paths {
@@ -116,7 +120,7 @@ public struct DiskScanner: Sendable {
     }
 
     public func largeFiles(under path: String, minSize: Int64 = 100 * 1024 * 1024, limit: Int = 50) -> [(path: String, size: Int64)] {
-        (try? FTSTraversalGate.withPermitBlocking { cancellation in
+        (try? executor.runBlocking { cancellation in
             let cPath = path.withCString { strdup($0) }
             guard let cPath else { return [] }
             defer { free(cPath) }

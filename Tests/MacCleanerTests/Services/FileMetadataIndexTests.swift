@@ -149,13 +149,13 @@ struct DiskScannerBatchTests {
             paths.append(dir)
         }
 
-        let entriesBefore = FTSTraversalGate.tracker.snapshot().totalEntries
-        let sizes = DiskScanner().directorySizesBatch(paths: paths)
-        let entriesAfter = FTSTraversalGate.tracker.snapshot().totalEntries
+        let executor = FileTraversalExecutor(maxConcurrentJobs: 2)
+        let sizes = DiskScanner(executor: executor).directorySizesBatch(paths: paths)
 
         #expect(sizes.count == 12)
         #expect(sizes.values.allSatisfy { $0 > 0 })
-        #expect(entriesAfter - entriesBefore == 1, "批量路径必须在同一个 worker job 内顺序遍历")
+        #expect(executor.diagnostics.totalStartedJobs == 1,
+                "批量路径必须在同一个 worker job 内顺序遍历")
     }
 }
 
@@ -184,8 +184,8 @@ struct FTSGlobalLimitTests {
         let (root, dirs) = try makeFixtureDirs(count: 24, filesPerDir: 400)
         defer { try? FileManager.default.removeItem(atPath: root) }
 
-        DiskScanner.ftsConcurrencyTracker.reset()
-        let scanner = DiskScanner()
+        let executor = FileTraversalExecutor(maxConcurrentJobs: 2)
+        let scanner = DiskScanner(executor: executor)
 
         async let asyncSizes = scanner.directorySizes(at: dirs)
         // 遗留同步 API 会阻塞调用线程；放在一个 GCD 调用线程上顺序发起，
@@ -202,7 +202,7 @@ struct FTSGlobalLimitTests {
         }
         _ = await asyncSizes
 
-        let peak = DiskScanner.ftsConcurrencyTracker.peak
+        let peak = executor.diagnostics.peakConcurrentJobs
         #expect(peak > 0)
         #expect(
             peak <= FTSTraversalGate.maximumConcurrentTraversals,
@@ -215,74 +215,83 @@ struct FTSGlobalLimitTests {
         let (root, dirs) = try makeFixtureDirs(count: 6, filesPerDir: 40)
         defer { try? FileManager.default.removeItem(atPath: root) }
 
-        let tracker = FTSTraversalGate.tracker
-        tracker.reset()
-        let entriesBefore = tracker.snapshot().totalEntries
-        let scanner = DiskScanner()
+        let executor = FileTraversalExecutor(maxConcurrentJobs: 2)
+        let scanner = DiskScanner(executor: executor)
         let context = ScanContext()
 
         async let directorySizes = scanner.directorySizes(at: dirs)
-        async let diskTree = DiskTreeBuilder().buildTree(at: root, maxDepth: 2)
+        async let diskTree = DiskTreeBuilder(executor: executor).buildTree(at: root, maxDepth: 2)
         async let largeFileResult = LargeFileScannerModule(
             scanRoot: root,
             minAllocatedSize: 1,
-            limit: 20
+            limit: 20,
+            traversalExecutor: executor
         ).scan(context: context)
         async let duplicateResult = DuplicateFilesModule(
             scanRoot: root,
             minSize: 1_024,
-            skipDirectories: []
+            skipDirectories: [],
+            traversalExecutor: executor
         ).scan(context: context)
 
         _ = try await (directorySizes, diskTree, largeFileResult, duplicateResult)
 
-        let snapshot = tracker.snapshot()
-        #expect(snapshot.totalEntries >= 4)
-        #expect(snapshot.totalEntries - entriesBefore >= 4)
-        #expect(snapshot.peak <= FileTraversalExecutor.shared.maxConcurrentJobs)
-        #expect(snapshot.current == 0)
+        let diagnostics = executor.diagnostics
+        #expect(diagnostics.totalStartedJobs >= 4)
+        #expect(diagnostics.peakConcurrentJobs <= executor.maxConcurrentJobs)
+        #expect(diagnostics.activeJobs == 0)
+        #expect(diagnostics.pendingJobs == 0)
     }
 
     @Test("目录大小扫描运行中取消后 worker 立即归还")
     func directorySizeCancellationDrainsExecutor() async throws {
-        let root = try makeCancellationFixture(fileCount: 20_000)
+        let root = try makeCancellationFixture(fileCount: 1)
         defer { try? FileManager.default.removeItem(atPath: root) }
 
-        let entriesBefore = FTSTraversalGate.tracker.snapshot().totalEntries
+        let gate = TraversalOperationStartGate()
+        let executor = FileTraversalExecutor(
+            maxConcurrentJobs: 2,
+            operationWillStart: { token in gate.waitUntilCancelled(token) }
+        )
         let task = Task {
-            await DiskScanner().directorySizes(at: [root])
+            await DiskScanner(executor: executor).directorySizes(at: [root])
         }
-        await waitForTraversalStart(after: entriesBefore)
+        await gate.waitUntilStarted()
 
         task.cancel()
         let sizes = await task.value
 
         #expect(sizes[root] == 0, "运行中的目录大小扫描必须观察父任务取消")
-        #expect(FileTraversalExecutor.shared.activeJobCount == 0)
-        #expect(FileTraversalExecutor.shared.pendingJobCount == 0)
+        #expect(executor.diagnostics.activeJobs == 0)
+        #expect(executor.diagnostics.pendingJobs == 0)
     }
 
     @Test("重复文件扫描运行中取消后 worker 立即归还")
     func duplicateScanCancellationDrainsExecutor() async throws {
-        let root = try makeCancellationFixture(fileCount: 20_000)
+        let root = try makeCancellationFixture(fileCount: 1)
         defer { try? FileManager.default.removeItem(atPath: root) }
 
-        let entriesBefore = FTSTraversalGate.tracker.snapshot().totalEntries
+        let gate = TraversalOperationStartGate()
+        let executor = FileTraversalExecutor(
+            maxConcurrentJobs: 2,
+            operationWillStart: { token in gate.waitUntilCancelled(token) }
+        )
         let task = Task {
             try await DuplicateFilesModule(
                 scanRoot: root,
                 minSize: 1,
-                skipDirectories: []
+                skipDirectories: [],
+                traversalExecutor: executor
             ).scan(context: ScanContext())
         }
-        await waitForTraversalStart(after: entriesBefore)
+        await gate.waitUntilStarted()
 
         task.cancel()
         await #expect(throws: CancellationError.self) {
             try await task.value
         }
-        #expect(FileTraversalExecutor.shared.activeJobCount == 0)
-        #expect(FileTraversalExecutor.shared.pendingJobCount == 0)
+        #expect(executor.diagnostics.activeJobs == 0)
+        #expect(executor.diagnostics.pendingJobs == 0)
     }
 
     private func makeCancellationFixture(fileCount: Int) throws -> String {
@@ -297,16 +306,6 @@ struct FTSGlobalLimitTests {
         return root
     }
 
-    private func waitForTraversalStart(after entriesBefore: Int) async {
-        for _ in 0..<10_000 {
-            let snapshot = FTSTraversalGate.tracker.snapshot()
-            if snapshot.totalEntries > entriesBefore, snapshot.current > 0 {
-                return
-            }
-            await Task.yield()
-        }
-        Issue.record("遍历未在等待窗口内启动")
-    }
 }
 
 extension PhysicalSpaceAccountingTests {

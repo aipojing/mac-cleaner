@@ -8,15 +8,32 @@ public actor ScheduledScanService {
     private var scanTask: Task<Void, Never>?
     private let storePath: String
     private let exclusionManager: any ExclusionManaging
+    private let schedulingEnabled: Bool
 
     /// 最近一次扫描的候选占用空间（不含任何推荐/可安全回收判断）
     private(set) public var lastScanCandidateBytes: Int64 = 0
     /// 最近一次扫描结果
     private(set) public var lastScanResults: [ScanResult] = []
 
-    public init(storePath: String? = nil, exclusionManager: any ExclusionManaging = ExclusionManager.shared) {
+    public init(
+        storePath: String? = nil,
+        exclusionManager: any ExclusionManaging = ExclusionManager.shared
+    ) {
         self.storePath = storePath ?? Self.defaultStorePath()
         self.exclusionManager = exclusionManager
+        self.schedulingEnabled = true
+        self.config = Self.loadConfig(from: self.storePath)
+    }
+
+    /// 测试隔离入口：允许只验证配置持久化而不启动真实后台扫描。
+    init(
+        storePath: String? = nil,
+        exclusionManager: any ExclusionManaging = ExclusionManager.shared,
+        schedulingEnabled: Bool
+    ) {
+        self.storePath = storePath ?? Self.defaultStorePath()
+        self.exclusionManager = exclusionManager
+        self.schedulingEnabled = schedulingEnabled
         self.config = Self.loadConfig(from: self.storePath)
     }
 
@@ -27,7 +44,7 @@ public actor ScheduledScanService {
     public func updateConfig(_ newConfig: ScheduledScanConfig) {
         config = newConfig
         saveConfig()
-        if newConfig.enabled {
+        if newConfig.enabled && schedulingEnabled {
             startSchedule()
         } else {
             stopSchedule()
@@ -37,7 +54,7 @@ public actor ScheduledScanService {
     // MARK: - 调度
 
     public func startIfEnabled() {
-        guard config.enabled else { return }
+        guard config.enabled, schedulingEnabled else { return }
         startSchedule()
     }
 
