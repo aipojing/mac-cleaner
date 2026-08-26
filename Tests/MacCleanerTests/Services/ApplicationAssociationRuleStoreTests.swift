@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import MacCleanerCore
@@ -17,9 +18,8 @@ struct ApplicationAssociationRuleStoreTests {
         #expect(store.diagnostics.isEmpty)
         #expect(result.diagnostics.isEmpty)
         #expect(result.paths.map(\.path) == [
-            roots[.applicationSupport]!
-                .appendingPathComponent("Acme/Widget", isDirectory: false)
-                .standardizedFileURL.path
+            canonicalPathForTest(roots[.applicationSupport]!
+                .appendingPathComponent("Acme/Widget", isDirectory: false))
         ])
         #expect(result.paths.single?.ownership == .exclusive)
         #expect(result.paths.single?.applicationKey == makeApp().catalogKey)
@@ -306,9 +306,8 @@ struct ApplicationAssociationRuleStoreTests {
         let result = store.resolve(for: makeApp(name: name))
 
         #expect(result.diagnostics.isEmpty)
-        #expect(result.paths.single?.path == roots[.caches]!
-            .appendingPathComponent(name, isDirectory: false)
-            .standardizedFileURL.path)
+        #expect(result.paths.single?.path == canonicalPathForTest(roots[.caches]!
+            .appendingPathComponent(name, isDirectory: false)))
     }
 
     @Test("根内符号链接指向根外时拒绝展开")
@@ -338,6 +337,30 @@ struct ApplicationAssociationRuleStoreTests {
 
         #expect(result.paths.isEmpty)
         #expect(result.diagnostics.single?.reason == .unsafeExpansion)
+    }
+
+    @Test("解析后根符号链接被替换时旧结果仍指向已验证路径")
+    func resolvedPathDoesNotFollowReplacedRootSymlink() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("association-root-swap-\(UUID().uuidString)", isDirectory: true)
+        let safe = base.appendingPathComponent("safe", isDirectory: true)
+        let outside = base.appendingPathComponent("outside", isDirectory: true)
+        let configuredRoot = base.appendingPathComponent("configured-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: safe, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try Data("safe".utf8).write(to: safe.appendingPathComponent("marker"))
+        try Data("outside".utf8).write(to: outside.appendingPathComponent("marker"))
+        try FileManager.default.createSymbolicLink(at: configuredRoot, withDestinationURL: safe)
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let result = resolve(template: "marker", root: configuredRoot)
+        let resolvedPath = try #require(result.paths.single?.path)
+
+        try FileManager.default.removeItem(at: configuredRoot)
+        try FileManager.default.createSymbolicLink(at: configuredRoot, withDestinationURL: outside)
+
+        #expect(resolvedPath != configuredRoot.appendingPathComponent("marker").path)
+        #expect(try String(contentsOfFile: resolvedPath, encoding: .utf8) == "safe")
     }
 
     @Test("根内 dangling symlink 指向根外不存在目标时保守拒绝")
@@ -409,7 +432,31 @@ struct ApplicationAssociationRuleStoreTests {
         )
 
         #expect(result.diagnostics.isEmpty)
-        #expect(result.paths.single?.path == real.appendingPathComponent("future.log").path)
+        #expect(result.paths.single?.path == canonicalPathForTest(
+            real.appendingPathComponent("future.log")
+        ))
+    }
+
+    @Test("POSIX tilde symlink 目标按相对路径解析")
+    func resolvesTildePrefixedSymlinkDestinationRelatively() throws {
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("association-relative-tilde-\(UUID().uuidString)", isDirectory: true)
+        let allowed = base.appendingPathComponent("allowed", isDirectory: true)
+        let target = allowed.appendingPathComponent("~target", isDirectory: true)
+        let link = allowed.appendingPathComponent("link")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("safe".utf8).write(to: target.appendingPathComponent("marker"))
+        try FileManager.default.createSymbolicLink(
+            atPath: link.path,
+            withDestinationPath: "~target"
+        )
+        defer { try? FileManager.default.removeItem(at: base) }
+
+        let result = resolve(template: "link/marker", root: allowed)
+        let resolvedPath = try #require(result.paths.single?.path)
+
+        #expect(result.diagnostics.isEmpty)
+        #expect(try String(contentsOfFile: resolvedPath, encoding: .utf8) == "safe")
     }
 
     @Test("symlink cycle 无法解析时保守拒绝")
@@ -451,7 +498,9 @@ struct ApplicationAssociationRuleStoreTests {
         )
 
         #expect(result.diagnostics.isEmpty)
-        #expect(result.paths.single?.path == allowed.appendingPathComponent("future/child.log").path)
+        #expect(result.paths.single?.path == canonicalPathForTest(
+            allowed.appendingPathComponent("future/child.log")
+        ))
     }
 
     @Test("同 bundle ID 的不同安装实例按 catalog key 独立展开")
@@ -672,6 +721,28 @@ struct ApplicationAssociationRuleStoreTests {
         let data = try! JSONSerialization.data(withJSONObject: [value])
         let array = String(decoding: data, as: UTF8.self)
         return String(array.dropFirst().dropLast())
+    }
+
+    private func canonicalPathForTest(_ url: URL) -> String {
+        var existingPrefix = url.standardized
+        var missingComponents: [String] = []
+        while !FileManager.default.fileExists(atPath: existingPrefix.path) {
+            let parent = existingPrefix.deletingLastPathComponent()
+            guard parent.path != existingPrefix.path else { return url.standardized.path }
+            missingComponents.insert(existingPrefix.lastPathComponent, at: 0)
+            existingPrefix = parent
+        }
+
+        guard let pointer = realpath(existingPrefix.path, nil) else {
+            return url.standardized.path
+        }
+        defer { free(pointer) }
+
+        var resolved = URL(fileURLWithPath: String(cString: pointer), isDirectory: true)
+        for component in missingComponents {
+            resolved.appendPathComponent(component, isDirectory: false)
+        }
+        return resolved.standardized.path
     }
 
     private func makeRootMapping() -> [ApplicationAssociationRoot: URL] {

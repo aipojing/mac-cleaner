@@ -25,7 +25,6 @@ public struct ApplicationAssociationRuleStore: Sendable {
 
     private struct LocatedResolvedPath: Sendable {
         let path: ResolvedApplicationAssociationPath
-        let canonicalPath: String
         let location: String
     }
 
@@ -277,15 +276,10 @@ public struct ApplicationAssociationRuleStore: Sendable {
             candidates.append(LocatedResolvedPath(
                 path: ResolvedApplicationAssociationPath(
                     applicationKey: application.catalogKey,
-                    path: Self.presentedPath(
-                        candidate,
-                        canonicalRoot: canonicalRoot,
-                        configuredRoot: rootURL
-                    ).path,
+                    path: candidate.path,
                     ownership: pathRule.ownership,
                     root: pathRule.root
                 ),
-                canonicalPath: candidate.path,
                 location: locatedRule.location
             ))
         }
@@ -313,7 +307,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
         for path in paths {
             let signature = FinalPathSignature(
                 applicationKey: path.path.applicationKey,
-                canonicalPath: path.canonicalPath
+                canonicalPath: path.path.path
             )
             if grouped[signature] == nil { order.append(signature) }
             grouped[signature, default: []].append(path)
@@ -559,22 +553,6 @@ public struct ApplicationAssociationRuleStore: Sendable {
         return Array(pathComponents.prefix(rootComponents.count)) == rootComponents
     }
 
-    private static func presentedPath(
-        _ canonicalPath: URL,
-        canonicalRoot: URL,
-        configuredRoot: URL
-    ) -> URL {
-        let rootComponentCount = canonicalRoot.standardized.pathComponents.count
-        let suffix = canonicalPath.standardized.pathComponents.dropFirst(rootComponentCount)
-        // 不在安全解析完成后再次跟随文件系统链接，避免展示路径引入第二次
-        // 可竞态的解析；内部冲突判定始终使用上面的 canonicalPath。
-        var presented = configuredRoot.standardizedFileURL
-        for component in suffix {
-            presented.appendPathComponent(component, isDirectory: false)
-        }
-        return presented.standardizedFileURL
-    }
-
     /// 逐组件使用 `lstat` 区分普通缺失后缀与符号链接。普通缺失后缀是允许的
     /// 精确未来路径；符号链接（包括相对/绝对链接和链接链）的最终目标必须已
     /// 存在且可完整解析，dangling、cycle 或元数据错误一律保守拒绝。
@@ -596,7 +574,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
     ) -> URL? {
         // `standardizedFileURL` 会在 macOS 上把 `/private/var` 重新折叠成
         // `/var`，导致手工 lstat 解析把同一个系统链接误判为 cycle。这里的
-        // 递归过程只做词法标准化，展示路径由 `presentedPath` 单独生成。
+        // 递归过程只做词法标准化，并将已验证的 canonical path 直接作为操作路径返回。
         let standardized = url.standardized
         let components = standardized.pathComponents
         guard components.first == "/" else { return nil }
@@ -625,7 +603,7 @@ public struct ApplicationAssociationRuleStore: Sendable {
                 else { return nil }
 
                 let destinationURL: URL
-                if (destination as NSString).isAbsolutePath {
+                if destination.hasPrefix("/") {
                     destinationURL = URL(fileURLWithPath: destination, isDirectory: false)
                 } else {
                     destinationURL = resolved.appendingPathComponent(destination, isDirectory: false)
