@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct ResidualDirectoryEntry: Sendable, Equatable {
@@ -14,6 +15,7 @@ struct ResidualDirectoryEntry: Sendable, Equatable {
 
 protocol ResidualDiscoveryFileSystem: Sendable {
     func directoryEntries(at path: String) throws -> [ResidualDirectoryEntry]
+    func entry(at path: String) throws -> ResidualDirectoryEntry?
     func data(at path: String) -> Data?
     func rootSignature(at path: String) -> ResidualRootSignature
 }
@@ -36,6 +38,19 @@ struct FileManagerResidualDiscoveryFileSystem: ResidualDiscoveryFileSystem {
         }.sorted { $0.path < $1.path }
     }
 
+    func entry(at path: String) throws -> ResidualDirectoryEntry? {
+        var value = stat()
+        guard lstat(path, &value) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return ResidualDirectoryEntry(
+            path: path,
+            name: (path as NSString).lastPathComponent,
+            isDirectory: value.st_mode & S_IFMT == S_IFDIR
+        )
+    }
+
     func data(at path: String) -> Data? {
         FileManager.default.contents(atPath: path)
     }
@@ -56,10 +71,19 @@ struct FileManagerResidualDiscoveryFileSystem: ResidualDiscoveryFileSystem {
 struct ResidualPathMeasurement: Sendable, Equatable {
     let allocatedBytes: Int64
     let fileIdentity: FileIdentity?
+    let completed: Bool
+    let physicalAllocations: [ResidualPhysicalAllocation]
 
-    init(allocatedBytes: Int64, fileIdentity: FileIdentity?) {
+    init(
+        allocatedBytes: Int64,
+        fileIdentity: FileIdentity?,
+        completed: Bool = true,
+        physicalAllocations: [ResidualPhysicalAllocation] = []
+    ) {
         self.allocatedBytes = allocatedBytes
         self.fileIdentity = fileIdentity
+        self.completed = completed
+        self.physicalAllocations = physicalAllocations
     }
 }
 
@@ -77,40 +101,136 @@ private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementPro
     ) async -> [String: ResidualPathMeasurement] {
         guard !facts.isEmpty else { return [:] }
         let metadataIndex = FileMetadataIndex()
-        let directoryPaths = Set(facts.filter(\.isDirectory).map(\.path))
-        let directoryRoots = plannedRoots.filter(directoryPaths.contains)
-        let traversalStore = TraversalSnapshotStore(roots: directoryRoots)
+        let directoryRoots = Set(plannedRoots)
+        let traversalStore = TraversalSnapshotStore(roots: plannedRoots)
+        var factsByRoot: [String: [ResidualCandidateFact]] = [:]
+        var unrootedDirectories: [ResidualCandidateFact] = []
+        for fact in facts where fact.isDirectory {
+            if let root = Self.coveringRoot(for: fact.path, roots: directoryRoots) {
+                factsByRoot[root, default: []].append(fact)
+            } else {
+                unrootedDirectories.append(fact)
+            }
+        }
 
         return await withTaskGroup(
-            of: (String, ResidualPathMeasurement).self,
+            of: [String: ResidualPathMeasurement].self,
             returning: [String: ResidualPathMeasurement].self
         ) { group in
-            for fact in facts {
+            for (root, rootFacts) in factsByRoot {
+                group.addTask {
+                    guard let snapshot = try? await traversalStore.snapshotForDeclaredRoot(root)
+                    else {
+                        return Dictionary(uniqueKeysWithValues: rootFacts.map {
+                            ($0.path, ResidualPathMeasurement(
+                                allocatedBytes: 0,
+                                fileIdentity: nil,
+                                completed: false
+                            ))
+                        })
+                    }
+                    return Self.directoryMeasurements(rootFacts, snapshot: snapshot)
+                }
+            }
+            if !unrootedDirectories.isEmpty {
+                group.addTask {
+                    Dictionary(uniqueKeysWithValues: unrootedDirectories.map {
+                        ($0.path, ResidualPathMeasurement(
+                            allocatedBytes: 0,
+                            fileIdentity: nil,
+                            completed: false
+                        ))
+                    })
+                }
+            }
+            for fact in facts where !fact.isDirectory {
                 group.addTask {
                     let metadata = try? await metadataIndex.metadata(at: fact.path)
-                    let allocatedBytes: Int64
-                    if fact.isDirectory {
-                        let measurement = try? await traversalStore.measurement(at: fact.path)
-                        allocatedBytes = measurement?.allocatedBytes ?? 0
-                    } else {
-                        allocatedBytes = metadata?.allocatedSize ?? 0
-                    }
-                    return (
-                        fact.path,
-                        ResidualPathMeasurement(
-                            allocatedBytes: allocatedBytes,
-                            fileIdentity: metadata?.identity
-                        )
-                    )
+                    return [fact.path: ResidualPathMeasurement(
+                            allocatedBytes: metadata?.allocatedSize ?? 0,
+                            fileIdentity: metadata?.identity,
+                            completed: metadata != nil,
+                            physicalAllocations: metadata.map {
+                                [ResidualPhysicalAllocation(
+                                    path: $0.path,
+                                    identity: $0.identity,
+                                    allocatedBytes: $0.allocatedSize,
+                                    linkCount: $0.linkCount
+                                )]
+                            } ?? []
+                        )]
                 }
             }
 
             var result: [String: ResidualPathMeasurement] = [:]
-            for await (path, measurement) in group {
-                result[path] = measurement
+            for await batch in group {
+                result.merge(batch) { _, replacement in replacement }
             }
             return result
         }
+    }
+
+    private static func directoryMeasurements(
+        _ facts: [ResidualCandidateFact],
+        snapshot: TraversalSnapshot
+    ) -> [String: ResidualPathMeasurement] {
+        let candidatePaths = Set(facts.map(\.path))
+        var allocationsByPath = Dictionary(
+            uniqueKeysWithValues: candidatePaths.map { ($0, [ResidualPhysicalAllocation]()) }
+        )
+        for record in snapshot.objectRecords {
+            let allocation = ResidualPhysicalAllocation(
+                path: record.path,
+                identity: record.identity,
+                allocatedBytes: record.allocatedBytes,
+                linkCount: record.linkCount
+            )
+            var ancestor = record.path
+            while TraversalRootPlanner.contains(snapshot.root, path: ancestor) {
+                if candidatePaths.contains(ancestor) {
+                    allocationsByPath[ancestor, default: []].append(allocation)
+                }
+                if ancestor == snapshot.root { break }
+                let parent = (ancestor as NSString).deletingLastPathComponent
+                guard parent != ancestor, !parent.isEmpty else { break }
+                ancestor = parent
+            }
+        }
+
+        return Dictionary(uniqueKeysWithValues: facts.map { fact in
+            let directoryMeasurement = snapshot.measurement(at: fact.path)
+            let completed = directoryMeasurement?.completed == true
+            let allocations = completed ? allocationsByPath[fact.path] ?? [] : []
+            return (fact.path, ResidualPathMeasurement(
+                allocatedBytes: completed ? uniqueAllocatedBytes(in: allocations) : 0,
+                fileIdentity: completed ? snapshot.identities[fact.path] : nil,
+                completed: completed,
+                physicalAllocations: allocations
+            ))
+        })
+    }
+
+    private static func coveringRoot(for path: String, roots: Set<String>) -> String? {
+        var candidate = TraversalRootPlanner.normalized(path)
+        while true {
+            if roots.contains(candidate) { return candidate }
+            let parent = (candidate as NSString).deletingLastPathComponent
+            guard parent != candidate, !parent.isEmpty else { return nil }
+            candidate = parent
+        }
+    }
+
+    private static func uniqueAllocatedBytes(
+        in allocations: [ResidualPhysicalAllocation]
+    ) -> Int64 {
+        var sizes: [FileIdentity: Int64] = [:]
+        for allocation in allocations {
+            sizes[allocation.identity] = max(
+                sizes[allocation.identity] ?? 0,
+                allocation.allocatedBytes
+            )
+        }
+        return sizes.values.reduce(0, +)
     }
 }
 
@@ -121,6 +241,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         var rootEnumerationCounts: [ApplicationAssociationRoot: Int]
         var vendorEnumerationCounts: [ApplicationAssociationRoot: Int]
         var launchPlistParseCount: Int
+        var vendorSignatures: [ResidualRootSignature]
     }
 
     private struct AssociationEvidence {
@@ -140,7 +261,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         let executable: [String: [ApplicationCatalogKey]]
         let vendor: [String: [ApplicationCatalogKey]]
         let product: [String: [ApplicationCatalogKey]]
-        let appPath: [String: ApplicationCatalogKey]
+        let appPaths: [(path: String, key: ApplicationCatalogKey)]
     }
 
     private let rootURLs: [ApplicationAssociationRoot: URL]
@@ -156,7 +277,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         self.init(rootURLs: roots, ruleStore: ApplicationAssociationRuleStore(rootURLs: roots))
     }
 
-    public init(
+    package init(
         rootURLs: [ApplicationAssociationRoot: URL],
         ruleStore: ApplicationAssociationRuleStore
     ) {
@@ -176,7 +297,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         now: @escaping @Sendable () -> Date = { Date() },
         buildDidStart: @escaping @Sendable () -> Void = {},
         canonicalize: @escaping @Sendable (String) -> String = {
-            URL(fileURLWithPath: $0).standardizedFileURL.path
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().standardizedFileURL.path
         }
     ) {
         self.rootURLs = rootURLs
@@ -196,19 +317,13 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         var discovery = discoverFacts(reverseCatalog: reverseCatalog)
         try Task.checkCancellation()
 
-        var associatedByPath: [String: AssociatedCandidate] = [:]
-        for fact in discovery.facts {
-            associatedByPath[fact.path] = AssociatedCandidate(fact: fact, evidence: [])
-        }
-
-        // Rules are bounded and keyed by bundle ID. Resolve them once per installed app,
-        // then merge only paths that were present in the shallow candidate snapshot.
+        var ruleEvidenceByPath: [String: [AssociationEvidence]] = [:]
+        var ruleRootByPath: [String: ApplicationAssociationRoot] = [:]
         for app in catalog.applications {
             let resolution = ruleStore.resolve(for: app)
             for resolved in resolution.paths {
                 let path = canonicalize(resolved.path)
-                guard var associated = associatedByPath[path] else { continue }
-                associated.evidence.append(AssociationEvidence(
+                ruleEvidenceByPath[path, default: []].append(AssociationEvidence(
                     key: app.catalogKey,
                     ownership: resolved.ownership,
                     evidence: ResidualEvidence(
@@ -216,8 +331,55 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                         detail: "\(resolved.root.rawValue):\(resolved.path)"
                     )
                 ))
-                associatedByPath[path] = associated
+                if let existing = ruleRootByPath[path] {
+                    if Self.rootOrder(resolved.root) < Self.rootOrder(existing) {
+                        ruleRootByPath[path] = resolved.root
+                    }
+                } else {
+                    ruleRootByPath[path] = resolved.root
+                }
             }
+        }
+
+        var factByPath = Dictionary(uniqueKeysWithValues: discovery.facts.map { ($0.path, $0) })
+        var rulePathProbeCount = 0
+        for path in ruleEvidenceByPath.keys.sorted() where factByPath[path] == nil {
+            rulePathProbeCount += 1
+            do {
+                guard let entry = try fileSystem.entry(at: path),
+                      let root = ruleRootByPath[path] else { continue }
+                factByPath[path] = makeFact(
+                    entry: ResidualDirectoryEntry(
+                        path: path,
+                        name: entry.name,
+                        isDirectory: entry.isDirectory
+                    ),
+                    root: root,
+                    depth: .direct,
+                    launchParseCount: &discovery.launchPlistParseCount,
+                    diagnostics: &discovery.diagnostics
+                )
+            } catch {
+                discovery.diagnostics.append(ResidualDiscoveryDiagnostic(
+                    path: path,
+                    reason: .unreadableRulePath,
+                    detail: String(describing: error)
+                ))
+            }
+        }
+        discovery.facts = factByPath.values.sorted { $0.path < $1.path }
+
+        var associatedByPath: [String: AssociatedCandidate] = [:]
+        for fact in discovery.facts {
+            associatedByPath[fact.path] = AssociatedCandidate(fact: fact, evidence: [])
+        }
+
+        // 规则展开是 Task 2 已完成 canonical pin 的有界精确路径。浅层枚举看不到
+        // 的路径只做一次 lstat 类型探测，不枚举父目录，也不递归。
+        for (path, evidence) in ruleEvidenceByPath {
+            guard var associated = associatedByPath[path] else { continue }
+            associated.evidence.append(contentsOf: evidence)
+            associatedByPath[path] = associated
         }
 
         // Each fact reaches generic association exactly once. Reverse indexes avoid
@@ -228,7 +390,8 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             guard var associated = associatedByPath[fact.path] else { continue }
             associated.evidence.append(contentsOf: Self.genericEvidence(
                 for: fact,
-                reverseCatalog: reverseCatalog
+                reverseCatalog: reverseCatalog,
+                canonicalize: canonicalize
             ))
             associatedByPath[fact.path] = associated
         }
@@ -236,7 +399,9 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         let matched = associatedByPath.values
             .filter { !$0.evidence.isEmpty }
             .sorted { $0.fact.path < $1.fact.path }
-        let plannedRoots = TraversalRootPlanner.minimalRoots(matched.map(\.fact.path))
+        let plannedRoots = TraversalRootPlanner.minimalRoots(
+            matched.filter(\.fact.isDirectory).map(\.fact.path)
+        )
         let measurements = await measurementProvider.measurements(
             for: matched.map(\.fact),
             plannedRoots: plannedRoots
@@ -253,11 +418,19 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             )
             let evidence = Self.stableEvidence(associated.evidence.map(\.evidence))
             let measurement = measurements[associated.fact.path]
-            if measurement == nil {
+            let measurementIsComplete = measurement?.completed == true
+            let measurementEvidence = ResidualEvidence(
+                code: "measurement.unavailable",
+                detail: "物理计量未完整完成"
+            )
+            let stableEvidence = measurementIsComplete
+                ? evidence
+                : Self.stableEvidence(evidence + [measurementEvidence])
+            if !measurementIsComplete {
                 discovery.diagnostics.append(ResidualDiscoveryDiagnostic(
                     path: associated.fact.path,
                     reason: .measurementUnavailable,
-                    detail: "共享测量未返回结果"
+                    detail: measurementEvidence.detail
                 ))
             }
 
@@ -265,11 +438,14 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                 let item = ResidualItem(
                     path: associated.fact.path,
                     name: associated.fact.name,
-                    size: measurement?.allocatedBytes ?? 0,
-                    fileIdentity: measurement?.fileIdentity,
+                    size: measurementIsComplete ? measurement?.allocatedBytes ?? 0 : 0,
+                    fileIdentity: measurementIsComplete ? measurement?.fileIdentity : nil,
                     ownership: ownership,
                     associatedApplicationKeys: keys,
-                    evidence: evidence
+                    evidence: stableEvidence,
+                    physicalAllocations: measurementIsComplete
+                        ? measurement?.physicalAllocations ?? []
+                        : []
                 )
                 grouped[key, default: [:]][associated.fact.root, default: []].append(item)
             }
@@ -286,11 +462,13 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             vendorEnumerationCounts: discovery.vendorEnumerationCounts,
             launchPlistParseCount: discovery.launchPlistParseCount,
             candidateAssociationCount: candidateAssociationCount,
-            plannedTraversalRootCount: plannedRoots.count
+            plannedTraversalRootCount: plannedRoots.count,
+            rulePathProbeCount: rulePathProbeCount
         )
         return ResidualDiscoverySnapshot(
             residualsByApplicationKey: residuals,
             rootSignatures: signatures,
+            vendorSignatures: discovery.vendorSignatures,
             catalogGeneration: catalog.generation,
             scannedAt: now(),
             enumerationMetrics: metrics,
@@ -312,6 +490,14 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         return result
     }
 
+    func signaturesMatch(_ snapshot: ResidualDiscoverySnapshot) -> Bool {
+        guard currentRootSignatures() == snapshot.rootSignatures else { return false }
+        let currentVendorSignatures = snapshot.vendorSignatures.map {
+            fileSystem.rootSignature(at: $0.path)
+        }.sorted { $0.path < $1.path }
+        return currentVendorSignatures == snapshot.vendorSignatures
+    }
+
     private func discoverFacts(reverseCatalog: ReverseCatalog) -> DiscoveredFacts {
         let vendorRoots: Set<ApplicationAssociationRoot> = [.applicationSupport, .caches, .logs]
         var facts: [ResidualCandidateFact] = []
@@ -319,6 +505,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         var rootCounts: [ApplicationAssociationRoot: Int] = [:]
         var vendorCounts: [ApplicationAssociationRoot: Int] = [:]
         var launchParseCount = 0
+        var vendorSignatures: [String: ResidualRootSignature] = [:]
 
         for root in ApplicationAssociationRoot.allCases {
             guard let rootURL = rootURLs[root] else { continue }
@@ -351,6 +538,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                 let token = InstalledApplicationCatalog.normalizedToken(entry.name)
                 guard reverseCatalog.vendor[token] != nil else { continue }
                 vendorCounts[root, default: 0] += 1
+                vendorSignatures[entry.path] = fileSystem.rootSignature(at: entry.path)
                 do {
                     let children = try fileSystem.directoryEntries(at: entry.path)
                     facts.append(contentsOf: children.sorted { $0.path < $1.path }.map {
@@ -402,7 +590,8 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             diagnostics: diagnostics,
             rootEnumerationCounts: rootCounts,
             vendorEnumerationCounts: vendorCounts,
-            launchPlistParseCount: launchParseCount
+            launchPlistParseCount: launchParseCount,
+            vendorSignatures: vendorSignatures.values.sorted { $0.path < $1.path }
         )
     }
 
@@ -477,10 +666,12 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
     }
 
     private static func makeReverseCatalog(_ catalog: InstalledApplicationCatalog) -> ReverseCatalog {
+        var bundle: [String: [ApplicationCatalogKey]] = [:]
         var vendor: [String: [ApplicationCatalogKey]] = [:]
         var product: [String: [ApplicationCatalogKey]] = [:]
-        var appPath: [String: ApplicationCatalogKey] = [:]
+        var appPaths: [(path: String, key: ApplicationCatalogKey)] = []
         for app in catalog.applications {
+            bundle[normalizedBundleIdentifier(app.bundleID), default: []].append(app.catalogKey)
             if let token = app.vendorToken.map(InstalledApplicationCatalog.normalizedToken),
                !token.isEmpty {
                 vendor[token, default: []].append(app.catalogKey)
@@ -489,24 +680,34 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                !token.isEmpty {
                 product[token, default: []].append(app.catalogKey)
             }
-            appPath[TraversalRootPlanner.normalized(app.catalogKey.canonicalPath)] = app.catalogKey
+            appPaths.append((
+                path: TraversalRootPlanner.normalized(app.catalogKey.canonicalPath),
+                key: app.catalogKey
+            ))
         }
         return ReverseCatalog(
-            bundle: catalog.byBundleIdentifier,
+            bundle: bundle,
             name: catalog.byNormalizedName,
             executable: catalog.byExecutableName,
             vendor: vendor,
             product: product,
-            appPath: appPath
+            appPaths: appPaths.sorted {
+                $0.path.count == $1.path.count ? $0.path < $1.path : $0.path.count > $1.path.count
+            }
         )
     }
 
     private static func genericEvidence(
         for fact: ResidualCandidateFact,
-        reverseCatalog: ReverseCatalog
+        reverseCatalog: ReverseCatalog,
+        canonicalize: @Sendable (String) -> String
     ) -> [AssociationEvidence] {
         if fact.root == .launchAgents || fact.root == .launchDaemons {
-            return launchEvidence(for: fact, reverseCatalog: reverseCatalog)
+            return launchEvidence(
+                for: fact,
+                reverseCatalog: reverseCatalog,
+                canonicalize: canonicalize
+            )
         }
 
         let stem = fact.isDirectory
@@ -519,23 +720,44 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         } else {
             bundleStem = stem
         }
-        for bundleID in AppResidualMatcher.boundaryPrefixes(of: bundleStem) {
-            guard let keys = reverseCatalog.bundle[bundleID] else { continue }
+        let normalizedStem = normalizedBundleIdentifier(bundleStem)
+        if let keys = reverseCatalog.bundle[normalizedStem] {
             let ownership: ResidualOwnership = fact.root == .groupContainers ? .shared : .exclusive
             result.append(contentsOf: keys.map {
                 AssociationEvidence(
                     key: $0,
                     ownership: ownership,
                     evidence: ResidualEvidence(
-                        code: "bundle.boundary",
-                        detail: "\(fact.root.rawValue):\(bundleID)"
+                        code: "bundle.exact",
+                        detail: "\(fact.root.rawValue):\(bundleStem)"
                     )
                 )
             })
+        } else {
+            let matchedPrefixes = AppResidualMatcher.boundaryPrefixes(of: bundleStem)
+                .dropFirst()
+                .map(normalizedBundleIdentifier)
+                .filter(isReliableHeuristicToken)
+                .filter { reverseCatalog.bundle[$0] != nil }
+            if let longestLength = matchedPrefixes.map(\.count).max() {
+                for bundleID in Set(matchedPrefixes.filter { $0.count == longestLength }) {
+                    result.append(contentsOf: (reverseCatalog.bundle[bundleID] ?? []).map {
+                        AssociationEvidence(
+                            key: $0,
+                            ownership: .heuristic,
+                            evidence: ResidualEvidence(
+                                code: "bundle.boundary",
+                                detail: "\(fact.root.rawValue):\(bundleID)"
+                            )
+                        )
+                    })
+                }
+            }
         }
 
         let heuristicTokens = AppResidualMatcher.boundaryPrefixes(of: stem)
             .map(InstalledApplicationCatalog.normalizedToken)
+            .filter(isReliableHeuristicToken)
         var heuristicKeys: Set<ApplicationCatalogKey> = []
         for token in heuristicTokens {
             heuristicKeys.formUnion(reverseCatalog.name[token] ?? [])
@@ -566,12 +788,13 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
 
     private static func launchEvidence(
         for fact: ResidualCandidateFact,
-        reverseCatalog: ReverseCatalog
+        reverseCatalog: ReverseCatalog,
+        canonicalize: @Sendable (String) -> String
     ) -> [AssociationEvidence] {
         guard fact.launchPlistState == .parsed, let metadata = fact.launchMetadata else {
             let stem = AppResidualMatcher.filenameStem(fact.name)
             return AppResidualMatcher.boundaryPrefixes(of: stem).flatMap { bundleID in
-                (reverseCatalog.bundle[bundleID] ?? []).map {
+                (reverseCatalog.bundle[normalizedBundleIdentifier(bundleID)] ?? []).map {
                     AssociationEvidence(
                         key: $0,
                         ownership: .unknown,
@@ -586,28 +809,53 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
 
         var result: [AssociationEvidence] = []
         if let label = metadata.label {
-            for bundleID in AppResidualMatcher.boundaryPrefixes(of: label) {
-                result.append(contentsOf: (reverseCatalog.bundle[bundleID] ?? []).map {
+            let normalizedLabel = normalizedBundleIdentifier(label)
+            if let keys = reverseCatalog.bundle[normalizedLabel] {
+                result.append(contentsOf: keys.map {
                     AssociationEvidence(
                         key: $0,
                         ownership: .exclusive,
                         evidence: ResidualEvidence(code: "launch.label", detail: label)
                     )
                 })
+            } else {
+                let prefixes = AppResidualMatcher.boundaryPrefixes(of: label)
+                    .dropFirst()
+                    .map(normalizedBundleIdentifier)
+                    .filter(isReliableHeuristicToken)
+                    .filter { reverseCatalog.bundle[$0] != nil }
+                if let longestLength = prefixes.map(\.count).max() {
+                    for bundleID in Set(prefixes.filter { $0.count == longestLength }) {
+                        result.append(contentsOf: (reverseCatalog.bundle[bundleID] ?? []).map {
+                            AssociationEvidence(
+                                key: $0,
+                                ownership: .heuristic,
+                                evidence: ResidualEvidence(
+                                    code: "launch.label-boundary",
+                                    detail: label
+                                )
+                            )
+                        })
+                    }
+                }
             }
         }
 
-        let programPaths = (metadata.program.map { [$0] } ?? [])
-            + metadata.programArguments
-        for programPath in programPaths {
-            guard let appPath = AppResidualMatcher.containingApplicationBundlePath(programPath),
-                  let key = reverseCatalog.appPath[TraversalRootPlanner.normalized(appPath)]
-            else { continue }
-            result.append(AssociationEvidence(
-                key: key,
-                ownership: .exclusive,
-                evidence: ResidualEvidence(code: "launch.program", detail: programPath)
-            ))
+        let declaredProgram = metadata.program?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let programPath = declaredProgram?.isEmpty == false
+            ? declaredProgram
+            : metadata.programArguments.first
+        if let programPath,
+           (programPath as NSString).isAbsolutePath {
+            let canonicalProgram = canonicalize(programPath)
+            for appPath in reverseCatalog.appPaths where
+                TraversalRootPlanner.contains(appPath.path, path: canonicalProgram) {
+                result.append(AssociationEvidence(
+                    key: appPath.key,
+                    ownership: .exclusive,
+                    evidence: ResidualEvidence(code: "launch.program", detail: programPath)
+                ))
+            }
         }
         return result
     }
@@ -617,16 +865,10 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         applicationCount: Int
     ) -> ResidualOwnership {
         if applicationCount > 1 { return .shared }
-        return evidence.max { ownershipRank($0) < ownershipRank($1) } ?? .unknown
-    }
-
-    private static func ownershipRank(_ ownership: ResidualOwnership) -> Int {
-        switch ownership {
-        case .exclusive: 0
-        case .heuristic: 1
-        case .shared: 2
-        case .unknown: 3
-        }
+        if evidence.contains(.shared) { return .shared }
+        if evidence.contains(.exclusive) { return .exclusive }
+        if evidence.contains(.unknown) { return .unknown }
+        return evidence.contains(.heuristic) ? .heuristic : .unknown
     }
 
     private static func stableEvidence(_ evidence: [ResidualEvidence]) -> [ResidualEvidence] {
@@ -687,6 +929,17 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
     private static func rootOrder(_ root: ApplicationAssociationRoot) -> Int {
         ApplicationAssociationRoot.allCases.firstIndex(of: root) ?? .max
     }
+
+    private static func normalizedBundleIdentifier(_ value: String) -> String {
+        value
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .precomposedStringWithCanonicalMapping
+            .lowercased(with: Locale(identifier: "en_US_POSIX"))
+    }
+
+    private static func isReliableHeuristicToken(_ value: String) -> Bool {
+        value.unicodeScalars.filter(CharacterSet.alphanumerics.contains).count >= 3
+    }
 }
 
 public actor ResidualDiscoverySnapshotStore {
@@ -705,42 +958,47 @@ public actor ResidualDiscoverySnapshotStore {
         self.builder = builder
     }
 
+    deinit {
+        building?.task.cancel()
+    }
+
     public func snapshot(
         for catalog: InstalledApplicationCatalog
     ) async throws -> ResidualDiscoverySnapshot {
+        try Task.checkCancellation()
         let signatures = builder.currentRootSignatures()
         if let cached,
            cached.catalogGeneration == catalog.generation,
-           cached.rootSignatures == signatures {
+           cached.rootSignatures == signatures,
+           builder.signaturesMatch(cached) {
             return cached
         }
         if let building,
            building.generation == catalog.generation,
            building.signatures == signatures {
-            return try await building.task.value
+            return try await finish(
+                task: building.task,
+                buildID: building.id,
+                generation: catalog.generation
+            )
         }
 
         building?.task.cancel()
         cached = nil
         let builder = self.builder
         let buildingID = UUID()
-        let task = Task { try await builder.build(catalog: catalog) }
+        let task = Task.detached { try await builder.build(catalog: catalog) }
         building = Building(
             id: buildingID,
             generation: catalog.generation,
             signatures: signatures,
             task: task
         )
-        do {
-            let snapshot = try await task.value
-            guard building?.id == buildingID else { throw CancellationError() }
-            cached = snapshot
-            building = nil
-            return snapshot
-        } catch {
-            if building?.id == buildingID { building = nil }
-            throw error
-        }
+        return try await finish(
+            task: task,
+            buildID: buildingID,
+            generation: catalog.generation
+        )
     }
 
     public func refresh() {
@@ -751,5 +1009,99 @@ public actor ResidualDiscoverySnapshotStore {
 
     public func uninstallDidComplete() {
         refresh()
+    }
+
+    private func finish(
+        task: Task<ResidualDiscoverySnapshot, Error>,
+        buildID: UUID,
+        generation: UUID
+    ) async throws -> ResidualDiscoverySnapshot {
+        do {
+            let snapshot = try await Self.waitForSharedBuild(task)
+            try Task.checkCancellation()
+            guard snapshot.catalogGeneration == generation,
+                  builder.signaturesMatch(snapshot) else {
+                if building?.id == buildID {
+                    building = nil
+                    cached = nil
+                }
+                throw CancellationError()
+            }
+            let isCurrentBuild = building?.id == buildID
+            let isCommittedBuild = cached?.catalogGeneration == snapshot.catalogGeneration
+                && cached?.rootSignatures == snapshot.rootSignatures
+                && cached?.vendorSignatures == snapshot.vendorSignatures
+            guard isCurrentBuild || isCommittedBuild else {
+                throw CancellationError()
+            }
+            if isCurrentBuild {
+                cached = snapshot
+                building = nil
+            }
+            return snapshot
+        } catch {
+            if !Task.isCancelled, building?.id == buildID {
+                building = nil
+            }
+            if Task.isCancelled { throw CancellationError() }
+            throw error
+        }
+    }
+
+    private nonisolated static func waitForSharedBuild(
+        _ task: Task<ResidualDiscoverySnapshot, Error>
+    ) async throws -> ResidualDiscoverySnapshot {
+        let waiter = ResidualBuildWaiter<ResidualDiscoverySnapshot>()
+        return try await withTaskCancellationHandler {
+            try await waiter.value(of: task)
+        } onCancel: {
+            waiter.cancel()
+        }
+    }
+}
+
+private final class ResidualBuildWaiter<Value: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Result<Value, Error>, Never>?
+    private var result: Result<Value, Error>?
+
+    func value(of task: Task<Value, Error>) async throws -> Value {
+        Task.detached { [self] in
+            complete(await task.result)
+        }
+        let result = await withCheckedContinuation { continuation in
+            install(continuation)
+        }
+        return try result.get()
+    }
+
+    func cancel() {
+        complete(.failure(CancellationError()))
+    }
+
+    private func install(
+        _ continuation: CheckedContinuation<Result<Value, Error>, Never>
+    ) {
+        lock.lock()
+        if let result {
+            lock.unlock()
+            continuation.resume(returning: result)
+        } else {
+            self.continuation = continuation
+            lock.unlock()
+        }
+    }
+
+    private func complete(_ result: Result<Value, Error>) {
+        lock.lock()
+        guard self.result == nil else {
+            lock.unlock()
+            return
+        }
+        self.result = result
+        let continuation = self.continuation
+        self.continuation = nil
+        lock.unlock()
+        continuation?.resume(returning: result)
     }
 }

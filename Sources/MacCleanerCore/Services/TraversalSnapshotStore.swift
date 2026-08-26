@@ -81,6 +81,13 @@ public actor TraversalSnapshotStore {
         return snapshot.measurement(at: normalizedPath)
     }
 
+    func snapshotForDeclaredRoot(_ root: String) async throws -> TraversalSnapshot? {
+        try Task.checkCancellation()
+        let normalizedRoot = TraversalRootPlanner.normalized(root)
+        guard roots.contains(normalizedRoot) else { return nil }
+        return try await snapshot(for: normalizedRoot)
+    }
+
     /// 终止当前 scan 创建且仍在进行中的快照与回退测量。
     /// 已完成的测量无需处理；单个 waiter 的取消语义保持不变。
     public func cancelAll() {

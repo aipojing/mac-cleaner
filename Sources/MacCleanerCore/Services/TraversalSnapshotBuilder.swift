@@ -55,6 +55,7 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
         var accumulators: [String: DirectoryAccumulator] = [:]
         var directories: [String: DirectorySizeMeasurement] = [:]
         var identities: [String: FileIdentity] = [:]
+        var objectRecords: [TraversalObjectRecord] = []
         var seenObjects: Set<ObjectIdentity> = []
         var visitedEntryCount = 0
 
@@ -95,6 +96,12 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
                 let size = seenObjects.insert(objectIdentity).inserted
                     ? max(0, Int64(statValue.st_blocks)) * 512
                     : 0
+                objectRecords.append(TraversalObjectRecord(
+                    path: path,
+                    identity: fileIdentity,
+                    allocatedBytes: max(0, Int64(statValue.st_blocks)) * 512,
+                    linkCount: UInt64(statValue.st_nlink)
+                ))
                 addEntry(size: size, to: parentPath(of: path), accumulators: &accumulators)
                 ScanProgress.shared.report(path: path)
 
@@ -127,7 +134,8 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
             root: root,
             directories: directories,
             identities: identities,
-            visitedEntryCount: visitedEntryCount
+            visitedEntryCount: visitedEntryCount,
+            objectRecords: objectRecords
         )
     }
 

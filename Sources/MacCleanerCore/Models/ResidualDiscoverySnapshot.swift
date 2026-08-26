@@ -72,19 +72,22 @@ public struct ResidualDiscoveryEnumerationMetrics: Sendable, Equatable {
     public let launchPlistParseCount: Int
     public let candidateAssociationCount: Int
     public let plannedTraversalRootCount: Int
+    public let rulePathProbeCount: Int
 
     public init(
         rootEnumerationCounts: [ApplicationAssociationRoot: Int],
         vendorEnumerationCounts: [ApplicationAssociationRoot: Int],
         launchPlistParseCount: Int,
         candidateAssociationCount: Int,
-        plannedTraversalRootCount: Int
+        plannedTraversalRootCount: Int,
+        rulePathProbeCount: Int = 0
     ) {
         self.rootEnumerationCounts = rootEnumerationCounts
         self.vendorEnumerationCounts = vendorEnumerationCounts
         self.launchPlistParseCount = launchPlistParseCount
         self.candidateAssociationCount = candidateAssociationCount
         self.plannedTraversalRootCount = plannedTraversalRootCount
+        self.rulePathProbeCount = rulePathProbeCount
     }
 }
 
@@ -94,6 +97,7 @@ public enum ResidualDiscoveryDiagnosticReason: String, Sendable, Codable {
     case unreadableLaunchPlist
     case invalidLaunchPlist
     case measurementUnavailable
+    case unreadableRulePath
 }
 
 public struct ResidualDiscoveryDiagnostic: Sendable, Equatable, Codable {
@@ -111,6 +115,7 @@ public struct ResidualDiscoveryDiagnostic: Sendable, Equatable, Codable {
 public struct ResidualDiscoverySnapshot: Sendable {
     public let residualsByApplicationKey: [ApplicationCatalogKey: AppResidualFiles]
     public let rootSignatures: [ApplicationAssociationRoot: ResidualRootSignature]
+    public let vendorSignatures: [ResidualRootSignature]
     public let catalogGeneration: UUID
     public let scannedAt: Date
     public let enumerationMetrics: ResidualDiscoveryEnumerationMetrics
@@ -128,6 +133,27 @@ public struct ResidualDiscoverySnapshot: Sendable {
     ) {
         self.residualsByApplicationKey = residualsByApplicationKey
         self.rootSignatures = rootSignatures
+        self.vendorSignatures = []
+        self.catalogGeneration = catalogGeneration
+        self.scannedAt = scannedAt
+        self.enumerationMetrics = enumerationMetrics
+        self.candidateFacts = candidateFacts
+        self.diagnostics = diagnostics
+    }
+
+    init(
+        residualsByApplicationKey: [ApplicationCatalogKey: AppResidualFiles],
+        rootSignatures: [ApplicationAssociationRoot: ResidualRootSignature],
+        vendorSignatures: [ResidualRootSignature],
+        catalogGeneration: UUID,
+        scannedAt: Date,
+        enumerationMetrics: ResidualDiscoveryEnumerationMetrics,
+        candidateFacts: [ResidualCandidateFact],
+        diagnostics: [ResidualDiscoveryDiagnostic]
+    ) {
+        self.residualsByApplicationKey = residualsByApplicationKey
+        self.rootSignatures = rootSignatures
+        self.vendorSignatures = vendorSignatures
         self.catalogGeneration = catalogGeneration
         self.scannedAt = scannedAt
         self.enumerationMetrics = enumerationMetrics
