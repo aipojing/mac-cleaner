@@ -106,6 +106,36 @@ struct CandidateMergerTests {
         #expect(merged.count == 1)
         #expect(merged[0].displayName == "npm 缓存")
     }
+
+    @Test("普通缓存与开发者模块发现同一路径时只计一次并保留更具体来源")
+    func applicationAndDeveloperCacheShareOnePhysicalCandidate() {
+        let path = "/tmp/home/Library/Caches/tool-cache"
+        let merged = CandidateMerger().merge([
+            .fixture(
+                path: path,
+                module: .applicationCaches,
+                tags: ["application-cache", "association-unknown"],
+                kind: .directory,
+                allocatedSize: 8_192
+            ),
+            .fixture(
+                path: path,
+                module: .developerCaches,
+                tags: ["cache", "developer-tool", "tool"],
+                kind: .directory,
+                allocatedSize: 8_192
+            ),
+        ])
+
+        #expect(merged.count == 1)
+        #expect(merged.first?.category == .developerCaches)
+        #expect(merged.first?.sourceModules == [.developerCaches, .applicationCaches])
+        #expect(merged.first?.allocatedSize == 8_192)
+        #expect(Set(merged.first?.evidenceTags ?? []) == [
+            "application-cache", "association-unknown", "cache", "developer-tool", "tool",
+        ])
+        #expect(PhysicalSizeCalculator.uniqueAllocatedBytes(in: merged) == 8_192)
+    }
 }
 
 @Suite("Physical size calculator")

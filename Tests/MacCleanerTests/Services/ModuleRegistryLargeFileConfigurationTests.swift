@@ -37,4 +37,29 @@ struct ModuleRegistryLargeFileConfigurationTests {
         )
         #expect(ModuleRegistry.module(for: .iosSimulators) is IOSSimulatorsModule)
     }
+
+    @Test("隔离 home 的应用缓存 catalog 不访问系统 Applications")
+    func isolatedApplicationCacheCatalogUsesIsolatedApplicationsRoot() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Caches/com.example.isolated/payload": "cache",
+        ])
+        defer { home.remove() }
+
+        let module = try #require(
+            ModuleRegistry.modules(
+                for: [.applicationCaches],
+                homeDirectory: home.url
+            ).first as? ApplicationCachesModule
+        )
+        let result = try await module.scan(context: moduleRegistryScanContext(for: module))
+
+        #expect(result.items.count == 1)
+        #expect(result.items.first?.path == home.path("Library/Caches/com.example.isolated"))
+        #expect(result.items.first?.displayName == "com.example.isolated")
+        #expect(result.items.first?.evidenceTags.contains("unknown") == true)
+    }
+}
+
+private func moduleRegistryScanContext(for module: any CleanerModule) -> ScanContext {
+    ScanContext(traversalStore: TraversalSnapshotStore(roots: module.directorySizeRoots))
 }

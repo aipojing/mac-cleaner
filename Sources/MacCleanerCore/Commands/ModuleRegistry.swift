@@ -5,6 +5,14 @@ public struct ModuleRegistry {
         largeFileMinimumAllocatedSize: Int64 = LargeFileScannerModule.defaultMinimumAllocatedSize,
         homeDirectory: URL? = nil
     ) -> [any CleanerModule] {
+        let applicationCatalogStore: ApplicationCatalogStore
+        if let homeDirectory {
+            applicationCatalogStore = ApplicationCatalogStore(roots: [
+                homeDirectory.appendingPathComponent("Applications", isDirectory: true).path,
+            ])
+        } else {
+            applicationCatalogStore = ApplicationCatalogStore()
+        }
         let developerModule: any CleanerModule
         let androidModule: any CleanerModule
         if let homeDirectory {
@@ -29,7 +37,10 @@ public struct ModuleRegistry {
         modules.append(contentsOf: [
             XcodeModule(homeDirectory: homeDirectory),
             AIToolCachesModule(homeDirectory: homeDirectory),
-            ApplicationCachesModule(homeDirectory: homeDirectory),
+            ApplicationCachesModule(
+                catalogStore: applicationCatalogStore,
+                homeDirectory: homeDirectory
+            ),
             DockerModule(homeDirectory: homeDirectory),
             SystemLogsModule(homeDirectory: homeDirectory),
             androidModule,

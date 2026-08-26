@@ -20,16 +20,21 @@ struct ApplicationCachesTrashTests {
         defer { home.remove() }
 
         let cachePath = home.path("Library/Caches/com.example.fixture")
-        let excludedApplePath = home.path("Library/Caches/com.apple.huge")
+        let applePath = home.path("Library/Caches/com.apple.huge")
         let snapshotSize: Int64 = 64 * 1024 * 1024
         let fallback = ApplicationCachesFallbackRecorder()
         let store = TraversalSnapshotStore(
-            roots: [cachePath],
+            roots: [home.path("Library/Caches")],
             builder: ApplicationCachesSnapshotBuilder(
-                root: cachePath,
+                root: home.path("Library/Caches"),
                 measurements: [
                     cachePath: DirectorySizeMeasurement(
                         allocatedBytes: snapshotSize,
+                        entryCount: 1,
+                        completed: true
+                    ),
+                    applePath: DirectorySizeMeasurement(
+                        allocatedBytes: 1_024,
                         entryCount: 1,
                         completed: true
                     ),
@@ -41,10 +46,9 @@ struct ApplicationCachesTrashTests {
         let module = ApplicationCachesModule(homeDirectory: home.url)
         let result = try await module.scan(context: ScanContext(traversalStore: store))
 
-        #expect(module.directorySizeRoots == [cachePath])
-        #expect(!module.directorySizeRoots.contains(excludedApplePath))
-        #expect(result.items.first?.path == cachePath)
-        #expect(result.items.first?.size == snapshotSize)
+        #expect(module.directorySizeRoots == [home.path("Library/Caches")])
+        #expect(result.items.first { $0.path == cachePath }?.size == snapshotSize)
+        #expect(result.items.first { $0.path == applePath }?.evidenceTags.contains("system-managed") == true)
         #expect(await fallback.requestedPaths.isEmpty)
     }
 
