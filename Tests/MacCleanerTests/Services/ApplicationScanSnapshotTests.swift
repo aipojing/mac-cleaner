@@ -297,6 +297,97 @@ struct ApplicationScanSnapshotTests {
         }
     }
 
+    @Test("重叠 concrete refresh 合并为一个屏障且扫描必须等待完整失效")
+    func overlappingConcreteRefreshesFormAScanBarrier() async throws {
+        let refreshGate = ApplicationServiceRefreshStepGate()
+        let lifecycle = LockedApplicationServiceLifecycleEvents()
+        try await withApplicationScanFixture(
+            applicationCount: 1,
+            refreshStepHook: { step, refreshID in
+                await refreshGate.handle(step: step, refreshID: refreshID)
+            },
+            lifecycleObserver: { lifecycle.append($0) }
+        ) { fixture in
+            let firstRefresh = Task { await fixture.service.refreshApplications() }
+            let refreshID = await refreshGate.waitUntilCatalogInvalidated()
+
+            let overlappingRefresh = Task { await fixture.service.refreshApplications() }
+            await lifecycle.waitUntil { events in
+                events.contains(.refreshCoalesced(refreshID))
+            }
+
+            let scan = Task { await fixture.service.scanApplications(onEvent: nil) }
+            await lifecycle.waitUntil { events in
+                events.contains(.scanWaitingForRefresh(refreshID))
+            }
+            #expect(!lifecycle.values.contains(.scanStarted))
+
+            await refreshGate.releaseCatalogInvalidation()
+            await firstRefresh.value
+            await overlappingRefresh.value
+            let snapshot = await scan.value
+
+            let events = lifecycle.values
+            #expect(events.filter { $0 == .refreshStarted(refreshID) }.count == 1)
+            #expect(events.filter { $0 == .refreshCoalesced(refreshID) }.count == 1)
+            #expect(events.filter { $0 == .refreshCompleted(refreshID) }.count == 1)
+            let completedIndex = try #require(events.firstIndex(of: .refreshCompleted(refreshID)))
+            let scanIndex = try #require(events.firstIndex(of: .scanStarted))
+            #expect(completedIndex < scanIndex)
+            #expect(snapshot.catalog.applications.count == 1)
+        }
+    }
+
+    @Test("卸载刷新与 endSession 刷新合并，快速重入扫描等待同一屏障")
+    func uninstallEndSessionAndRapidReentryShareRefreshBarrier() async throws {
+        let refreshGate = ApplicationServiceRefreshStepGate()
+        let lifecycle = LockedApplicationServiceLifecycleEvents()
+        try await withApplicationScanFixture(
+            applicationCount: 1,
+            refreshStepHook: { step, refreshID in
+                await refreshGate.handle(step: step, refreshID: refreshID)
+            },
+            lifecycleObserver: { lifecycle.append($0) }
+        ) { fixture in
+            let initial = await fixture.service.scanApplications(onEvent: nil)
+            let app = try #require(initial.catalog.applications.first)
+            lifecycle.removeAll()
+
+            let uninstall = Task {
+                await fixture.service.uninstall(app: app, residualItems: [])
+            }
+            let refreshID = await refreshGate.waitUntilCatalogInvalidated()
+
+            // 与 ViewModel.endSession 的 service refresh 相同：必须并入卸载触发的刷新。
+            let endSession = Task { await fixture.service.refreshApplications() }
+            await lifecycle.waitUntil { events in
+                events.contains(.refreshCoalesced(refreshID))
+            }
+
+            let rapidReentry = Task {
+                await fixture.service.scanApplications(onEvent: nil)
+            }
+            await lifecycle.waitUntil { events in
+                events.contains(.scanWaitingForRefresh(refreshID))
+            }
+            #expect(!lifecycle.values.contains(.scanStarted))
+
+            await refreshGate.releaseCatalogInvalidation()
+            let report = await uninstall.value
+            await endSession.value
+            let reenteredSnapshot = await rapidReentry.value
+
+            #expect(report.appRemoved)
+            #expect(reenteredSnapshot.catalog.applications.isEmpty)
+            let events = lifecycle.values
+            #expect(events.filter { $0 == .refreshStarted(refreshID) }.count == 1)
+            #expect(events.filter { $0 == .refreshCoalesced(refreshID) }.count == 1)
+            let completedIndex = try #require(events.firstIndex(of: .refreshCompleted(refreshID)))
+            let scanIndex = try #require(events.firstIndex(of: .scanStarted))
+            #expect(completedIndex < scanIndex)
+        }
+    }
+
     @Test("已完成快照向新订阅者重放且不重建")
     func completedSnapshotReplaysWithoutRebuild() async throws {
         try await withApplicationScanFixture(applicationCount: 2) { fixture in
@@ -788,6 +879,8 @@ private func withApplicationScanFixture(
     applicationCount: Int,
     gatedResidualBuild: Bool = false,
     finishWaiterHook: (@Sendable (UUID) async -> Void)? = nil,
+    refreshStepHook: (@Sendable (AppUninstallerService.RefreshStep, UUID) async -> Void)? = nil,
+    lifecycleObserver: (@Sendable (AppUninstallerService.LifecycleEvent) -> Void)? = nil,
     operation: (ApplicationScanFixture) async throws -> Void
 ) async throws {
     let temporary = FileManager.default.temporaryDirectory
@@ -836,7 +929,9 @@ private func withApplicationScanFixture(
         configuredApplicationRoots: [applications.path],
         identityProvider: POSIXFileIdentityProvider(),
         homeDirectory: home.path,
-        finishWaiterHook: finishWaiterHook
+        finishWaiterHook: finishWaiterHook,
+        refreshStepHook: refreshStepHook,
+        lifecycleObserver: lifecycleObserver
     )
 
     try await operation(ApplicationScanFixture(
@@ -848,6 +943,73 @@ private func withApplicationScanFixture(
         residualBuildCounter: buildCounter,
         buildGate: gate
     ))
+}
+
+private actor ApplicationServiceRefreshStepGate {
+    private var refreshID: UUID?
+    private var arrivalWaiters: [CheckedContinuation<UUID, Never>] = []
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+
+    func handle(step: AppUninstallerService.RefreshStep, refreshID: UUID) async {
+        guard step == .catalogInvalidated else { return }
+        self.refreshID = refreshID
+        let waiters = arrivalWaiters
+        arrivalWaiters.removeAll()
+        waiters.forEach { $0.resume(returning: refreshID) }
+        await withCheckedContinuation { releaseContinuation = $0 }
+    }
+
+    func waitUntilCatalogInvalidated() async -> UUID {
+        if let refreshID { return refreshID }
+        return await withCheckedContinuation { arrivalWaiters.append($0) }
+    }
+
+    func releaseCatalogInvalidation() {
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
+}
+
+private final class LockedApplicationServiceLifecycleEvents: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [AppUninstallerService.LifecycleEvent] = []
+    private var waiters: [(
+        @Sendable ([AppUninstallerService.LifecycleEvent]) -> Bool,
+        CheckedContinuation<Void, Never>
+    )] = []
+
+    var values: [AppUninstallerService.LifecycleEvent] {
+        lock.withLock { storage }
+    }
+
+    func append(_ event: AppUninstallerService.LifecycleEvent) {
+        let ready = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            storage.append(event)
+            let ready = waiters.filter { $0.0(storage) }.map(\.1)
+            waiters.removeAll { $0.0(storage) }
+            return ready
+        }
+        ready.forEach { $0.resume() }
+    }
+
+    func waitUntil(
+        _ predicate: @escaping @Sendable ([AppUninstallerService.LifecycleEvent]) -> Bool
+    ) async {
+        if predicate(values) { return }
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                if predicate(storage) {
+                    continuation.resume()
+                } else {
+                    waiters.append((predicate, continuation))
+                }
+            }
+        }
+    }
+
+    func removeAll() {
+        lock.withLock { storage.removeAll() }
+    }
 }
 
 @discardableResult

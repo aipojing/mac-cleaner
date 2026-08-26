@@ -28,6 +28,19 @@ public struct ApplicationScanSnapshot: Sendable {
 public actor AppUninstallerService {
     public typealias ApplicationScanEventHandler = @Sendable (ApplicationScanEvent) -> Void
 
+    enum RefreshStep: Sendable, Equatable {
+        case catalogInvalidated
+        case residualInvalidated
+    }
+
+    enum LifecycleEvent: Sendable, Equatable {
+        case refreshStarted(UUID)
+        case refreshCoalesced(UUID)
+        case refreshCompleted(UUID)
+        case scanWaitingForRefresh(UUID)
+        case scanStarted
+    }
+
     private actor EventRelay {
         private weak var service: AppUninstallerService?
 
@@ -53,18 +66,26 @@ public actor AppUninstallerService {
         var publishedEvents: [ApplicationScanEvent]
     }
 
+    private struct RefreshBarrier {
+        let id: UUID
+        let task: Task<Void, Never>
+    }
+
     private let catalogStore: ApplicationCatalogStore
     private let residualSnapshotStore: ResidualDiscoverySnapshotStore
     private let home: String
     private let configuredApplicationRoots: [String]
     private let identityProvider: any FileIdentityProviding
     private let finishWaiterHook: (@Sendable (UUID) async -> Void)?
+    private let refreshStepHook: (@Sendable (RefreshStep, UUID) async -> Void)?
+    private let lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)?
     private var epoch = UUID()
     /// 仅供当前 service 会话中的 `findResiduals` 做纯内存查询。
     /// 显式 `scanApplications` 必须重新进入 composite build，让两个底层 store
     /// 各自用 root / app / vendor signatures 判断是否可复用。
     private var latest: CompletedScan?
     private var building: BuildingScan?
+    private var refreshBarrier: RefreshBarrier?
 
     public init(
         scanner: DiskScanner = DiskScanner(),
@@ -91,6 +112,8 @@ public actor AppUninstallerService {
         self.configuredApplicationRoots = applicationRoots.map(identityProvider.resolvedPath)
         self.identityProvider = identityProvider
         self.finishWaiterHook = nil
+        self.refreshStepHook = nil
+        self.lifecycleObserver = nil
     }
 
     /// 测试/package 内注入 seam。生产公开初始化器始终固定为系统级和当前用户级
@@ -101,7 +124,9 @@ public actor AppUninstallerService {
         configuredApplicationRoots: [String],
         identityProvider: any FileIdentityProviding,
         homeDirectory: String,
-        finishWaiterHook: (@Sendable (UUID) async -> Void)? = nil
+        finishWaiterHook: (@Sendable (UUID) async -> Void)? = nil,
+        refreshStepHook: (@Sendable (RefreshStep, UUID) async -> Void)? = nil,
+        lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)? = nil
     ) {
         self.catalogStore = catalogStore
         self.residualSnapshotStore = residualSnapshotStore
@@ -111,10 +136,13 @@ public actor AppUninstallerService {
         )
         self.identityProvider = identityProvider
         self.finishWaiterHook = finishWaiterHook
+        self.refreshStepHook = refreshStepHook
+        self.lifecycleObserver = lifecycleObserver
     }
 
     deinit {
         building?.task.cancel()
+        refreshBarrier?.task.cancel()
     }
 
     // MARK: - 删除策略
@@ -169,6 +197,10 @@ public actor AppUninstallerService {
     public func scanApplications(
         onEvent: ApplicationScanEventHandler?
     ) async -> ApplicationScanSnapshot {
+        guard await waitForRefreshBarrierIfNeeded() else {
+            return Self.emptySnapshot()
+        }
+        lifecycleObserver?(.scanStarted)
         let listenerID = UUID()
 
         let task: Task<ApplicationScanSnapshot, Error>
@@ -191,9 +223,24 @@ public actor AppUninstallerService {
             let relay = EventRelay(service: self)
             let task = Task.detached {
                 let startedAt = Date()
-                let catalog = try await catalogStore.catalog { application in
-                    await relay.publish(.discovered(application), buildID: id)
+                let discovery = AsyncStream.makeStream(of: InstalledApp.self)
+                let discoveryConsumer = Task {
+                    for await application in discovery.stream {
+                        await relay.publish(.discovered(application), buildID: id)
+                    }
                 }
+                let catalog: InstalledApplicationCatalog
+                do {
+                    catalog = try await catalogStore.catalog { application in
+                        discovery.continuation.yield(application)
+                    }
+                } catch {
+                    discovery.continuation.finish()
+                    await discoveryConsumer.value
+                    throw error
+                }
+                discovery.continuation.finish()
+                await discoveryConsumer.value
                 try Task.checkCancellation()
 
                 let total = catalog.applications.count
@@ -261,12 +308,47 @@ public actor AppUninstallerService {
     }
 
     public func refreshApplications() async {
+        if let refreshBarrier {
+            lifecycleObserver?(.refreshCoalesced(refreshBarrier.id))
+            await refreshBarrier.task.value
+            finishRefreshBarrierIfCurrent(refreshBarrier.id)
+            return
+        }
+
         epoch = UUID()
         building?.task.cancel()
         building = nil
         latest = nil
-        await catalogStore.refresh()
-        await residualSnapshotStore.refresh()
+        let refreshID = UUID()
+        let catalogStore = catalogStore
+        let residualSnapshotStore = residualSnapshotStore
+        let refreshStepHook = refreshStepHook
+        lifecycleObserver?(.refreshStarted(refreshID))
+        let task = Task {
+            await catalogStore.refresh()
+            await refreshStepHook?(.catalogInvalidated, refreshID)
+            await residualSnapshotStore.refresh()
+            await refreshStepHook?(.residualInvalidated, refreshID)
+        }
+        refreshBarrier = RefreshBarrier(id: refreshID, task: task)
+        await task.value
+        finishRefreshBarrierIfCurrent(refreshID)
+    }
+
+    private func waitForRefreshBarrierIfNeeded() async -> Bool {
+        while let refreshBarrier {
+            lifecycleObserver?(.scanWaitingForRefresh(refreshBarrier.id))
+            await refreshBarrier.task.value
+            finishRefreshBarrierIfCurrent(refreshBarrier.id)
+            if Task.isCancelled { return false }
+        }
+        return true
+    }
+
+    private func finishRefreshBarrierIfCurrent(_ refreshID: UUID) {
+        guard refreshBarrier?.id == refreshID else { return }
+        refreshBarrier = nil
+        lifecycleObserver?(.refreshCompleted(refreshID))
     }
 
     private func finishOrEmpty(

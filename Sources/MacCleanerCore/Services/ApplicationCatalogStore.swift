@@ -5,7 +5,8 @@ private let applicationCatalogCanonicalPath: @Sendable (URL) -> String = { url i
 }
 
 public actor ApplicationCatalogStore {
-    public typealias DiscoveryHandler = @Sendable (InstalledApp) async -> Void
+    /// Callback 只能同步入队，不能跨任意 suspension point 重入 store actor。
+    public typealias DiscoveryHandler = @Sendable (InstalledApp) -> Void
 
     private actor EventRelay {
         private weak var store: ApplicationCatalogStore?
@@ -157,7 +158,7 @@ public actor ApplicationCatalogStore {
         if let cached, cached.signatures == signatures {
             if let onDiscovered {
                 for app in cached.catalog.applications {
-                    await onDiscovered(app)
+                    onDiscovered(app)
                 }
             }
             return cached.catalog
@@ -169,11 +170,14 @@ public actor ApplicationCatalogStore {
         if var building, building.signatures == signatures {
             if let onDiscovered {
                 building.listeners[listenerID] = onDiscovered
-                for app in building.published {
-                    await onDiscovered(app)
+                let replay = building.published
+                self.building = building
+                for app in replay {
+                    onDiscovered(app)
                 }
+            } else {
+                self.building = building
             }
-            self.building = building
             task = building.task
             buildID = building.id
         } else {
@@ -354,13 +358,13 @@ public actor ApplicationCatalogStore {
         }
     }
 
-    private func publish(_ application: InstalledApp, buildID: UUID) async {
+    private func publish(_ application: InstalledApp, buildID: UUID) {
         guard var building, building.id == buildID else { return }
         building.published.append(application)
         let listeners = Array(building.listeners.values)
         self.building = building
         for listener in listeners {
-            await listener(application)
+            listener(application)
         }
     }
 

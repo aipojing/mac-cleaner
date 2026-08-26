@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import MacCleanerCore
 import Testing
@@ -80,6 +81,82 @@ private actor ScanStateRecorder {
         while !predicate(events) {
             await withCheckedContinuation { waiters.append($0) }
         }
+    }
+}
+
+private final class GatedAsyncApplicationIconProvider: ApplicationIconProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private let images: [NSImage]
+    private var calls = 0
+    private var active = 0
+    private var maximumActive = 0
+    private var continuations: [Int: CheckedContinuation<NSImage, Never>] = [:]
+    private var releasedCalls: Set<Int> = []
+    private var callWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    init(images: [NSImage]) {
+        self.images = images
+    }
+
+    var callCount: Int { lock.withLock { calls } }
+    var maximumActiveCount: Int { lock.withLock { maximumActive } }
+
+    func icon(for app: InstalledApp) async -> NSImage {
+        _ = app
+        let call = lock.withLock { () -> Int in
+            calls += 1
+            active += 1
+            maximumActive = max(maximumActive, active)
+            let ready = callWaiters.filter { calls >= $0.0 }
+            callWaiters.removeAll { calls >= $0.0 }
+            ready.forEach { $0.1.resume() }
+            return calls
+        }
+        return await withCheckedContinuation { continuation in
+            let immediate = lock.withLock { () -> NSImage? in
+                if releasedCalls.remove(call) != nil {
+                    active -= 1
+                    return images[call - 1]
+                }
+                continuations[call] = continuation
+                return nil
+            }
+            if let immediate { continuation.resume(returning: immediate) }
+        }
+    }
+
+    func waitUntilCallCount(_ count: Int) async {
+        if callCount >= count { return }
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                if calls >= count {
+                    continuation.resume()
+                } else {
+                    callWaiters.append((count, continuation))
+                }
+            }
+        }
+    }
+
+    func release(call: Int) {
+        let result = lock.withLock { () -> (CheckedContinuation<NSImage, Never>, NSImage)? in
+            if let continuation = continuations.removeValue(forKey: call) {
+                active -= 1
+                return (continuation, images[call - 1])
+            }
+            releasedCalls.insert(call)
+            return nil
+        }
+        if let (continuation, image) = result {
+            continuation.resume(returning: image)
+        }
+    }
+}
+
+private struct ImmediateTestApplicationIconProvider: ApplicationIconProviding {
+    func icon(for app: InstalledApp) async -> NSImage {
+        _ = app
+        return NSImage(size: NSSize(width: 32, height: 32))
     }
 }
 
@@ -382,6 +459,100 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.selectedApp?.catalogKey == app.catalogKey)
         #expect(viewModel.residuals?.groups.first?.label == "early-residual")
         #expect(viewModel.selectedResidualPaths.isEmpty)
+    }
+
+    @Test("discovered 不等待异步图标，旧会话图标被拒且切换渲染不触发新 I/O")
+    func iconPipelineDoesNotBlockDiscoveryAndRejectsStaleCompletion() async {
+        let app = makeApp("com.example.icon")
+        let oldImage = NSImage(size: NSSize(width: 21, height: 21))
+        let freshImage = NSImage(size: NSSize(width: 22, height: 22))
+        let provider = GatedAsyncApplicationIconProvider(images: [oldImage, freshImage])
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            iconProvider: provider
+        ) { event in
+            await recorder.record(event)
+        }
+
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        await service.emit(.discovered(app), request: 1)
+        await recorder.waitUntil { $0.contains(.discovered(app.catalogKey)) }
+        await provider.waitUntilCallCount(1)
+
+        #expect(viewModel.apps.map(\.catalogKey) == [app.catalogKey])
+        #expect(viewModel.phase == .loadingApps)
+        #expect(viewModel.cachedIcon(for: app) !== oldImage)
+
+        viewModel.endSession()
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(2)
+        await service.emit(.discovered(app), request: 2)
+        await recorder.waitUntil { events in
+            events.filter { $0 == .discovered(app.catalogKey) }.count == 2
+        }
+        await provider.waitUntilCallCount(2)
+
+        provider.release(call: 1)
+        await recorder.waitUntil { $0.contains(.staleIconCompletionRejected(app.catalogKey)) }
+        #expect(viewModel.cachedIcon(for: app) !== oldImage)
+
+        provider.release(call: 2)
+        await recorder.waitUntil { $0.contains(.iconLoaded(app.catalogKey)) }
+        #expect(viewModel.cachedIcon(for: app) === freshImage)
+
+        for _ in 0..<200 {
+            viewModel.selectApp(app)
+            _ = viewModel.cachedIcon(for: app)
+            _ = viewModel.cachedIcon(for: app)
+        }
+        #expect(provider.callCount == 2)
+
+        await service.finish(makeSnapshot(apps: [app]), request: 2)
+        await service.finish(makeSnapshot(apps: [app]), request: 1)
+    }
+
+    @Test("异步图标 pipeline 并发上限为四且不阻塞 discovered")
+    func iconPipelineIsBounded() async {
+        let apps = (0..<8).map { makeApp("com.example.icon-\($0)") }
+        let images = apps.indices.map { index in
+            NSImage(size: NSSize(width: 30 + index, height: 30 + index))
+        }
+        let provider = GatedAsyncApplicationIconProvider(images: images)
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            iconProvider: provider
+        ) { event in
+            await recorder.record(event)
+        }
+
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        for app in apps {
+            await service.emit(.discovered(app), request: 1)
+        }
+        await recorder.waitUntil { events in
+            events.filter { if case .discovered = $0 { true } else { false } }.count == apps.count
+        }
+        await provider.waitUntilCallCount(4)
+
+        #expect(viewModel.apps.count == apps.count)
+        #expect(provider.callCount == 4)
+        #expect(provider.maximumActiveCount == 4)
+
+        for call in 1...4 { provider.release(call: call) }
+        await provider.waitUntilCallCount(8)
+        #expect(provider.maximumActiveCount == 4)
+        for call in 5...8 { provider.release(call: call) }
+        await recorder.waitUntil { events in
+            events.filter { if case .iconLoaded = $0 { true } else { false } }.count == apps.count
+        }
+
+        await service.finish(makeSnapshot(apps: apps), request: 1)
     }
 
     @Test("在途 load 重入只发起一次 composite scan")
@@ -689,7 +860,10 @@ struct AppUninstallerRaceTests {
         service: any AppUninstalling,
         recorder: ScanStateRecorder
     ) -> AppUninstallerViewModel {
-        AppUninstallerViewModel(service: service) { event in
+        AppUninstallerViewModel(
+            service: service,
+            iconProvider: ImmediateTestApplicationIconProvider()
+        ) { event in
             await recorder.record(event)
         }
     }

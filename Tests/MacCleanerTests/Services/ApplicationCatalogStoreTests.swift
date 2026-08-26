@@ -440,16 +440,16 @@ struct ApplicationCatalogStoreTests {
         }
     }
 
-    @Test("中途加入共享 build 的 listener 会 replay 已发布应用")
-    func concurrentListenerReplaysPublishedApplications() async throws {
+    @Test("晚订阅者 replay 挂起时仍按序收到 replay 与后续 live 事件")
+    func suspendedLateListenerReceivesCompleteOrderedDelivery() async throws {
         try await withCatalogTemporaryDirectory { temporary in
             let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
             try createDirectory(applications)
             _ = try createApplication(named: "A-First", bundleID: "com.example.first", in: applications)
             _ = try createApplication(named: "B-Second", bundleID: "com.example.second", in: applications)
             let sizes = SecondCallGatedApplicationBundleSizeProvider(size: 41)
-            let firstEvents = LockedCatalogEvents()
-            let secondEvents = LockedCatalogEvents()
+            let firstEvents = SuspendedCatalogReplayRecorder()
+            let secondEvents = SuspendedCatalogReplayRecorder(suspendsOn: "A-First")
             let store = ApplicationCatalogStore(
                 roots: [applications.path],
                 sizeProvider: sizes,
@@ -457,24 +457,40 @@ struct ApplicationCatalogStoreTests {
                 identityProvider: StubFileIdentityProvider()
             )
             let first = Task {
-                try await store.catalog { app in
-                    firstEvents.append(name: app.name, size: app.bundleSize)
+                let delivery = AsyncStream.makeStream(of: InstalledApp.self)
+                let consumer = Task {
+                    for await app in delivery.stream { await firstEvents.receive(app) }
                 }
+                let catalog = try await store.catalog { delivery.continuation.yield($0) }
+                delivery.continuation.finish()
+                await consumer.value
+                return catalog
             }
             await sizes.waitUntilSecondCallStarts()
 
             let second = Task {
-                try await store.catalog { app in
-                    secondEvents.append(name: app.name, size: app.bundleSize)
+                let delivery = AsyncStream.makeStream(of: InstalledApp.self)
+                let handler: ApplicationCatalogStore.DiscoveryHandler = {
+                    delivery.continuation.yield($0)
                 }
+                let synchronousHandler: @Sendable (InstalledApp) -> Void = handler
+                let consumer = Task {
+                    for await app in delivery.stream { await secondEvents.receive(app) }
+                }
+                let catalog = try await store.catalog(onDiscovered: synchronousHandler)
+                delivery.continuation.finish()
+                await consumer.value
+                return catalog
             }
-            #expect(await waitForCatalogEventCount(1, in: secondEvents))
+            await secondEvents.waitUntilSuspended()
             sizes.releaseSecondCall()
+            await firstEvents.waitUntilReceived("B-Second")
+            await secondEvents.release()
             let (firstCatalog, secondCatalog) = try await (first.value, second.value)
 
             #expect(firstCatalog.generation == secondCatalog.generation)
-            #expect(firstEvents.values.map(\.name) == ["A-First", "B-Second"])
-            #expect(secondEvents.values.map(\.name) == ["A-First", "B-Second"])
+            #expect(await firstEvents.names == ["A-First", "B-Second"])
+            #expect(await secondEvents.names == ["A-First", "B-Second"])
             #expect(sizes.totalCallCount == 2)
         }
     }
@@ -1199,6 +1215,50 @@ private actor RefreshAwareTraversalSnapshotBuilder: TraversalSnapshotBuilding {
 private struct CatalogEvent: Equatable {
     let name: String
     let size: Int64
+}
+
+private actor SuspendedCatalogReplayRecorder {
+    private let suspendsOn: String?
+    private var hasSuspended = false
+    private var suspension: CheckedContinuation<Void, Never>?
+    private var suspensionWaiters: [CheckedContinuation<Void, Never>] = []
+    private var receivedNames: [String] = []
+    private var receiveWaiters: [(String, CheckedContinuation<Void, Never>)] = []
+
+    init(suspendsOn: String? = nil) {
+        self.suspendsOn = suspendsOn
+    }
+
+    var names: [String] { receivedNames }
+
+    func receive(_ app: InstalledApp) async {
+        if app.name == suspendsOn, !hasSuspended {
+            hasSuspended = true
+            let waiters = suspensionWaiters
+            suspensionWaiters.removeAll()
+            waiters.forEach { $0.resume() }
+            await withCheckedContinuation { suspension = $0 }
+        }
+        receivedNames.append(app.name)
+        let ready = receiveWaiters.filter { $0.0 == app.name }
+        receiveWaiters.removeAll { $0.0 == app.name }
+        ready.forEach { $0.1.resume() }
+    }
+
+    func waitUntilSuspended() async {
+        guard !hasSuspended else { return }
+        await withCheckedContinuation { suspensionWaiters.append($0) }
+    }
+
+    func waitUntilReceived(_ name: String) async {
+        guard !receivedNames.contains(name) else { return }
+        await withCheckedContinuation { receiveWaiters.append((name, $0)) }
+    }
+
+    func release() {
+        suspension?.resume()
+        suspension = nil
+    }
 }
 
 private final class LockedCatalogEvents: @unchecked Sendable {

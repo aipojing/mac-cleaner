@@ -2,14 +2,23 @@ import AppKit
 import Foundation
 import MacCleanerCore
 
-protocol ApplicationIconProviding {
-    func icon(for app: InstalledApp) -> NSImage
+protocol ApplicationIconProviding: Sendable {
+    func icon(for app: InstalledApp) async -> NSImage
 }
 
 struct WorkspaceApplicationIconProvider: ApplicationIconProviding {
-    func icon(for app: InstalledApp) -> NSImage {
-        NSWorkspace.shared.icon(forFile: app.path)
+    func icon(for app: InstalledApp) async -> NSImage {
+        let loaded = await Task.detached(priority: .utility) {
+            LoadedApplicationIcon(
+                image: NSWorkspace.shared.icon(forFile: app.path)
+            )
+        }.value
+        return loaded.image
     }
+}
+
+private struct LoadedApplicationIcon: @unchecked Sendable {
+    let image: NSImage
 }
 
 enum AppUninstallerScanStateEvent: Sendable, Equatable {
@@ -17,6 +26,8 @@ enum AppUninstallerScanStateEvent: Sendable, Equatable {
     case associationProgress(completed: Int, total: Int)
     case completed(UUID)
     case staleCompletionRejected(UUID)
+    case iconLoaded(ApplicationCatalogKey)
+    case staleIconCompletionRejected(ApplicationCatalogKey)
 }
 
 @Observable
@@ -46,10 +57,13 @@ final class AppUninstallerViewModel {
 
     private let service: any AppUninstalling
     private let iconProvider: any ApplicationIconProviding
+    private let iconLoadLimiter = AsyncLimiter(limit: 4)
     private let scanStateObserver: ScanStateObserver?
     private let fallbackIcon = NSImage(systemSymbolName: "app", accessibilityDescription: nil)
         ?? NSImage(size: NSSize(width: 32, height: 32))
     private var iconsByCatalogKey: [ApplicationCatalogKey: NSImage] = [:]
+    private var iconLoadTasks: [ApplicationCatalogKey: Task<Void, Never>] = [:]
+    private var iconSessionRequestID: UUID?
     private var loadAppsTask: Task<Void, Never>?
     private var loadAppsRequestID: UUID?
     private var refreshTask: Task<Void, Never>?
@@ -113,6 +127,7 @@ final class AppUninstallerViewModel {
         let requestID = UUID()
         let generation = sessionGeneration
         loadAppsRequestID = requestID
+        iconSessionRequestID = requestID
         let pair = AsyncStream.makeStream(of: ApplicationScanEvent.self)
         let eventConsumer = Task { [weak self] in
             for await event in pair.stream {
@@ -363,13 +378,17 @@ final class AppUninstallerViewModel {
 
         switch event {
         case .discovered(let app):
-            cacheIconIfNeeded(for: app)
             if let index = apps.firstIndex(where: { $0.catalogKey == app.catalogKey }) {
                 apps[index] = app
             } else {
                 apps.append(app)
             }
             await scanStateObserver?(.discovered(app.catalogKey))
+            scheduleIconIfNeeded(
+                for: app,
+                generation: generation,
+                requestID: requestID
+            )
 
         case .appSizeUpdated(let key, let size):
             if let index = apps.firstIndex(where: { $0.catalogKey == key }) {
@@ -405,7 +424,13 @@ final class AppUninstallerViewModel {
         let selectedKey = selectedApp?.catalogKey
         applicationSnapshot = snapshot
         apps = snapshot.catalog.applications
-        apps.forEach(cacheIconIfNeeded)
+        for app in apps {
+            scheduleIconIfNeeded(
+                for: app,
+                generation: generation,
+                requestID: requestID
+            )
+        }
         associationProgressCompleted = apps.count
         associationProgressTotal = apps.count
         loadAppsTask = nil
@@ -437,6 +462,9 @@ final class AppUninstallerViewModel {
         loadAppsTask?.cancel()
         loadAppsTask = nil
         applicationSnapshot = nil
+        iconSessionRequestID = nil
+        iconLoadTasks.values.forEach { $0.cancel() }
+        iconLoadTasks.removeAll(keepingCapacity: false)
         iconsByCatalogKey.removeAll(keepingCapacity: false)
         apps = []
         selectedApp = nil
@@ -448,9 +476,53 @@ final class AppUninstallerViewModel {
         phase = .idle
     }
 
-    private func cacheIconIfNeeded(for app: InstalledApp) {
-        guard iconsByCatalogKey[app.catalogKey] == nil else { return }
-        iconsByCatalogKey[app.catalogKey] = iconProvider.icon(for: app)
+    private func scheduleIconIfNeeded(
+        for app: InstalledApp,
+        generation: UUID,
+        requestID: UUID
+    ) {
+        let key = app.catalogKey
+        guard iconsByCatalogKey[key] == nil,
+              iconLoadTasks[key] == nil
+        else { return }
+
+        let iconProvider = iconProvider
+        let iconLoadLimiter = iconLoadLimiter
+        iconLoadTasks[key] = Task { [weak self] in
+            do {
+                let loaded = try await iconLoadLimiter.withPermit {
+                    LoadedApplicationIcon(image: await iconProvider.icon(for: app))
+                }
+                guard let self else { return }
+                await self.finishIconLoad(
+                    loaded.image,
+                    for: key,
+                    generation: generation,
+                    requestID: requestID
+                )
+            } catch is CancellationError {
+                // Session invalidation owns cleanup; cancelled queued work does no I/O.
+            } catch {
+                // Icon loading is best-effort and the render path keeps its fallback icon.
+            }
+        }
+    }
+
+    private func finishIconLoad(
+        _ image: NSImage,
+        for key: ApplicationCatalogKey,
+        generation: UUID,
+        requestID: UUID
+    ) async {
+        guard generation == sessionGeneration,
+              requestID == iconSessionRequestID
+        else {
+            await scanStateObserver?(.staleIconCompletionRejected(key))
+            return
+        }
+        iconLoadTasks[key] = nil
+        iconsByCatalogKey[key] = image
+        await scanStateObserver?(.iconLoaded(key))
     }
 
     private static func normalizedSearchText(_ value: String) -> String {

@@ -79,11 +79,42 @@ private actor CompletionGate {
     }
 }
 
-private final class CountingApplicationIconProvider: ApplicationIconProviding {
-    private(set) var callCount = 0
+private final class CountingApplicationIconProvider: ApplicationIconProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+    private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
-    func icon(for app: InstalledApp) -> NSImage {
-        callCount += 1
+    var callCount: Int { lock.withLock { calls } }
+
+    func icon(for app: InstalledApp) async -> NSImage {
+        _ = app
+        let ready = lock.withLock { () -> [CheckedContinuation<Void, Never>] in
+            calls += 1
+            let ready = waiters.filter { calls >= $0.0 }.map(\.1)
+            waiters.removeAll { calls >= $0.0 }
+            return ready
+        }
+        ready.forEach { $0.resume() }
+        return NSImage(size: NSSize(width: 32, height: 32))
+    }
+
+    func waitUntilCallCount(_ count: Int) async {
+        if callCount >= count { return }
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                if calls >= count {
+                    continuation.resume()
+                } else {
+                    waiters.append((count, continuation))
+                }
+            }
+        }
+    }
+}
+
+private struct ImmediateSelectionIconProvider: ApplicationIconProviding {
+    func icon(for app: InstalledApp) async -> NSImage {
+        _ = app
         return NSImage(size: NSSize(width: 32, height: 32))
     }
 }
@@ -231,6 +262,7 @@ struct AppUninstallerSelectionTests {
 
         viewModel.loadApps()
         await gate.wait()
+        await provider.waitUntilCallCount(2)
         #expect(provider.callCount == 2)
 
         for index in 0..<200 {
@@ -248,7 +280,10 @@ struct AppUninstallerSelectionTests {
         service: ImmediateSnapshotService
     ) -> (AppUninstallerViewModel, CompletionGate) {
         let gate = CompletionGate()
-        let viewModel = AppUninstallerViewModel(service: service) { event in
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            iconProvider: ImmediateSelectionIconProvider()
+        ) { event in
             await gate.record(event)
         }
         return (viewModel, gate)
