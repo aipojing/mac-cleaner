@@ -46,6 +46,33 @@ struct DockerModuleTests {
         }
     }
 
+    @Test("Docker 构建缓存尺寸来自共享遍历快照")
+    func buildCacheSizeUsesTraversalSnapshot() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            ".docker/buildx/tiny.db": "tiny",
+        ])
+        defer { home.remove() }
+
+        let buildxPath = home.path(".docker/buildx")
+        let snapshotSize: Int64 = 123_456_789
+        let module = DockerModule(homeDirectory: home.url)
+        let fallback = ModuleDirectoryFallbackRecorder()
+        let store = TraversalSnapshotStore(
+            roots: module.directorySizeRoots,
+            builder: ModuleSnapshotBuilder(snapshots: [
+                buildxPath: [buildxPath: moduleMeasurement(snapshotSize)],
+            ]),
+            fallback: fallback
+        )
+
+        let result = try await module.scan(context: ScanContext(traversalStore: store))
+
+        #expect(module.directorySizeRoots.contains(buildxPath))
+        #expect(!module.directorySizeRoots.contains(home.url.path))
+        #expect(result.items.first { $0.path == buildxPath }?.size == snapshotSize)
+        #expect(await fallback.requestedPaths.isEmpty)
+    }
+
     @Test("Scan items have valid subcategories")
     func scanSubcategories() async throws {
         let home = try makeDockerHome()

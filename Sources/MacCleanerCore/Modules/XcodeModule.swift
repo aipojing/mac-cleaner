@@ -6,11 +6,24 @@ public struct XcodeModule: CleanerModule {
     public let description = "DerivedData/Archives/DeviceSupport"
 
     private let scanner = DiskScanner()
-    private let home = DiskScanner.homeDirectory
+    private let home: String
     private let identityProvider: any FileIdentityProviding
 
-    public init(identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()) {
+    public init(
+        homeDirectory: URL? = nil,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+    ) {
+        self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.identityProvider = identityProvider
+    }
+
+    public var directorySizeRoots: [String] {
+        [
+            "\(home)/Library/Developer/Xcode/DerivedData",
+            "\(home)/Library/Developer/Xcode/Archives",
+            "\(home)/Library/Developer/Xcode/iOS DeviceSupport",
+            "\(home)/Library/Developer/CoreSimulator/Caches",
+        ]
     }
 
     public func isAvailable() -> Bool {
@@ -22,10 +35,10 @@ public struct XcodeModule: CleanerModule {
         let limiter = context.fileTaskLimiter
 
         let items = await withTaskGroup(of: [CleanableItem].self) { group in
-            group.addTask { (try? await limiter.withPermit { self.scanDerivedData() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanArchives() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanDeviceSupport() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanCoreSimulatorCaches() }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanDerivedData(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanArchives(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanDeviceSupport(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanCoreSimulatorCaches(context: context) }) ?? [] }
 
             var all: [CleanableItem] = []
             for await batch in group {
@@ -44,20 +57,20 @@ public struct XcodeModule: CleanerModule {
         )
     }
 
-    private func scanDerivedData() -> [CleanableItem] {
+    private func scanDerivedData(context: ScanContext) async throws -> [CleanableItem] {
         let derivedDataPath = "\(home)/Library/Developer/Xcode/DerivedData"
         guard scanner.directoryExists(at: derivedDataPath) else { return [] }
 
         let dirs = scanner.subdirectories(at: derivedDataPath)
             .filter { ($0 as NSString).lastPathComponent != "ModuleCache.noindex" }
 
-        let sizes = scanner.directorySizesBatch(paths: dirs)
         let fm = FileManager.default
 
-        return dirs.compactMap { dir in
+        var items: [CleanableItem] = []
+        for dir in dirs {
             let dirName = (dir as NSString).lastPathComponent
-            let size = sizes[dir] ?? 0
-            guard size > 0 else { return nil }
+            let size = try await context.directoryMeasurement(at: dir).allocatedBytes
+            guard size > 0 else { continue }
 
             // 解析 info.plist 获取项目名称
             let projectName = parseProjectName(derivedDataDir: dir, fm: fm) ?? dirName
@@ -68,15 +81,16 @@ public struct XcodeModule: CleanerModule {
 
             let staleHint = daysSinceAccess > 30 ? " (>\(daysSinceAccess)天未访问)" : ""
 
-            return CleanableItem(
+            items.append(CleanableItem(
                 path: dir,
                 displayName: "\(projectName)\(staleHint)",
                 size: size,
                 category: .xcode,
                 subcategory: "derived-data",
                 evidenceTags: ["cache", "developer-tool", "xcode"]
-            )
+            ))
         }
+        return items
     }
 
     /// 从 DerivedData 子目录的 info.plist 解析项目路径
@@ -97,36 +111,34 @@ public struct XcodeModule: CleanerModule {
         return attrs?[.modificationDate] as? Date
     }
 
-    private func scanArchives() -> [CleanableItem] {
+    private func scanArchives(context: ScanContext) async throws -> [CleanableItem] {
         let archivesPath = "\(home)/Library/Developer/Xcode/Archives"
         guard scanner.directoryExists(at: archivesPath) else { return [] }
 
         let dirs = scanner.subdirectories(at: archivesPath)
-        let sizes = scanner.directorySizesBatch(paths: dirs)
-
-        return dirs.compactMap { dir in
-            let size = sizes[dir] ?? 0
-            guard size > 0 else { return nil }
+        var items: [CleanableItem] = []
+        for dir in dirs {
+            let size = try await context.directoryMeasurement(at: dir).allocatedBytes
+            guard size > 0 else { continue }
             let name = (dir as NSString).lastPathComponent
 
-            return CleanableItem(
+            items.append(CleanableItem(
                 path: dir,
                 displayName: "Archives/\(name)",
                 size: size,
                 category: .xcode,
                 subcategory: "archives",
                 evidenceTags: ["cache", "developer-tool", "xcode"]
-            )
+            ))
         }
+        return items
     }
 
-    private func scanDeviceSupport() -> [CleanableItem] {
+    private func scanDeviceSupport(context: ScanContext) async throws -> [CleanableItem] {
         let deviceSupportPath = "\(home)/Library/Developer/Xcode/iOS DeviceSupport"
         guard scanner.directoryExists(at: deviceSupportPath) else { return [] }
 
         let dirs = scanner.subdirectories(at: deviceSupportPath)
-        let sizes = scanner.directorySizesBatch(paths: dirs)
-
         // 解析版本号并找到最新版本
         struct VersionedDir {
             let path: String
@@ -137,7 +149,7 @@ public struct XcodeModule: CleanerModule {
         var versionedDirs: [VersionedDir] = []
 
         for dir in dirs {
-            let size = sizes[dir] ?? 0
+            let size = try await context.directoryMeasurement(at: dir).allocatedBytes
             guard size > 0 else { continue }
             let name = (dir as NSString).lastPathComponent
             // 目录名格式如 "18.3.2 (22G5027e)" 或 "17.5 (21F79)"
@@ -171,10 +183,10 @@ public struct XcodeModule: CleanerModule {
         return "\(parts[0]).\(parts[1])"
     }
 
-    private func scanCoreSimulatorCaches() -> [CleanableItem] {
+    private func scanCoreSimulatorCaches(context: ScanContext) async throws -> [CleanableItem] {
         let coreSimCachePath = "\(home)/Library/Developer/CoreSimulator/Caches"
         guard scanner.directoryExists(at: coreSimCachePath) else { return [] }
-        let size = scanner.directorySize(at: coreSimCachePath)
+        let size = try await context.directoryMeasurement(at: coreSimCachePath).allocatedBytes
         guard size > 0 else { return [] }
         return [CleanableItem(
             path: coreSimCachePath,

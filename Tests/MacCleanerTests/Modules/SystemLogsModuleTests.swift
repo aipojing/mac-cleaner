@@ -46,6 +46,33 @@ struct SystemLogsModuleTests {
         }
     }
 
+    @Test("用户日志尺寸来自共享遍历快照")
+    func userLogSizeUsesTraversalSnapshot() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Logs/MyApp/tiny.log": "tiny",
+        ])
+        defer { home.remove() }
+
+        let logsRoot = home.path("Library/Logs")
+        let appLogPath = home.path("Library/Logs/MyApp")
+        let snapshotSize: Int64 = 2 * 1024 * 1024
+        let fallback = ModuleDirectoryFallbackRecorder()
+        let store = TraversalSnapshotStore(
+            roots: [logsRoot],
+            builder: ModuleSnapshotBuilder(snapshots: [
+                logsRoot: [appLogPath: moduleMeasurement(snapshotSize)],
+            ]),
+            fallback: fallback
+        )
+        let module = SystemLogsModule(homeDirectory: home.url)
+
+        let result = try await module.scan(context: ScanContext(traversalStore: store))
+
+        #expect(module.directorySizeRoots == [logsRoot])
+        #expect(result.items.first { $0.path == appLogPath }?.size == snapshotSize)
+        #expect(await fallback.requestedPaths.isEmpty)
+    }
+
     @Test("Scan items have valid subcategories")
     func scanSubcategories() async throws {
         let home = try makeLogHome()

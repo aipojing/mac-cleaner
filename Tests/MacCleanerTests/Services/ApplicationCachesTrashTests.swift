@@ -11,6 +11,41 @@ import Testing
 /// 由本测试创建的条目。
 @Suite("ApplicationCaches 删除策略")
 struct ApplicationCachesTrashTests {
+    @Test("应用缓存扫描使用共享目录测量")
+    func scanUsesSharedDirectoryMeasurement() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Caches/com.example.fixture/cache.bin": "small-on-disk-fixture",
+        ])
+        defer { home.remove() }
+
+        let cachesRoot = home.path("Library/Caches")
+        let cachePath = home.path("Library/Caches/com.example.fixture")
+        let snapshotSize: Int64 = 64 * 1024 * 1024
+        let fallback = ApplicationCachesFallbackRecorder()
+        let store = TraversalSnapshotStore(
+            roots: [cachesRoot],
+            builder: ApplicationCachesSnapshotBuilder(
+                root: cachesRoot,
+                measurements: [
+                    cachePath: DirectorySizeMeasurement(
+                        allocatedBytes: snapshotSize,
+                        entryCount: 1,
+                        completed: true
+                    ),
+                ]
+            ),
+            fallback: fallback
+        )
+
+        let module = ApplicationCachesModule(homeDirectory: home.url)
+        let result = try await module.scan(context: ScanContext(traversalStore: store))
+
+        #expect(module.directorySizeRoots == [cachesRoot])
+        #expect(result.items.first?.path == cachePath)
+        #expect(result.items.first?.size == snapshotSize)
+        #expect(await fallback.requestedPaths.isEmpty)
+    }
+
     @Test("应用缓存清理使用废纸篓（可恢复），不做永久删除")
     func cleanUsesTrash() async throws {
         let fm = FileManager.default
@@ -45,5 +80,34 @@ struct ApplicationCachesTrashTests {
         #expect(report.successCount == 1)
         #expect(report.deletedItems.first?.movedToTrash == true, "应用缓存必须移到废纸篓而非永久删除")
         #expect(!fm.fileExists(atPath: dir))
+    }
+}
+
+private actor ApplicationCachesSnapshotBuilder: TraversalSnapshotBuilding {
+    let root: String
+    let measurements: [String: DirectorySizeMeasurement]
+
+    init(root: String, measurements: [String: DirectorySizeMeasurement]) {
+        self.root = root
+        self.measurements = measurements
+    }
+
+    func build(root: String) async throws -> TraversalSnapshot {
+        #expect(root == self.root)
+        return TraversalSnapshot(
+            root: root,
+            directories: measurements,
+            identities: [:],
+            visitedEntryCount: measurements.count
+        )
+    }
+}
+
+private actor ApplicationCachesFallbackRecorder: DirectorySizeMeasuring {
+    private(set) var requestedPaths: [String] = []
+
+    func directorySizeAsync(at path: String) async -> Int64 {
+        requestedPaths.append(path)
+        return 0
     }
 }

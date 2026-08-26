@@ -25,15 +25,19 @@ public struct SystemLogsModule: CleanerModule {
         scanner.directoryExists(at: "\(home)/Library/Logs")
     }
 
+    public var directorySizeRoots: [String] {
+        ["\(home)/Library/Logs"]
+    }
+
     public func scan(context: ScanContext) async throws -> ScanResult {
         let start = Date()
         let limiter = context.fileTaskLimiter
 
         let items = await withTaskGroup(of: [CleanableItem].self) { group in
-            group.addTask { (try? await limiter.withPermit { self.scanUserLogs() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanDiagnosticReports() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanCrashReports() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanSpindumpReports() }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanUserLogs(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanDiagnosticReports(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanCrashReports(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanSpindumpReports(context: context) }) ?? [] }
 
             var all: [CleanableItem] = []
             for await batch in group {
@@ -63,20 +67,18 @@ public struct SystemLogsModule: CleanerModule {
 
     // MARK: - 用户日志（排除由其他扫描器负责的子目录）
 
-    private func scanUserLogs() -> [CleanableItem] {
+    private func scanUserLogs(context: ScanContext) async throws -> [CleanableItem] {
         let logsPath = "\(home)/Library/Logs"
         guard scanner.directoryExists(at: logsPath) else { return [] }
 
         var items: [CleanableItem] = []
 
         let dirs = scanner.subdirectories(at: logsPath)
-        let sizes = scanner.directorySizesBatch(paths: dirs)
-
         for dir in dirs {
             let name = (dir as NSString).lastPathComponent
             if excludedFromUserLogs.contains(name) { continue }
 
-            let size = sizes[dir] ?? 0
+            let size = try await context.directoryMeasurement(at: dir).allocatedBytes
             guard size > 1024 * 1024 else { continue }
 
             items.append(CleanableItem(
@@ -94,7 +96,7 @@ public struct SystemLogsModule: CleanerModule {
 
     // MARK: - 诊断报告（排除 Retired 子目录，由 scanCrashReports 单独处理）
 
-    private func scanDiagnosticReports() -> [CleanableItem] {
+    private func scanDiagnosticReports(context: ScanContext) async throws -> [CleanableItem] {
         let reportPath = "\(home)/Library/Logs/DiagnosticReports"
         guard scanner.directoryExists(at: reportPath) else { return [] }
 
@@ -112,7 +114,7 @@ public struct SystemLogsModule: CleanerModule {
 
             let size: Int64
             if isDir.boolValue {
-                size = scanner.directorySize(at: entryPath)
+                size = try await context.directoryMeasurement(at: entryPath).allocatedBytes
             } else {
                 let attrs = try? fm.attributesOfItem(atPath: entryPath)
                 size = attrs?[.size] as? Int64 ?? 0
@@ -134,7 +136,7 @@ public struct SystemLogsModule: CleanerModule {
 
     // MARK: - 已归档崩溃报告（Retired 子目录的直接子项）
 
-    private func scanCrashReports() -> [CleanableItem] {
+    private func scanCrashReports(context: ScanContext) async throws -> [CleanableItem] {
         let retiredPath = "\(home)/Library/Logs/DiagnosticReports/Retired"
         guard scanner.directoryExists(at: retiredPath) else { return [] }
 
@@ -151,7 +153,7 @@ public struct SystemLogsModule: CleanerModule {
 
             let size: Int64
             if isDir.boolValue {
-                size = scanner.directorySize(at: entryPath)
+                size = try await context.directoryMeasurement(at: entryPath).allocatedBytes
             } else {
                 let attrs = try? fm.attributesOfItem(atPath: entryPath)
                 size = attrs?[.size] as? Int64 ?? 0
@@ -173,7 +175,7 @@ public struct SystemLogsModule: CleanerModule {
 
     // MARK: - Spindump（独立目录，不在 DiagnosticReports 下）
 
-    private func scanSpindumpReports() -> [CleanableItem] {
+    private func scanSpindumpReports(context: ScanContext) async throws -> [CleanableItem] {
         let paths = [
             ("\(home)/Library/Logs/Spindump", "Spindump 报告"),
             ("\(home)/Library/Logs/Spin Reports", "Spin Reports"),
@@ -182,7 +184,7 @@ public struct SystemLogsModule: CleanerModule {
         var items: [CleanableItem] = []
         for (path, name) in paths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 0 else { continue }
             items.append(CleanableItem(
                 path: path,

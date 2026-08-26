@@ -6,11 +6,43 @@ public struct DeveloperCachesModule: CleanerModule {
     public let description = "Gradle/Maven/npm/Yarn/pnpm/CocoaPods/Homebrew/Cargo/Go/pip/SwiftPM 缓存"
 
     private let scanner = DiskScanner()
-    private let home = DiskScanner.homeDirectory
+    private let home: String
+    private let homebrewCellarPaths: [String]
     private let identityProvider: any FileIdentityProviding
 
-    public init(identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()) {
+    public init(
+        homeDirectory: URL? = nil,
+        homebrewCellarPaths: [String] = ["/usr/local/Cellar", "/opt/homebrew/Cellar"],
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+    ) {
+        self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
+        self.homebrewCellarPaths = homebrewCellarPaths
         self.identityProvider = identityProvider
+    }
+
+    public var directorySizeRoots: [String] {
+        [
+            "\(home)/.gradle/caches",
+            "\(home)/.gradle/daemon",
+            "\(home)/.gradle/wrapper/dists",
+            "\(home)/.m2/repository",
+            "\(home)/.npm",
+            "\(home)/Library/Caches/Yarn",
+            "\(home)/Library/pnpm",
+            "\(home)/Library/Caches/pnpm",
+            "\(home)/.cocoapods",
+            "\(home)/.pub-cache",
+            "\(home)/Library/Caches/Homebrew",
+            "\(home)/.cargo/registry/cache",
+            "\(home)/.cargo/registry/src",
+            "\(home)/.cargo/git/db",
+            "\(home)/go/pkg/mod",
+            "\(home)/Library/Caches/go-build",
+            "\(home)/.cache/pip",
+            "\(home)/Library/Caches/pip",
+            "\(home)/Library/Caches/org.swift.swiftpm",
+            "\(home)/Library/org.swift.swiftpm",
+        ] + homebrewCellarPaths
     }
 
     public func isAvailable() -> Bool {
@@ -22,13 +54,11 @@ public struct DeveloperCachesModule: CleanerModule {
             "\(home)/Library/pnpm",
             "\(home)/.cocoapods",
             "\(home)/.pub-cache",
-            "/usr/local/Cellar",
-            "/opt/homebrew/Cellar",
             "\(home)/.cargo",
             "\(home)/go",
             "\(home)/.cache/pip",
             "\(home)/Library/Caches/org.swift.swiftpm",
-        ]
+        ] + homebrewCellarPaths
         return paths.contains { scanner.directoryExists(at: $0) }
     }
 
@@ -37,18 +67,18 @@ public struct DeveloperCachesModule: CleanerModule {
         let limiter = context.fileTaskLimiter
 
         let items = await withTaskGroup(of: [CleanableItem].self) { group in
-            group.addTask { (try? await limiter.withPermit { self.scanGradle() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanMaven() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanNpm() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanYarn() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanPnpm() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanCocoaPods() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanPubCache() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanHomebrew() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanCargo() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanGo() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanPip() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanSwiftPM() }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanGradle(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanMaven(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanNpm(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanYarn(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanPnpm(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanCocoaPods(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanPubCache(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanHomebrew(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanCargo(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanGo(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanPip(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanSwiftPM(context: context) }) ?? [] }
 
             var all: [CleanableItem] = []
             for await batch in group {
@@ -73,7 +103,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
     // MARK: - Gradle
 
-    private func scanGradle() -> [CleanableItem] {
+    private func scanGradle(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
         let gradlePath = "\(home)/.gradle"
         guard scanner.directoryExists(at: gradlePath) else { return items }
@@ -86,7 +116,7 @@ public struct DeveloperCachesModule: CleanerModule {
                 let name = (dir as NSString).lastPathComponent
                 if GradleVersion.isSharedDirectory(name) || name == "modules-2" { continue }
 
-                let size = scanner.directorySize(at: dir)
+                let size = try await context.directoryMeasurement(at: dir).allocatedBytes
                 guard size > 0 else { continue }
 
                 items.append(CleanableItem(
@@ -102,7 +132,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
         let daemonPath = "\(gradlePath)/daemon"
         if scanner.directoryExists(at: daemonPath) {
-            let size = scanner.directorySize(at: daemonPath)
+            let size = try await context.directoryMeasurement(at: daemonPath).allocatedBytes
             if size > 0 {
                 items.append(CleanableItem(
                     path: daemonPath,
@@ -121,7 +151,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
             for dir in dirs {
                 let name = (dir as NSString).lastPathComponent
-                let size = scanner.directorySize(at: dir)
+                let size = try await context.directoryMeasurement(at: dir).allocatedBytes
                 guard size > 0 else { continue }
 
                 items.append(CleanableItem(
@@ -138,10 +168,10 @@ public struct DeveloperCachesModule: CleanerModule {
         return items
     }
 
-    private func scanMaven() -> [CleanableItem] {
+    private func scanMaven(context: ScanContext) async throws -> [CleanableItem] {
         let m2Path = "\(home)/.m2/repository"
         guard scanner.directoryExists(at: m2Path) else { return [] }
-        let size = scanner.directorySize(at: m2Path)
+        let size = try await context.directoryMeasurement(at: m2Path).allocatedBytes
         guard size > 0 else { return [] }
         return [CleanableItem(
             path: m2Path, displayName: "Maven 本地仓库", size: size,
@@ -150,10 +180,10 @@ public struct DeveloperCachesModule: CleanerModule {
         )]
     }
 
-    private func scanNpm() -> [CleanableItem] {
+    private func scanNpm(context: ScanContext) async throws -> [CleanableItem] {
         let npmPath = "\(home)/.npm"
         guard scanner.directoryExists(at: npmPath) else { return [] }
-        let size = scanner.directorySize(at: npmPath)
+        let size = try await context.directoryMeasurement(at: npmPath).allocatedBytes
         guard size > 0 else { return [] }
         return [CleanableItem(
             path: npmPath, displayName: "npm 缓存", size: size,
@@ -162,10 +192,10 @@ public struct DeveloperCachesModule: CleanerModule {
         )]
     }
 
-    private func scanYarn() -> [CleanableItem] {
+    private func scanYarn(context: ScanContext) async throws -> [CleanableItem] {
         let yarnPath = "\(home)/Library/Caches/Yarn"
         guard scanner.directoryExists(at: yarnPath) else { return [] }
-        let size = scanner.directorySize(at: yarnPath)
+        let size = try await context.directoryMeasurement(at: yarnPath).allocatedBytes
         guard size > 0 else { return [] }
         return [CleanableItem(
             path: yarnPath, displayName: "Yarn 缓存", size: size,
@@ -174,7 +204,7 @@ public struct DeveloperCachesModule: CleanerModule {
         )]
     }
 
-    private func scanPnpm() -> [CleanableItem] {
+    private func scanPnpm(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
         let paths = [
             ("\(home)/Library/pnpm", "pnpm store"),
@@ -182,7 +212,7 @@ public struct DeveloperCachesModule: CleanerModule {
         ]
         for (path, name) in paths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 0 else { continue }
             items.append(CleanableItem(
                 path: path, displayName: name, size: size,
@@ -193,10 +223,10 @@ public struct DeveloperCachesModule: CleanerModule {
         return items
     }
 
-    private func scanCocoaPods() -> [CleanableItem] {
+    private func scanCocoaPods(context: ScanContext) async throws -> [CleanableItem] {
         let podsPath = "\(home)/.cocoapods"
         guard scanner.directoryExists(at: podsPath) else { return [] }
-        let size = scanner.directorySize(at: podsPath)
+        let size = try await context.directoryMeasurement(at: podsPath).allocatedBytes
         guard size > 0 else { return [] }
         return [CleanableItem(
             path: podsPath, displayName: "CocoaPods 缓存", size: size,
@@ -205,10 +235,10 @@ public struct DeveloperCachesModule: CleanerModule {
         )]
     }
 
-    private func scanPubCache() -> [CleanableItem] {
+    private func scanPubCache(context: ScanContext) async throws -> [CleanableItem] {
         let pubPath = "\(home)/.pub-cache"
         guard scanner.directoryExists(at: pubPath) else { return [] }
-        let size = scanner.directorySize(at: pubPath)
+        let size = try await context.directoryMeasurement(at: pubPath).allocatedBytes
         guard size > 0 else { return [] }
         return [CleanableItem(
             path: pubPath, displayName: "Dart/Flutter pub 缓存", size: size,
@@ -219,7 +249,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
     // MARK: - Homebrew
 
-    private func scanHomebrew() -> [CleanableItem] {
+    private func scanHomebrew(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
 
         // 下载缓存（Taps 是 tap 元数据仓库，不是缓存，不能删）
@@ -228,7 +258,7 @@ public struct DeveloperCachesModule: CleanerModule {
         ]
         for cachePath in cachePaths {
             guard scanner.directoryExists(at: cachePath) else { continue }
-            let size = scanner.directorySize(at: cachePath)
+            let size = try await context.directoryMeasurement(at: cachePath).allocatedBytes
             guard size > 0 else { continue }
             let name = (cachePath as NSString).lastPathComponent
             items.append(CleanableItem(
@@ -239,7 +269,7 @@ public struct DeveloperCachesModule: CleanerModule {
         }
 
         // 旧版本：扫描 Cellar 中非最新的版本目录
-        for cellarPath in ["/usr/local/Cellar", "/opt/homebrew/Cellar"] {
+        for cellarPath in homebrewCellarPaths {
             guard scanner.directoryExists(at: cellarPath) else { continue }
             let formulaDirs = scanner.subdirectories(at: cellarPath)
             for formulaDir in formulaDirs {
@@ -253,9 +283,8 @@ public struct DeveloperCachesModule: CleanerModule {
                 guard versions.count >= 2 else { continue }
                 // 保留语义最新版本（排序后最后一个），标记其余为旧版本
                 let oldVersions = versions.dropLast()
-                let sizes = scanner.directorySizesBatch(paths: Array(oldVersions))
                 for oldDir in oldVersions {
-                    let size = sizes[oldDir] ?? 0
+                    let size = try await context.directoryMeasurement(at: oldDir).allocatedBytes
                     guard size > 0 else { continue }
                     let formula = (formulaDir as NSString).lastPathComponent
                     let version = (oldDir as NSString).lastPathComponent
@@ -275,7 +304,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
     // MARK: - Cargo (Rust)
 
-    private func scanCargo() -> [CleanableItem] {
+    private func scanCargo(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
         let cargoPath = "\(home)/.cargo"
         guard scanner.directoryExists(at: cargoPath) else { return [] }
@@ -288,7 +317,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
         for (path, name) in cacheDirs {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 0 else { continue }
             items.append(CleanableItem(
                 path: path, displayName: name, size: size,
@@ -302,7 +331,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
     // MARK: - Go
 
-    private func scanGo() -> [CleanableItem] {
+    private func scanGo(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
 
         // GOPATH/pkg/mod/cache 是 go get 下载缓存
@@ -314,7 +343,7 @@ public struct DeveloperCachesModule: CleanerModule {
         // 只取最具体的存在路径，避免重复计算
         for path in goModCachePaths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 0 else { continue }
             let name = path.hasSuffix("cache") ? "Go 模块下载缓存" : "Go 模块缓存"
             items.append(CleanableItem(
@@ -328,7 +357,7 @@ public struct DeveloperCachesModule: CleanerModule {
         // Go build cache
         let goCachePath = "\(home)/Library/Caches/go-build"
         if scanner.directoryExists(at: goCachePath) {
-            let size = scanner.directorySize(at: goCachePath)
+            let size = try await context.directoryMeasurement(at: goCachePath).allocatedBytes
             if size > 0 {
                 items.append(CleanableItem(
                     path: goCachePath, displayName: "Go 构建缓存", size: size,
@@ -343,7 +372,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
     // MARK: - pip (Python)
 
-    private func scanPip() -> [CleanableItem] {
+    private func scanPip(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
 
         let pipPaths = [
@@ -353,7 +382,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
         for (path, name) in pipPaths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 0 else { continue }
             items.append(CleanableItem(
                 path: path, displayName: name, size: size,
@@ -367,7 +396,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
     // MARK: - SwiftPM
 
-    private func scanSwiftPM() -> [CleanableItem] {
+    private func scanSwiftPM(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
 
         let spmPaths = [
@@ -377,7 +406,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
         for (path, name) in spmPaths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 0 else { continue }
             items.append(CleanableItem(
                 path: path, displayName: name, size: size,

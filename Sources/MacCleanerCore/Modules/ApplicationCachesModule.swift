@@ -6,12 +6,20 @@ public struct ApplicationCachesModule: CleanerModule {
     public let description = "~/Library/Caches 应用缓存"
 
     private let scanner = DiskScanner()
-    private let home = DiskScanner.homeDirectory
+    private let home: String
     private let minDisplaySize: Int64 = 50 * 1024 * 1024
     private let identityProvider: any FileIdentityProviding
 
-    public init(identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()) {
+    public init(
+        homeDirectory: URL? = nil,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+    ) {
+        self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.identityProvider = identityProvider
+    }
+
+    public var directorySizeRoots: [String] {
+        ["\(home)/Library/Caches"]
     }
 
     public func isAvailable() -> Bool {
@@ -28,11 +36,9 @@ public struct ApplicationCachesModule: CleanerModule {
             let dirs = scanner.subdirectories(at: cachesPath)
                 .filter { !($0 as NSString).lastPathComponent.hasPrefix("com.apple.") }
 
-            let sizes = scanner.directorySizesBatch(paths: dirs)
-
             var items: [CleanableItem] = []
             for dir in dirs {
-                let size = sizes[dir] ?? 0
+                let size = try await context.directoryMeasurement(at: dir).allocatedBytes
                 guard size >= minDisplaySize else { continue }
 
                 let name = (dir as NSString).lastPathComponent

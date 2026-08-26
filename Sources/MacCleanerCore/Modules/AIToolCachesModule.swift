@@ -6,7 +6,7 @@ public struct AIToolCachesModule: CleanerModule {
     public let description = "AI 编程助手和智能工具的本地缓存"
 
     private let scanner = DiskScanner()
-    private let home = DiskScanner.homeDirectory
+    private let home: String
 
     private struct AITool {
         let name: String
@@ -138,8 +138,16 @@ public struct AIToolCachesModule: CleanerModule {
 
     private let identityProvider: any FileIdentityProviding
 
-    public init(identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()) {
+    public init(
+        homeDirectory: URL? = nil,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+    ) {
+        self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.identityProvider = identityProvider
+    }
+
+    public var directorySizeRoots: [String] {
+        Self.homeRoots(home: home)
     }
 
     public func isAvailable() -> Bool {
@@ -160,13 +168,23 @@ public struct AIToolCachesModule: CleanerModule {
             for tool in tools {
                 // 纯缓存路径：safe, recommended
                 for path in tool.cachePaths {
-                    if let item = makeItem(tool: tool, path: path, isDataPath: false) {
+                    if let item = try await makeItem(
+                        tool: tool,
+                        path: path,
+                        isDataPath: false,
+                        context: context
+                    ) {
                         items.append(item)
                     }
                 }
                 // 含用户数据路径：moderate, not recommended
                 for path in tool.dataPaths {
-                    if let item = makeItem(tool: tool, path: path, isDataPath: true) {
+                    if let item = try await makeItem(
+                        tool: tool,
+                        path: path,
+                        isDataPath: true,
+                        context: context
+                    ) {
                         items.append(item)
                     }
                 }
@@ -180,9 +198,14 @@ public struct AIToolCachesModule: CleanerModule {
         }
     }
 
-    private func makeItem(tool: AITool, path: String, isDataPath: Bool) -> CleanableItem? {
+    private func makeItem(
+        tool: AITool,
+        path: String,
+        isDataPath: Bool,
+        context: ScanContext
+    ) async throws -> CleanableItem? {
         guard scanner.directoryExists(at: path) else { return nil }
-        let size = scanner.directorySize(at: path)
+        let size = try await context.directoryMeasurement(at: path).allocatedBytes
         guard size > 0 else { return nil }
 
         let dirName = (path as NSString).lastPathComponent

@@ -6,14 +6,25 @@ public struct IOSSimulatorsModule: CleanerModule {
     public let description = "模拟器设备实例和运行时镜像"
 
     private let shell: ShellExecutor
+    private let home: String
     private let identityProvider: any FileIdentityProviding
 
     public init(
+        homeDirectory: URL? = nil,
         shell: ShellExecutor = ProcessRunner(),
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
     ) {
+        self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.shell = shell
         self.identityProvider = identityProvider
+    }
+
+    public var directorySizeRoots: [String] {
+        [
+            "\(home)/Library/Developer/CoreSimulator/Devices",
+            "/Library/Developer/CoreSimulator/Volumes",
+            "/Library/Developer/CoreSimulator/Profiles/Runtimes",
+        ]
     }
 
     public func isAvailable() -> Bool {
@@ -25,11 +36,11 @@ public struct IOSSimulatorsModule: CleanerModule {
         var items: [CleanableItem] = []
 
         // 1. 扫描设备实例（按 runtime 分组）
-        let deviceItems = try await scanDevices()
+        let deviceItems = try await scanDevices(context: context)
         items.append(contentsOf: deviceItems)
 
         // 2. 扫描 runtime 镜像（真正占大空间的）
-        let runtimeItems = try await scanRuntimes()
+        let runtimeItems = try await scanRuntimes(context: context)
         items.append(contentsOf: runtimeItems)
 
         return ScanResult(
@@ -41,7 +52,7 @@ public struct IOSSimulatorsModule: CleanerModule {
 
     // MARK: - 扫描设备实例
 
-    private func scanDevices() async throws -> [CleanableItem] {
+    private func scanDevices(context: ScanContext) async throws -> [CleanableItem] {
         let output = try await shell.run("xcrun", arguments: ["simctl", "list", "devices", "-j"])
         guard output.isSuccess,
               let data = output.stdout.data(using: .utf8),
@@ -77,7 +88,7 @@ public struct IOSSimulatorsModule: CleanerModule {
                 if let s = device["dataPathSize"] as? Int64 {
                     totalSize += s
                 } else if let dp = device["dataPath"] as? String {
-                    totalSize += DiskScanner().directorySize(at: dp)
+                    totalSize += try await context.directoryMeasurement(at: dp).allocatedBytes
                 }
             }
 
@@ -102,7 +113,7 @@ public struct IOSSimulatorsModule: CleanerModule {
 
     // MARK: - 扫描 Runtime 镜像
 
-    private func scanRuntimes() async throws -> [CleanableItem] {
+    private func scanRuntimes(context: ScanContext) async throws -> [CleanableItem] {
         // Xcode 15+ 支持 simctl runtime list
         let output = try await shell.run("xcrun", arguments: ["simctl", "runtime", "list", "-j"])
         guard output.isSuccess,
@@ -136,7 +147,7 @@ public struct IOSSimulatorsModule: CleanerModule {
             } else {
                 // 从 runtimeBundlePath 或 cryptexDiskImage 计算
                 if let bundlePath = rt["runtimeBundlePath"] as? String {
-                    sizeBytes = DiskScanner().directorySize(at: bundlePath)
+                    sizeBytes = try await context.directoryMeasurement(at: bundlePath).allocatedBytes
                 } else {
                     continue
                 }

@@ -102,12 +102,41 @@ struct ModuleSemanticTests {
 
     // MARK: - AI Tool Caches
 
+    @Test("AI 工具缓存尺寸来自共享遍历快照")
+    func aiToolSizeUsesTraversalSnapshot() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            ".codex/cache/tiny.bin": "tiny",
+        ])
+        defer { home.remove() }
+
+        let cachePath = home.path(".codex/cache")
+        let snapshotSize: Int64 = 234_567_890
+        let module = AIToolCachesModule(homeDirectory: home.url)
+        let fallback = ModuleDirectoryFallbackRecorder()
+        let store = TraversalSnapshotStore(
+            roots: module.directorySizeRoots,
+            builder: ModuleSnapshotBuilder(snapshots: [
+                cachePath: [cachePath: moduleMeasurement(snapshotSize)],
+            ]),
+            fallback: fallback
+        )
+
+        let result = try await module.scan(context: ScanContext(traversalStore: store))
+
+        #expect(module.directorySizeRoots.contains(cachePath))
+        #expect(!module.directorySizeRoots.contains(home.url.path))
+        #expect(result.items.first { $0.path == cachePath }?.size == snapshotSize)
+        #expect(await fallback.requestedPaths.isEmpty)
+    }
+
     @Test("AI tool cache items use exact directory paths for deletion")
     func aiToolPathAlignment() async throws {
-        // AI tool module uses Deleter which deletes by item.path
-        // Verify scan produces paths that are real directories
-        let module = AIToolCachesModule()
-        let result = try await module.scan(context: ScanContext())
+        let home = try TemporaryHome.fixture(files: [
+            ".codex/cache/fixture.bin": "fixture",
+        ])
+        defer { home.remove() }
+        let module = AIToolCachesModule(homeDirectory: home.url)
+        let result = try await module.scan(context: moduleScanContext(for: module))
 
         for item in result.items {
             // Every scanned item path should be an existing directory
@@ -120,12 +149,17 @@ struct ModuleSemanticTests {
 
     @Test("AI tool cache paths are narrowed to cache subdirectories")
     func aiToolNarrowedPaths() async throws {
-        let module = AIToolCachesModule()
-        let result = try await module.scan(context: ScanContext())
+        let homeFixture = try TemporaryHome.fixture(files: [
+            ".codex/cache/fixture.bin": "fixture",
+            ".gemini/cache/fixture.bin": "fixture",
+        ])
+        defer { homeFixture.remove() }
+        let module = AIToolCachesModule(homeDirectory: homeFixture.url)
+        let result = try await module.scan(context: moduleScanContext(for: module))
 
         // None of the paths should be a bare home directory tool folder
         // like ~/.codex or ~/.gemini (those contain config)
-        let home = DiskScanner.homeDirectory
+        let home = homeFixture.url.path
         let dangerousPaths = [
             "\(home)/.codex",
             "\(home)/.gemini",
@@ -145,17 +179,24 @@ struct ModuleSemanticTests {
 
     @Test("All file-based modules produce paths that Deleter can act on")
     func fileBasedModulesProduceValidPaths() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            ".npm/fixture.bin": "fixture",
+            "Library/Developer/Xcode/DerivedData/Fixture/fixture.bin": "fixture",
+            ".codex/cache/fixture.bin": "fixture",
+            "Library/Caches/com.example.fixture/fixture.bin": "fixture",
+        ])
+        defer { home.remove() }
         // Modules that use Deleter (not shell commands) should produce file paths
         let fileBasedModules: [any CleanerModule] = [
-            DeveloperCachesModule(),
-            XcodeModule(),
-            AIToolCachesModule(),
-            ApplicationCachesModule(),
+            DeveloperCachesModule(homeDirectory: home.url, homebrewCellarPaths: []),
+            XcodeModule(homeDirectory: home.url),
+            AIToolCachesModule(homeDirectory: home.url),
+            ApplicationCachesModule(homeDirectory: home.url),
         ]
 
         for module in fileBasedModules {
             guard module.isAvailable() else { continue }
-            let result = try await module.scan(context: ScanContext())
+            let result = try await module.scan(context: moduleScanContext(for: module))
             for item in result.items {
                 // Path should start with / (absolute)
                 #expect(
@@ -167,8 +208,7 @@ struct ModuleSemanticTests {
     }
 
     /// 支持注入扫描根/主目录的模块，用 TemporaryHome fixture 验证，
-    /// 不再扫描真实用户主目录。DeveloperCaches/Xcode/AIToolCaches/
-    /// ApplicationCaches/AndroidSDK 目前不支持注入 home，不在此列。
+    /// 不扫描真实用户主目录。
     private func fixtureBackedModules(home: TemporaryHome) -> [any CleanerModule] {
         [
             SystemLogsModule(homeDirectory: home.url),
@@ -196,7 +236,7 @@ struct ModuleSemanticTests {
 
         for module in fixtureBackedModules(home: home) {
             guard module.isAvailable() else { continue }
-            let result = try await module.scan(context: ScanContext())
+            let result = try await module.scan(context: moduleScanContext(for: module))
             #expect(!result.items.isEmpty, "\(module.displayName): fixture 应产生候选")
             for item in result.items {
                 var isDir: ObjCBool = false
@@ -218,7 +258,7 @@ struct ModuleSemanticTests {
 
         for module in fixtureBackedModules(home: home) {
             guard module.isAvailable() else { continue }
-            let result = try await module.scan(context: ScanContext())
+            let result = try await module.scan(context: moduleScanContext(for: module))
             guard !result.items.isEmpty else { continue }
 
             let firstItem = result.items[0]
@@ -289,4 +329,41 @@ struct ModuleSemanticTests {
         #expect(first.items.map(\.path) == second.items.map(\.path))
         #expect(first.items.map(\.path) == ["\(root)/x.bin", "\(root)/y.bin", "\(root)/z.bin"])
     }
+}
+
+actor ModuleSnapshotBuilder: TraversalSnapshotBuilding {
+    private let snapshots: [String: [String: DirectorySizeMeasurement]]
+    private(set) var builtRoots: [String] = []
+
+    init(snapshots: [String: [String: DirectorySizeMeasurement]]) {
+        self.snapshots = snapshots
+    }
+
+    func build(root: String) async throws -> TraversalSnapshot {
+        builtRoots.append(root)
+        let measurements = snapshots[root] ?? [:]
+        return TraversalSnapshot(
+            root: root,
+            directories: measurements,
+            identities: [:],
+            visitedEntryCount: measurements.count
+        )
+    }
+}
+
+actor ModuleDirectoryFallbackRecorder: DirectorySizeMeasuring {
+    private(set) var requestedPaths: [String] = []
+
+    func directorySizeAsync(at path: String) async -> Int64 {
+        requestedPaths.append(path)
+        return 0
+    }
+}
+
+func moduleMeasurement(_ size: Int64) -> DirectorySizeMeasurement {
+    DirectorySizeMeasurement(allocatedBytes: size, entryCount: 1, completed: true)
+}
+
+func moduleScanContext(for module: any CleanerModule) -> ScanContext {
+    ScanContext(traversalStore: TraversalSnapshotStore(roots: module.directorySizeRoots))
 }

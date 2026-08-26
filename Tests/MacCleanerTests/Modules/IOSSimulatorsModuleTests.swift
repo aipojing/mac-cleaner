@@ -42,6 +42,45 @@ struct IOSSimulatorsModuleTests {
         #expect(older?.evidenceTags.contains("device-data") == true)
     }
 
+    @Test("缺少 dataPathSize 时使用共享遍历快照")
+    func missingDeviceSizeUsesTraversalSnapshot() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Developer/CoreSimulator/Devices/AAA-111/data/tiny.bin": "tiny",
+        ])
+        defer { home.remove() }
+
+        let devicesRoot = home.path("Library/Developer/CoreSimulator/Devices")
+        let dataPath = home.path("Library/Developer/CoreSimulator/Devices/AAA-111/data")
+        let snapshotSize: Int64 = 567_890_123
+        let mock = MockShellExecutor()
+        mock.setResponse(for: "xcrun simctl list devices -j", stdout: """
+        {
+          "devices": {
+            "com.apple.CoreSimulator.SimRuntime.iOS-18-5": [
+              {"name": "iPhone 16", "udid": "AAA-111", "dataPath": "\(dataPath)"}
+            ]
+          }
+        }
+        """)
+        registerEmptyRuntimeResponses(mock)
+        let module = IOSSimulatorsModule(homeDirectory: home.url, shell: mock)
+        let fallback = ModuleDirectoryFallbackRecorder()
+        let store = TraversalSnapshotStore(
+            roots: module.directorySizeRoots,
+            builder: ModuleSnapshotBuilder(snapshots: [
+                devicesRoot: [dataPath: moduleMeasurement(snapshotSize)],
+            ]),
+            fallback: fallback
+        )
+
+        let result = try await module.scan(context: ScanContext(traversalStore: store))
+
+        #expect(module.directorySizeRoots.contains(devicesRoot))
+        #expect(!module.directorySizeRoots.contains(home.url.path))
+        #expect(result.items.first { ($0.subcategory ?? "").hasPrefix("devices:") }?.size == snapshotSize)
+        #expect(await fallback.requestedPaths.isEmpty)
+    }
+
     @Test("Device path is real directory, not UDIDs")
     func pathIsNotUDIDs() async throws {
         let mock = MockShellExecutor()

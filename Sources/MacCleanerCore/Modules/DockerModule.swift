@@ -25,6 +25,15 @@ public struct DockerModule: CleanerModule {
         return scanner.directoryExists(at: dockerDataPath)
     }
 
+    public var directorySizeRoots: [String] {
+        [
+            "\(home)/.docker/buildx",
+            "\(home)/Library/Caches/com.docker.docker",
+            "\(home)/Library/Caches/Docker",
+            "\(home)/Library/Containers/com.docker.docker/Data/log",
+        ]
+    }
+
     public func scan(context: ScanContext) async throws -> ScanResult {
         let start = Date()
 
@@ -65,7 +74,7 @@ public struct DockerModule: CleanerModule {
         ]
         for path in buildCachePaths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 0 else { continue }
             let name = (path as NSString).lastPathComponent
             items.append(CleanableItem(
@@ -85,7 +94,7 @@ public struct DockerModule: CleanerModule {
         ]
         for path in cachesPaths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 100_000 else { continue } // 忽略几乎为空的缓存目录
             items.append(CleanableItem(
                 path: path,
@@ -103,7 +112,13 @@ public struct DockerModule: CleanerModule {
         ]
         for path in logPaths {
             guard scanner.directoryExists(at: path) || scanner.fileExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size: Int64
+            if scanner.directoryExists(at: path) {
+                size = try await context.directoryMeasurement(at: path).allocatedBytes
+            } else {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+                size = attrs?[.size] as? Int64 ?? 0
+            }
             guard size > 0 else { continue }
             items.append(CleanableItem(
                 path: path,
