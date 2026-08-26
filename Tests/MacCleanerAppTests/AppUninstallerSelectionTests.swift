@@ -90,7 +90,7 @@ struct AppUninstallerSelectionTests {
         #expect(viewModel.hasScannedResidualTotal(for: app))
     }
 
-    @Test("全选仅选择可验证的残留，并可再次取消全选")
+    @Test("全选和逐项选择都只接受 canBulkSelect 残留")
     func selectAllResidualsOnlySelectsSafeItems() async throws {
         let identity = FileIdentity(device: 1, inode: 2, kind: .regularFile)
         let app = InstalledApp(
@@ -132,14 +132,15 @@ struct AppUninstallerSelectionTests {
         #expect(viewModel.selectedResidualSize == 40)
         #expect(viewModel.areAllSelectableResidualsSelected)
 
-        viewModel.toggleResidual(try #require(
+        let heuristic = try #require(
             viewModel.residuals?.groups.first?.items.first { $0.path == "/tmp/heuristic" }
-        ))
-        #expect(viewModel.selectedResidualPaths.contains("/tmp/heuristic"),
-                "heuristic 项只能由用户逐项确认，不能进入全选")
+        )
+        #expect(!viewModel.canSelect(heuristic))
+        viewModel.toggleResidual(heuristic)
+        #expect(!viewModel.selectedResidualPaths.contains("/tmp/heuristic"))
 
         viewModel.toggleSelectAllResiduals()
-        #expect(viewModel.selectedResidualPaths == ["/tmp/heuristic"])
+        #expect(viewModel.selectedResidualPaths.isEmpty)
         #expect(!viewModel.areAllSelectableResidualsSelected)
     }
 }

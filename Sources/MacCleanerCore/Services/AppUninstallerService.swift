@@ -41,9 +41,9 @@ public actor AppUninstallerService {
         }
     }
 
-    private struct CachedScan {
+    private struct CompletedScan {
+        let id: UUID
         let snapshot: ApplicationScanSnapshot
-        let events: [ApplicationScanEvent]
     }
 
     private struct BuildingScan {
@@ -60,7 +60,10 @@ public actor AppUninstallerService {
     private let configuredApplicationRoots: [String]
     private let identityProvider: any FileIdentityProviding
     private var epoch = UUID()
-    private var cached: CachedScan?
+    /// 仅供当前 service 会话中的 `findResiduals` 做纯内存查询。
+    /// 显式 `scanApplications` 必须重新进入 composite build，让两个底层 store
+    /// 各自用 root / app / vendor signatures 判断是否可复用。
+    private var latest: CompletedScan?
     private var building: BuildingScan?
 
     public init(
@@ -164,12 +167,6 @@ public actor AppUninstallerService {
         onEvent: ApplicationScanEventHandler?
     ) async -> ApplicationScanSnapshot {
         let listenerID = UUID()
-        if let cached {
-            if let onEvent {
-                cached.events.forEach(onEvent)
-            }
-            return cached.snapshot
-        }
 
         let task: Task<ApplicationScanSnapshot, Error>
         let buildID: UUID
@@ -224,6 +221,7 @@ public actor AppUninstallerService {
                     completedAt: Date()
                 )
             }
+            latest = nil
             self.building = BuildingScan(
                 id: id,
                 epoch: currentEpoch,
@@ -257,8 +255,8 @@ public actor AppUninstallerService {
     /// 有完整快照时只做字典查询；无快照时触发一次完整 Applications 扫描。
     /// 不再执行任何逐应用 Preferences/Launch/Group/Crash/vendor 枚举。
     public func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
-        if let cached {
-            return cached.snapshot.residuals.residuals(for: app.catalogKey)
+        if let latest {
+            return latest.snapshot.residuals.residuals(for: app.catalogKey)
         }
         let snapshot = await scanApplications(onEvent: nil)
         return snapshot.residuals.residuals(for: app.catalogKey)
@@ -268,7 +266,7 @@ public actor AppUninstallerService {
         epoch = UUID()
         building?.task.cancel()
         building = nil
-        cached = nil
+        latest = nil
         await catalogStore.refresh()
         await residualSnapshotStore.refresh()
     }
@@ -303,15 +301,14 @@ public actor AppUninstallerService {
             try Task.checkCancellation()
             guard epoch == scanEpoch else { throw CancellationError() }
             let isCurrentBuild = building?.id == buildID
-            let isCommittedBuild = cached?.snapshot.catalog.generation
-                == snapshot.catalog.generation
+            let isCommittedBuild = latest?.id == buildID
             guard isCurrentBuild || isCommittedBuild else {
                 throw CancellationError()
             }
             if isCurrentBuild {
-                cached = CachedScan(
-                    snapshot: snapshot,
-                    events: building?.publishedEvents ?? []
+                latest = CompletedScan(
+                    id: buildID,
+                    snapshot: snapshot
                 )
                 building = nil
             }
@@ -418,7 +415,7 @@ public actor AppUninstallerService {
 
         let residualGuard = makeGuard(for: residualPolicy)
         for item in residualItems {
-            guard item.fileIdentity != nil,
+            guard item.canBulkSelect,
                   let validated = try? residualGuard.validatedTarget(
                       path: item.path,
                       expectedIdentity: item.fileIdentity
@@ -446,7 +443,9 @@ public actor AppUninstallerService {
             failures: failures,
             bytesMovedToTrash: bytesMovedToTrash
         )
-        await refreshApplications()
+        if report.appRemoved || report.residualsRemoved > 0 {
+            await refreshApplications()
+        }
         return report
     }
 

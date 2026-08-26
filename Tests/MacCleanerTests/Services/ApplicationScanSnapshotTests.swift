@@ -116,18 +116,91 @@ struct ApplicationScanSnapshotTests {
         }
     }
 
-    @Test("一次卸载尝试完成后失效 composite 与两个底层 store")
-    func uninstallCompletionInvalidatesSnapshot() async throws {
+    @Test("完全失败的卸载不失效 composite 与两个底层 store")
+    func failedUninstallKeepsSnapshot() async throws {
         try await withApplicationScanFixture(applicationCount: 1) { fixture in
             let first = await fixture.service.scanApplications(onEvent: nil)
             let app = try #require(first.catalog.applications.first)
 
-            _ = await fixture.service.uninstall(
+            let report = await fixture.service.uninstall(
                 app: app.withFileIdentity(nil),
                 residualItems: []
             )
             let second = await fixture.service.scanApplications(onEvent: nil)
 
+            #expect(!report.appRemoved)
+            #expect(report.residualsRemoved == 0)
+            #expect(first.catalog.generation == second.catalog.generation)
+            #expect(fixture.sizeProvider.callCount == 1)
+            #expect(fixture.residualBuildCounter.value == 1)
+        }
+    }
+
+    @Test("应用目录变化后下一次显式扫描重建 composite")
+    func applicationRootChangeRebuildsComposite() async throws {
+        try await withApplicationScanFixture(applicationCount: 1) { fixture in
+            let first = await fixture.service.scanApplications(onEvent: nil)
+
+            try createApplicationScanFixtureApp(
+                name: "Added-Later",
+                bundleID: "com.example.added-later",
+                root: fixture.applicationsRoot
+            )
+            let second = await fixture.service.scanApplications(onEvent: nil)
+
+            #expect(first.catalog.applications.count == 1)
+            #expect(second.catalog.applications.count == 2)
+            #expect(first.catalog.generation != second.catalog.generation)
+            #expect(fixture.sizeProvider.callCount == 3)
+            #expect(fixture.residualBuildCounter.value == 2)
+        }
+    }
+
+    @Test("实际卸载应用后失效 composite 与两个底层 store")
+    func successfulUninstallInvalidatesSnapshot() async throws {
+        try await withApplicationScanFixture(applicationCount: 1) { fixture in
+            let first = await fixture.service.scanApplications(onEvent: nil)
+            let app = try #require(first.catalog.applications.first)
+
+            let report = await fixture.service.uninstall(app: app, residualItems: [])
+            let second = await fixture.service.scanApplications(onEvent: nil)
+
+            #expect(report.appRemoved)
+            #expect(first.catalog.generation != second.catalog.generation)
+            #expect(second.catalog.applications.isEmpty)
+            #expect(fixture.sizeProvider.callCount == 1)
+            #expect(fixture.residualBuildCounter.value == 2)
+        }
+    }
+
+    @Test("仅删除残留的部分成功也失效 composite 与两个底层 store")
+    func residualOnlyMutationInvalidatesSnapshot() async throws {
+        try await withApplicationScanFixture(applicationCount: 1) { fixture in
+            let first = await fixture.service.scanApplications(onEvent: nil)
+            let app = try #require(first.catalog.applications.first)
+            let caches = fixture.homeRoot
+                .appendingPathComponent("Library/Caches", isDirectory: true)
+            try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+            let residualURL = caches.appendingPathComponent("com.example.partial")
+            try Data(repeating: 0x1, count: 16).write(to: residualURL)
+            let residual = ResidualItem(
+                path: residualURL.path,
+                name: residualURL.lastPathComponent,
+                size: 16,
+                fileIdentity: try POSIXFileIdentityProvider().identity(at: residualURL.path),
+                ownership: .exclusive,
+                associatedApplicationKeys: [app.catalogKey],
+                evidence: []
+            )
+
+            let report = await fixture.service.uninstall(
+                app: app.withFileIdentity(nil),
+                residualItems: [residual]
+            )
+            let second = await fixture.service.scanApplications(onEvent: nil)
+
+            #expect(!report.appRemoved)
+            #expect(report.residualsRemoved == 1)
             #expect(first.catalog.generation != second.catalog.generation)
             #expect(fixture.sizeProvider.callCount == 2)
             #expect(fixture.residualBuildCounter.value == 2)
@@ -373,6 +446,8 @@ private func waitForApplicationScanCompletion(
 
 private struct ApplicationScanFixture: Sendable {
     let service: AppUninstallerService
+    let applicationsRoot: URL
+    let homeRoot: URL
     let sizeProvider: CountingApplicationScanSizeProvider
     let fileSystem: ApplicationScanResidualFileSystem
     let residualBuildCounter: ApplicationScanBuildCounter
@@ -434,6 +509,8 @@ private func withApplicationScanFixture(
 
     try await operation(ApplicationScanFixture(
         service: service,
+        applicationsRoot: applications,
+        homeRoot: home,
         sizeProvider: sizeProvider,
         fileSystem: fileSystem,
         residualBuildCounter: buildCounter,

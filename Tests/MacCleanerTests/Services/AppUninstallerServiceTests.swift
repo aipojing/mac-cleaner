@@ -141,6 +141,47 @@ struct AppUninstallerServiceTests {
         #expect(report.residualsRemoved == 0)
         #expect(FileManager.default.fileExists(atPath: residualPath))
     }
+
+    @Test("非 exclusive 残留即使身份匹配也不进入废纸篓")
+    func nonExclusiveResidualRefused() async throws {
+        let temporary = URL(fileURLWithPath: makeTempDir(), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let home = temporary.appendingPathComponent("Home", isDirectory: true)
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let caches = home.appendingPathComponent("Library/Caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let residualURL = caches.appendingPathComponent("com.example.shared")
+        try Data(repeating: 0x1, count: 32).write(to: residualURL)
+        let identity = try POSIXFileIdentityProvider().identity(at: residualURL.path)
+        let residual = ResidualItem(
+            path: residualURL.path,
+            name: residualURL.lastPathComponent,
+            size: 32,
+            fileIdentity: identity,
+            ownership: .heuristic,
+            associatedApplicationKeys: [],
+            evidence: []
+        )
+        let app = InstalledApp(
+            name: "Missing",
+            bundleID: "com.example.missing",
+            version: "1.0",
+            path: applications.appendingPathComponent("Missing.app").path,
+            bundleSize: 1,
+            fileIdentity: nil
+        )
+        let service = makeDeletionTestService(
+            applicationsRoot: applications.path,
+            home: home.path
+        )
+
+        let report = await service.uninstall(app: app, residualItems: [residual])
+
+        #expect(report.residualsRemoved == 0)
+        #expect(report.failures == 2)
+        #expect(FileManager.default.fileExists(atPath: residualURL.path))
+    }
 }
 
 private func makeDeletionTestService(

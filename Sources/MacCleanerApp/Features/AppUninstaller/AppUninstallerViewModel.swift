@@ -2,12 +2,61 @@ import AppKit
 import Foundation
 import MacCleanerCore
 
-private final class WeakAppUninstallerViewModel: @unchecked Sendable {
-    weak var value: AppUninstallerViewModel?
+/// 仅保存关联文件的展示总计；删除前的具体文件清单始终重新扫描并校验身份。
+private final class AppUninstallerResidualTotalStore {
+    private struct Entry: Codable {
+        let path: String
+        let bundleSize: Int64
+        let residualSize: Int64
+        let savedAt: Date
+    }
 
-    @MainActor
-    init(_ value: AppUninstallerViewModel) {
-        self.value = value
+    private let defaults: UserDefaults
+    private let key = "appUninstaller.residualTotals.v1"
+    private let validity: TimeInterval = 24 * 60 * 60
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+    }
+
+    func cachedResidualTotal(for app: InstalledApp, now: Date = .now) -> Int64? {
+        guard let entry = entries()[cacheKey(for: app)],
+              entry.path == app.path,
+              entry.bundleSize == app.bundleSize,
+              now.timeIntervalSince(entry.savedAt) < validity
+        else { return nil }
+        return entry.residualSize
+    }
+
+    func save(residualTotal: Int64, for app: InstalledApp, now: Date = .now) {
+        var savedEntries = entries()
+        savedEntries[cacheKey(for: app)] = Entry(
+            path: app.path,
+            bundleSize: app.bundleSize,
+            residualSize: residualTotal,
+            savedAt: now
+        )
+        persist(savedEntries)
+    }
+
+    func removeAll() {
+        defaults.removeObject(forKey: key)
+    }
+
+    private func cacheKey(for app: InstalledApp) -> String {
+        "\(app.bundleID)|\(app.path)"
+    }
+
+    private func entries() -> [String: Entry] {
+        guard let data = defaults.data(forKey: key),
+              let savedEntries = try? JSONDecoder().decode([String: Entry].self, from: data)
+        else { return [:] }
+        return savedEntries
+    }
+
+    private func persist(_ entries: [String: Entry]) {
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        defaults.set(data, forKey: key)
     }
 }
 
@@ -26,8 +75,8 @@ final class AppUninstallerViewModel {
     var apps: [InstalledApp] = []
     var selectedApp: InstalledApp?
     var residuals: AppResidualFiles?
-    private var residualTotalsByApplicationKey: [ApplicationCatalogKey: Int64] = [:]
-    private var residualCacheByApplicationKey: [ApplicationCatalogKey: AppResidualFiles] = [:]
+    private var residualTotalsByAppID: [UUID: Int64] = [:]
+    private var residualCacheByAppID: [UUID: AppResidualFiles] = [:]
     var selectedResidualPaths: Set<String> = []
     var searchText = ""
     var report: UninstallReport?
@@ -35,15 +84,17 @@ final class AppUninstallerViewModel {
     private(set) var residualPrefetchTotal = 0
 
     private let service: any AppUninstalling
+    private let residualTotalStore: AppUninstallerResidualTotalStore
     private var loadAppsTask: Task<Void, Never>?
     private var residualsTask: Task<Void, Never>?
-    private var residualScanTasksByApplicationKey: [
-        ApplicationCatalogKey: Task<AppResidualFiles, Never>
-    ] = [:]
-    private var scanGeneration = UUID()
+    private var residualPrefetchTask: Task<Void, Never>?
+    private var residualScanTasksByAppID: [UUID: Task<AppResidualFiles, Never>] = [:]
+    private var residualPrefetchGeneration = UUID()
+    private let residualPrefetchConcurrency = 2
 
     init(service: any AppUninstalling = AppUninstallerService()) {
         self.service = service
+        self.residualTotalStore = AppUninstallerResidualTotalStore()
     }
 
     var filteredApps: [InstalledApp] {
@@ -60,78 +111,40 @@ final class AppUninstallerViewModel {
 
     func loadApps() {
         guard loadAppsTask == nil else { return }
-        residualsTask?.cancel()
-        residualsTask = nil
-        residualScanTasksByApplicationKey.values.forEach { $0.cancel() }
-        residualScanTasksByApplicationKey = [:]
-        residualTotalsByApplicationKey = [:]
-        residualCacheByApplicationKey = [:]
-        apps = []
-        residualPrefetchCompleted = 0
-        residualPrefetchTotal = 0
+        stopBackgroundResidualPrefetch()
+        residualTotalsByAppID = [:]
+        residualCacheByAppID = [:]
         phase = .loadingApps
-
-        let generation = UUID()
-        scanGeneration = generation
-        let service = self.service
-        let weakViewModel = WeakAppUninstallerViewModel(self)
         loadAppsTask = Task {
-            let snapshot = await service.scanApplications { event in
-                Task { @MainActor in
-                    weakViewModel.value?.applyScanEvent(event, generation: generation)
+            let result = await service.scanApplications()
+            guard !Task.isCancelled else { return }
+            apps = result
+            phase = .ready
+            loadAppsTask = nil
+            for app in result {
+                if let cachedTotal = residualTotalStore.cachedResidualTotal(for: app) {
+                    residualTotalsByAppID[app.id] = cachedTotal
                 }
             }
-            guard let self = weakViewModel.value,
-                  !Task.isCancelled,
-                  self.scanGeneration == generation else { return }
-            self.apply(snapshot: snapshot)
-            self.phase = .ready
-            self.loadAppsTask = nil
+            startBackgroundResidualPrefetch(for: result.filter {
+                residualTotalsByAppID[$0.id] == nil
+            })
         }
     }
 
-    private func applyScanEvent(_ event: ApplicationScanEvent, generation: UUID) {
-        guard scanGeneration == generation else { return }
-        switch event {
-        case .discovered(let app):
-            guard !apps.contains(where: { $0.catalogKey == app.catalogKey }) else { return }
-            apps.append(app)
-        case .appSizeUpdated:
-            // Catalog snapshot 会在完成时提交最终不可变 InstalledApp；这里只保留
-            // 事件语义，不用占位对象覆盖身份和其他 bundle 元数据。
-            break
-        case .associationProgress(let completed, let total):
-            residualPrefetchCompleted = min(max(0, completed), max(0, total))
-            residualPrefetchTotal = max(0, total)
-        }
-    }
-
-    private func apply(snapshot: ApplicationScanSnapshot) {
-        apps = snapshot.catalog.applications
-        residualCacheByApplicationKey = snapshot.residuals.residualsByApplicationKey
-        residualTotalsByApplicationKey = Dictionary(uniqueKeysWithValues: apps.map { app in
-            let files = snapshot.residuals.residuals(for: app.catalogKey)
-            return (app.catalogKey, files.totalSize)
-        })
-        residualPrefetchTotal = apps.count
-        residualPrefetchCompleted = apps.count
-    }
-
-    /// 兼容 View 生命周期命名：取消当前页面 waiter，不会取消 service 内其他
-    /// caller 共享的 composite build。
+    /// 仅在卸载器页面可见时补全各应用的关联文件总计。
+    /// 最多两个应用同时扫描；底层 service 的 `findResiduals` 只查询完整快照。
     func stopBackgroundResidualPrefetch() {
-        scanGeneration = UUID()
-        loadAppsTask?.cancel()
-        loadAppsTask = nil
-        residualsTask?.cancel()
-        residualsTask = nil
-        residualScanTasksByApplicationKey.values.forEach { $0.cancel() }
-        residualScanTasksByApplicationKey = [:]
+        residualPrefetchGeneration = UUID()
+        residualPrefetchTask?.cancel()
+        residualPrefetchTask = nil
+        residualPrefetchCompleted = 0
+        residualPrefetchTotal = 0
     }
 
     func selectApp(_ app: InstalledApp) {
         beginSelection(app)
-        if let cached = residualCacheByApplicationKey[app.catalogKey] {
+        if let cached = residualCacheByAppID[app.id] {
             applyResiduals(cached, for: app)
             return
         }
@@ -140,7 +153,7 @@ final class AppUninstallerViewModel {
 
     func selectAppForTesting(_ app: InstalledApp) async {
         beginSelection(app)
-        if let cached = residualCacheByApplicationKey[app.catalogKey] {
+        if let cached = residualCacheByAppID[app.id] {
             applyResiduals(cached, for: app)
             return
         }
@@ -171,24 +184,86 @@ final class AppUninstallerViewModel {
     }
 
     private func cachedResiduals(for app: InstalledApp) async -> AppResidualFiles {
-        if let cached = residualCacheByApplicationKey[app.catalogKey] { return cached }
+        if let cached = residualCacheByAppID[app.id] { return cached }
 
         let scanTask: Task<AppResidualFiles, Never>
-        if let inFlight = residualScanTasksByApplicationKey[app.catalogKey] {
+        if let inFlight = residualScanTasksByAppID[app.id] {
             scanTask = inFlight
         } else {
             let service = service
             scanTask = Task.detached(priority: .utility) {
                 await service.findResiduals(for: app)
             }
-            residualScanTasksByApplicationKey[app.catalogKey] = scanTask
+            residualScanTasksByAppID[app.id] = scanTask
         }
 
         let result = await scanTask.value
-        residualScanTasksByApplicationKey.removeValue(forKey: app.catalogKey)
-        residualCacheByApplicationKey[app.catalogKey] = result
-        residualTotalsByApplicationKey[app.catalogKey] = result.totalSize
+        residualScanTasksByAppID.removeValue(forKey: app.id)
+        residualCacheByAppID[app.id] = result
+        residualTotalsByAppID[app.id] = result.totalSize
+        residualTotalStore.save(residualTotal: result.totalSize, for: app)
         return result
+    }
+
+    private func startBackgroundResidualPrefetch(for apps: [InstalledApp]) {
+        guard !apps.isEmpty else { return }
+
+        let generation = UUID()
+        residualPrefetchGeneration = generation
+        residualPrefetchCompleted = 0
+        residualPrefetchTotal = apps.count
+        residualPrefetchTask = Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            await self.runBackgroundResidualPrefetch(apps, generation: generation)
+        }
+    }
+
+    private func runBackgroundResidualPrefetch(
+        _ apps: [InstalledApp], generation: UUID
+    ) async {
+        await withTaskGroup(of: Void.self) { group in
+            var pendingApps = ArraySlice(apps)
+
+            func scheduleNextApp() {
+                guard let app = pendingApps.popFirst() else { return }
+                group.addTask { [weak self] in
+                    guard let self else { return }
+                    await self.prefetchResidualTotal(for: app, generation: generation)
+                }
+            }
+
+            for _ in 0..<min(residualPrefetchConcurrency, pendingApps.count) {
+                scheduleNextApp()
+            }
+
+            while await group.next() != nil {
+                guard !Task.isCancelled,
+                      residualPrefetchGeneration == generation
+                else {
+                    group.cancelAll()
+                    break
+                }
+                scheduleNextApp()
+            }
+        }
+
+        guard !Task.isCancelled,
+              residualPrefetchGeneration == generation
+        else { return }
+        residualPrefetchTask = nil
+    }
+
+    private func prefetchResidualTotal(for app: InstalledApp, generation: UUID) async {
+        guard !Task.isCancelled,
+              residualPrefetchGeneration == generation
+        else { return }
+
+        _ = await cachedResiduals(for: app)
+
+        guard !Task.isCancelled,
+              residualPrefetchGeneration == generation
+        else { return }
+        residualPrefetchCompleted += 1
     }
 
     func selectAppFromURL(_ url: URL) {
@@ -200,8 +275,7 @@ final class AppUninstallerViewModel {
     }
 
     func toggleResidual(_ item: ResidualItem) {
-        // 非 exclusive 条目可由用户逐项明确确认；只有身份缺失时完全拒绝。
-        guard item.fileIdentity != nil else { return }
+        guard item.canBulkSelect else { return }
         if selectedResidualPaths.contains(item.path) {
             selectedResidualPaths.remove(item.path)
         } else {
@@ -210,7 +284,7 @@ final class AppUninstallerViewModel {
     }
 
     func canSelect(_ item: ResidualItem) -> Bool {
-        item.fileIdentity != nil
+        item.canBulkSelect
     }
 
     func isResidualSelected(_ item: ResidualItem) -> Bool {
@@ -255,11 +329,11 @@ final class AppUninstallerViewModel {
     }
 
     func displaySize(for app: InstalledApp) -> Int64 {
-        app.bundleSize + (residualTotalsByApplicationKey[app.catalogKey] ?? 0)
+        app.bundleSize + (residualTotalsByAppID[app.id] ?? 0)
     }
 
     func hasScannedResidualTotal(for app: InstalledApp) -> Bool {
-        residualTotalsByApplicationKey[app.catalogKey] != nil
+        residualTotalsByAppID[app.id] != nil
     }
 
     var selectedResidualSize: Int64 {
@@ -275,17 +349,36 @@ final class AppUninstallerViewModel {
 
         let selected = residuals.groups.flatMap(\.items)
             .filter { selectedResidualPaths.contains($0.path) }
-        let service = self.service
-        Task {
+        let service = service
+        Task { [weak self] in
             let result = await service.uninstall(app: app, residualItems: selected)
-            report = result
-            apps.removeAll { $0.catalogKey == app.catalogKey }
-            residualTotalsByApplicationKey.removeValue(forKey: app.catalogKey)
-            residualCacheByApplicationKey.removeValue(forKey: app.catalogKey)
-            selectedApp = nil
-            self.residuals = nil
-            phase = .ready
+            guard let self else { return }
+            self.report = result
+            guard result.appRemoved || result.residualsRemoved > 0 else {
+                self.phase = .ready
+                return
+            }
+            self.resetAfterMutation()
+            self.loadApps()
         }
+    }
+
+    private func resetAfterMutation() {
+        stopBackgroundResidualPrefetch()
+        residualsTask?.cancel()
+        residualsTask = nil
+        residualScanTasksByAppID.values.forEach { $0.cancel() }
+        residualScanTasksByAppID = [:]
+        residualTotalsByAppID = [:]
+        residualCacheByAppID = [:]
+        residualTotalStore.removeAll()
+        apps = []
+        selectedApp = nil
+        residuals = nil
+        selectedResidualPaths = []
+        loadAppsTask?.cancel()
+        loadAppsTask = nil
+        phase = .ready
     }
 
     func appIcon(for app: InstalledApp) -> NSImage {

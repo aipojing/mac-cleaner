@@ -12,7 +12,7 @@ struct AppUninstallerView: View {
         VStack(spacing: 0) {
             topBar
             Divider()
-            if viewModel.phase == .loadingApps && viewModel.apps.isEmpty {
+            if viewModel.phase == .loadingApps {
                 loadingState
             } else {
                 HStack(spacing: 0) {
@@ -87,7 +87,7 @@ struct AppUninstallerView: View {
             Divider()
 
             if viewModel.isPrefetchingResidualTotals {
-                Text("正在扫描关联文件 \(viewModel.residualPrefetchCompleted)/\(viewModel.residualPrefetchTotal)")
+                Text("正在后台补全关联文件 \(viewModel.residualPrefetchCompleted)/\(viewModel.residualPrefetchTotal)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
