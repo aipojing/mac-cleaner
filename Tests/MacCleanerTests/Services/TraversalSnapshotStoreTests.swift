@@ -195,6 +195,27 @@ struct TraversalSnapshotStoreTests {
         #expect(await builder.cancellationCount == 1)
     }
 
+    @Test func cancellingAllBuildsCancelsActiveSnapshotTasks() async throws {
+        let root = "/tmp/cancel-all-store-root"
+        let builder = CancellationAwareTraversalSnapshotBuilder(
+            snapshot: snapshot(root: root, paths: [root])
+        )
+        let store = TraversalSnapshotStore(roots: [root], builder: builder)
+        let request = Task {
+            try await store.measurement(at: root)
+        }
+        while await builder.buildCount == 0 {
+            await Task.yield()
+        }
+
+        await store.cancelAll()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await request.value
+        }
+        #expect(await builder.cancellationCount == 1)
+    }
+
     @Test func cancellingOneOfTwoSnapshotWaitersDoesNotCancelSharedBuild() async throws {
         let root = "/tmp/shared-cancellation-root"
         let child = root + "/child"

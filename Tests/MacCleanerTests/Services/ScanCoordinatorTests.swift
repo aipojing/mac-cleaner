@@ -5,12 +5,15 @@ import Foundation
 /// 记录收到的 ScanContext 的测试模块。
 actor ContextRecorder {
     private(set) var metadataIndexIDs: Set<ObjectIdentifier> = []
+    private(set) var traversalStoreIDs: Set<ObjectIdentifier> = []
 
     func record(context: ScanContext) {
         metadataIndexIDs.insert(ObjectIdentifier(context.metadataIndex))
+        traversalStoreIDs.insert(ObjectIdentifier(context.traversalStore))
     }
 
     var uniqueMetadataIndexCount: Int { metadataIndexIDs.count }
+    var uniqueTraversalStoreCount: Int { traversalStoreIDs.count }
 }
 
 struct ContextRecordingModule: CleanerModule {
@@ -125,6 +128,7 @@ struct ScanCoordinatorTests {
         let coordinator = ScanCoordinator(modules: modules, maxConcurrentFileTasks: 2)
         _ = try await coordinator.scan()
         #expect(await recorder.uniqueMetadataIndexCount == 1)
+        #expect(await recorder.uniqueTraversalStoreCount == 1)
     }
 
     @Test("取消后不启动新的文件任务")

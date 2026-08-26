@@ -58,7 +58,10 @@ public struct ScanCoordinator: Sendable {
     public func scan() async throws -> [ScanResult] {
         try Task.checkCancellation()
 
+        let roots = TraversalRootPlanner.minimalRoots(modules.flatMap(\.directorySizeRoots))
+        let traversalStore = TraversalSnapshotStore(roots: roots)
         let context = ScanContext(
+            traversalStore: traversalStore,
             fileTaskLimit: maxConcurrentFileTasks,
             hashTaskLimit: maxConcurrentHashTasks,
             onLargeFileUpdate: largeFileUpdateHandler
@@ -67,50 +70,59 @@ public struct ScanCoordinator: Sendable {
         let counter = CompletionCounter()
         let total = modules.count
 
-        return try await withThrowingTaskGroup(
-            of: (index: Int, outcome: ScanModuleOutcome).self
-        ) { group in
-            for (index, module) in modules.enumerated() {
-                group.addTask {
-                    let outcome: ScanModuleOutcome
-                    do {
-                        let result = try await moduleLimiter.withPermit {
-                            try await module.scan(context: context)
+        return try await withTaskCancellationHandler {
+            do {
+                return try await withThrowingTaskGroup(
+                    of: (index: Int, outcome: ScanModuleOutcome).self
+                ) { group in
+                    for (index, module) in modules.enumerated() {
+                        group.addTask {
+                            let outcome: ScanModuleOutcome
+                            do {
+                                let result = try await moduleLimiter.withPermit {
+                                    try await module.scan(context: context)
+                                }
+                                let completed = await counter.increment()
+                                outcome = ScanModuleOutcome(
+                                    module: module.identifier,
+                                    result: result,
+                                    error: nil,
+                                    completedCount: completed,
+                                    totalCount: total
+                                )
+                            } catch is CancellationError {
+                                // 取消属于整体行为：向上传播以停止调度新模块。
+                                throw CancellationError()
+                            } catch {
+                                let completed = await counter.increment()
+                                outcome = ScanModuleOutcome(
+                                    module: module.identifier,
+                                    result: nil,
+                                    error: error,
+                                    completedCount: completed,
+                                    totalCount: total
+                                )
+                            }
+                            return (index, outcome)
                         }
-                        let completed = await counter.increment()
-                        outcome = ScanModuleOutcome(
-                            module: module.identifier,
-                            result: result,
-                            error: nil,
-                            completedCount: completed,
-                            totalCount: total
-                        )
-                    } catch is CancellationError {
-                        // 取消属于整体行为：向上传播以停止调度新模块。
-                        throw CancellationError()
-                    } catch {
-                        let completed = await counter.increment()
-                        outcome = ScanModuleOutcome(
-                            module: module.identifier,
-                            result: nil,
-                            error: error,
-                            completedCount: completed,
-                            totalCount: total
-                        )
                     }
-                    return (index, outcome)
-                }
-            }
 
-            var collected: [(index: Int, result: ScanResult)] = []
-            for try await (index, outcome) in group {
-                progressHandler?(outcome)
-                if let result = outcome.result {
-                    collected.append((index, result))
+                    var collected: [(index: Int, result: ScanResult)] = []
+                    for try await (index, outcome) in group {
+                        progressHandler?(outcome)
+                        if let result = outcome.result {
+                            collected.append((index, result))
+                        }
+                    }
+                    let ordered = collected.sorted { $0.index < $1.index }.map(\.result)
+                    return Self.mergedResults(from: ordered)
                 }
+            } catch is CancellationError {
+                await traversalStore.cancelAll()
+                throw CancellationError()
             }
-            let ordered = collected.sorted { $0.index < $1.index }.map(\.result)
-            return Self.mergedResults(from: ordered)
+        } onCancel: {
+            Task { await traversalStore.cancelAll() }
         }
     }
 

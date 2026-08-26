@@ -70,6 +70,17 @@ public actor TraversalSnapshotStore {
         return snapshot.measurement(at: normalizedPath)
     }
 
+    /// 终止当前 scan 创建且仍在构建的快照。
+    /// 已完成的快照无需处理；单个 waiter 的取消语义保持不变。
+    public func cancelAll() {
+        for state in rootStates.values {
+            if case .building(let building) = state {
+                building.task.cancel()
+            }
+        }
+        rootStates.removeAll()
+    }
+
     private func deepestCoveringRoot(for path: String) -> String? {
         roots
             .filter { TraversalRootPlanner.contains($0, path: path) }
