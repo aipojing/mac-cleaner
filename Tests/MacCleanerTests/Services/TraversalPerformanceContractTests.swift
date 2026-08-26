@@ -37,10 +37,10 @@ struct TraversalPerformanceContractTests {
 
     @Test("私有执行器取消后只检查自身 drain 状态")
     func isolatedCancellationDrainsExecutor() async throws {
-        let gate = TraversalOperationStartGate()
+        let gate = TraversalEntryGate()
         let executor = FileTraversalExecutor(
             maxConcurrentJobs: 2,
-            operationWillStart: { token in gate.waitUntilCancelled(token) }
+            traversalEntryDidRead: { token in gate.didReadEntry(token) }
         )
         let fixture = try TraversalPerformanceFixture.make()
         defer { fixture.remove() }
@@ -48,8 +48,10 @@ struct TraversalPerformanceContractTests {
         let task = Task {
             await DiskScanner(executor: executor).directorySizeAsync(at: fixture.roots[0])
         }
-        await gate.waitUntilStarted()
+        await gate.waitUntilEntryRead()
+        #expect(gate.observedEntryCount >= 1)
         task.cancel()
+        gate.release()
         _ = await task.value
 
         let diagnostics = executor.diagnostics
@@ -69,25 +71,48 @@ struct TraversalPerformanceContractTests {
         #expect(first.diagnostics.totalStartedJobs == 1)
         #expect(second.diagnostics.totalStartedJobs == 2)
     }
+
+    @Test("生产默认构造器统一连接进程级共享执行器")
+    func productionDefaultsUseSharedExecutor() {
+        #expect(DiskScanner().usesSharedTraversalExecutor)
+        #expect(DiskTreeBuilder().usesSharedTraversalExecutor)
+        #expect(LargeFileScannerModule().usesSharedTraversalExecutor)
+        #expect(DuplicateFilesModule().usesSharedTraversalExecutor)
+        #expect(TraversalSnapshotBuilder().usesSharedTraversalExecutor)
+        #expect(TraversalSnapshotStore(roots: []).usesSharedTraversalExecutor)
+        #expect(ScanCoordinator(modules: []).usesSharedTraversalExecutor)
+    }
 }
 
-final class TraversalOperationStartGate: @unchecked Sendable {
+final class TraversalEntryGate: @unchecked Sendable {
     private let condition = NSCondition()
-    private var startedCount = 0
+    private var entryReadCount = 0
+    private var released = false
 
-    func waitUntilCancelled(_ token: TraversalCancellationToken) {
+    var observedEntryCount: Int {
+        condition.withLock { entryReadCount }
+    }
+
+    func didReadEntry(_ token: TraversalCancellationToken) {
         condition.lock()
-        startedCount += 1
+        entryReadCount += 1
         condition.broadcast()
-        while !token.isCancelled {
+        while !released && !token.isCancelled {
             _ = condition.wait(until: Date(timeIntervalSinceNow: 0.01))
         }
         condition.unlock()
     }
 
-    func waitUntilStarted(count: Int = 1) async {
-        while condition.withLock({ startedCount }) < count {
+    func waitUntilEntryRead(count: Int = 1) async {
+        while condition.withLock({ entryReadCount }) < count {
             await Task.yield()
+        }
+    }
+
+    func release() {
+        condition.withLock {
+            released = true
+            condition.broadcast()
         }
     }
 

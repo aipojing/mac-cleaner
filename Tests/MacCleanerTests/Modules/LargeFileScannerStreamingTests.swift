@@ -132,10 +132,10 @@ struct LargeFileScannerStreamingTests {
             contents: Data([0x01])
         )
 
-        let gate = TraversalOperationStartGate()
+        let gate = TraversalEntryGate()
         let executor = FileTraversalExecutor(
             maxConcurrentJobs: 2,
-            operationWillStart: { token in gate.waitUntilCancelled(token) }
+            traversalEntryDidRead: { token in gate.didReadEntry(token) }
         )
         let task = Task {
             try await LargeFileScannerModule(
@@ -145,9 +145,11 @@ struct LargeFileScannerStreamingTests {
                 traversalExecutor: executor
             ).scan(context: ScanContext())
         }
-        await gate.waitUntilStarted()
+        await gate.waitUntilEntryRead()
+        #expect(gate.observedEntryCount >= 1)
 
         task.cancel()
+        gate.release()
         await #expect(throws: CancellationError.self) {
             try await task.value
         }

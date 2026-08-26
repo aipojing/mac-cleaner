@@ -8,9 +8,15 @@ protocol TraversalSnapshotBuilding: Sendable {
 public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
     private let executor: FileTraversalExecutor
 
-    public init(executor: FileTraversalExecutor = .shared) {
+    public init() {
+        self.executor = .shared
+    }
+
+    package init(executor: FileTraversalExecutor) {
         self.executor = executor
     }
+
+    var usesSharedTraversalExecutor: Bool { executor === FileTraversalExecutor.shared }
 
     public func build(root: String) async throws -> TraversalSnapshot {
         let normalizedRoot = TraversalRootPlanner.normalized(root)

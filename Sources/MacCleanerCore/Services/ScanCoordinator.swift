@@ -44,7 +44,26 @@ public struct ScanCoordinator: Sendable {
         maxConcurrentModules: Int = 4,
         maxConcurrentFileTasks: Int = ScanContext.defaultFileTaskLimit,
         maxConcurrentHashTasks: Int = ScanContext.defaultHashTaskLimit,
-        traversalExecutor: FileTraversalExecutor = .shared,
+        onModuleFinished: (@Sendable (ScanModuleOutcome) -> Void)? = nil,
+        onLargeFileUpdate: (@Sendable (LargeFileScanUpdate) -> Void)? = nil
+    ) {
+        self.init(
+            modules: modules,
+            maxConcurrentModules: maxConcurrentModules,
+            maxConcurrentFileTasks: maxConcurrentFileTasks,
+            maxConcurrentHashTasks: maxConcurrentHashTasks,
+            traversalExecutor: .shared,
+            onModuleFinished: onModuleFinished,
+            onLargeFileUpdate: onLargeFileUpdate
+        )
+    }
+
+    package init(
+        modules: [any CleanerModule],
+        maxConcurrentModules: Int = 4,
+        maxConcurrentFileTasks: Int = ScanContext.defaultFileTaskLimit,
+        maxConcurrentHashTasks: Int = ScanContext.defaultHashTaskLimit,
+        traversalExecutor: FileTraversalExecutor,
         onModuleFinished: (@Sendable (ScanModuleOutcome) -> Void)? = nil,
         onLargeFileUpdate: (@Sendable (LargeFileScanUpdate) -> Void)? = nil
     ) {
@@ -55,6 +74,10 @@ public struct ScanCoordinator: Sendable {
         self.traversalExecutor = traversalExecutor
         self.progressHandler = onModuleFinished
         self.largeFileUpdateHandler = onLargeFileUpdate
+    }
+
+    var usesSharedTraversalExecutor: Bool {
+        traversalExecutor === FileTraversalExecutor.shared
     }
 
     /// 运行一次扫描。返回成功模块的结果，顺序与输入模块一致。

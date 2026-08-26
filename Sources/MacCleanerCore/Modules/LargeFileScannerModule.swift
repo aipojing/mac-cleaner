@@ -17,13 +17,30 @@ public struct LargeFileScannerModule: CleanerModule {
     public init(
         scanRoot: String = DiskScanner.homeDirectory,
         minAllocatedSize: Int64 = defaultMinimumAllocatedSize,
+        limit: Int = 50
+    ) {
+        self.init(
+            scanRoot: scanRoot,
+            minAllocatedSize: minAllocatedSize,
+            limit: limit,
+            traversalExecutor: .shared
+        )
+    }
+
+    package init(
+        scanRoot: String = DiskScanner.homeDirectory,
+        minAllocatedSize: Int64 = defaultMinimumAllocatedSize,
         limit: Int = 50,
-        traversalExecutor: FileTraversalExecutor = .shared
+        traversalExecutor: FileTraversalExecutor
     ) {
         self.scanRoot = scanRoot
         self.minimumAllocatedSize = minAllocatedSize
         self.limit = limit
         self.traversalExecutor = traversalExecutor
+    }
+
+    var usesSharedTraversalExecutor: Bool {
+        traversalExecutor === FileTraversalExecutor.shared
     }
 
     public func isAvailable() -> Bool { true }
@@ -118,6 +135,7 @@ public struct LargeFileScannerModule: CleanerModule {
             }
 
             while let entry = fts_read(fts) {
+                traversalExecutor.didReadTraversalEntry(cancellation)
                 try cancellation.checkCancellation()
 
                 let filePath = String(cString: entry.pointee.fts_path)

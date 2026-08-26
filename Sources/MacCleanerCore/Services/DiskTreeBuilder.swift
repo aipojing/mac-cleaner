@@ -3,9 +3,15 @@ import Foundation
 public struct DiskTreeBuilder: Sendable {
     private let executor: FileTraversalExecutor
 
-    public init(executor: FileTraversalExecutor = .shared) {
+    public init() {
+        self.executor = .shared
+    }
+
+    package init(executor: FileTraversalExecutor) {
         self.executor = executor
     }
+
+    var usesSharedTraversalExecutor: Bool { executor === FileTraversalExecutor.shared }
 
     /// 用 fts 构建深度有限的目录树。
     /// 遍历在专用 worker 上执行：页面关闭取消任务后，许可等待立即抛
@@ -54,6 +60,7 @@ public struct DiskTreeBuilder: Sendable {
             let progress = ScanProgress.shared
 
             while let entry = fts_read(fts) {
+                executor.didReadTraversalEntry(cancellation)
                 try cancellation.checkCancellation()
 
                 let info = entry.pointee.fts_info

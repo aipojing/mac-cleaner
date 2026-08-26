@@ -265,6 +265,13 @@ private func runTraversalBenchmark() async -> Int32 {
             cancellation.peakConcurrentJobs
         )
         let cancellationDrained = cancellation.activeJobs == 0 && cancellation.pendingJobs == 0
+        let expectedEntryCounts = legacy.totalStartedJobs == fixture.repeatedPaths.count
+            && shared.totalStartedJobs == fixture.roots.count
+            && legacy.totalStartedJobs > 0
+            && shared.totalStartedJobs > 0
+        let positiveMeasurements = !legacySizes.isEmpty
+            && legacySizes.allSatisfy { $0 > 0 }
+            && sharedSizes.allSatisfy { $0 > 0 }
 
         print(
             "{\"suite\":\"traversal\","
@@ -276,7 +283,10 @@ private func runTraversalBenchmark() async -> Int32 {
         )
 
         let passed = stableSizes
+            && expectedEntryCounts
+            && positiveMeasurements
             && peak <= 2
+            && reduction >= 0.5
             && shared.totalStartedJobs <= legacy.totalStartedJobs / 2
             && cancellationDrained
         return passed ? 0 : 1

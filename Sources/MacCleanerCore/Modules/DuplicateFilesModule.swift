@@ -32,8 +32,29 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         skipDirectories: Set<String>? = nil,
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
         hashCache: FileHashCache? = nil,
+        deleter: Deleter = Deleter()
+    ) {
+        self.init(
+            scanRoot: scanRoot,
+            minSize: minSize,
+            hasher: hasher,
+            skipDirectories: skipDirectories,
+            identityProvider: identityProvider,
+            hashCache: hashCache,
+            deleter: deleter,
+            traversalExecutor: .shared
+        )
+    }
+
+    package init(
+        scanRoot: String = DiskScanner.homeDirectory,
+        minSize: Int64 = 1024,
+        hasher: FileHasher = FileHasher(),
+        skipDirectories: Set<String>? = nil,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        hashCache: FileHashCache? = nil,
         deleter: Deleter = Deleter(),
-        traversalExecutor: FileTraversalExecutor = .shared
+        traversalExecutor: FileTraversalExecutor
     ) {
         self.scanRoot = scanRoot
         self.minSize = minSize
@@ -43,6 +64,10 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         self.hashCache = hashCache
         self.deleter = deleter
         self.traversalExecutor = traversalExecutor
+    }
+
+    var usesSharedTraversalExecutor: Bool {
+        traversalExecutor === FileTraversalExecutor.shared
     }
 
     public func isAvailable() -> Bool { true }
@@ -234,6 +259,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
             var groups: [Int64: [FileMetadata]] = [:]
 
             while let entry = fts_read(fts) {
+                traversalExecutor.didReadTraversalEntry(cancellation)
                 try cancellation.checkCancellation()
 
                 if entry.pointee.fts_info == FTS_D {

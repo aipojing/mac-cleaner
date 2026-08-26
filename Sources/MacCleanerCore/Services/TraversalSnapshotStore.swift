@@ -39,16 +39,23 @@ public actor TraversalSnapshotStore {
     private let roots: [String]
     private let builder: any TraversalSnapshotBuilding
     private let fallback: any DirectorySizeMeasuring
+    nonisolated let usesSharedTraversalExecutor: Bool
     private var rootStates: [String: RootState] = [:]
     private var fallbackRequests: [String: FallbackRequest] = [:]
 
-    public init(
-        roots: [String],
-        executor: FileTraversalExecutor = .shared
-    ) {
+    public init(roots: [String]) {
+        let executor = FileTraversalExecutor.shared
         self.roots = Array(Set(roots.map(TraversalRootPlanner.normalized))).sorted()
         self.builder = TraversalSnapshotBuilder(executor: executor)
         self.fallback = DiskScanner(executor: executor)
+        self.usesSharedTraversalExecutor = true
+    }
+
+    package init(roots: [String], executor: FileTraversalExecutor) {
+        self.roots = Array(Set(roots.map(TraversalRootPlanner.normalized))).sorted()
+        self.builder = TraversalSnapshotBuilder(executor: executor)
+        self.fallback = DiskScanner(executor: executor)
+        self.usesSharedTraversalExecutor = executor === FileTraversalExecutor.shared
     }
 
     init(
@@ -59,6 +66,7 @@ public actor TraversalSnapshotStore {
         self.roots = Array(Set(roots.map(TraversalRootPlanner.normalized))).sorted()
         self.builder = builder
         self.fallback = fallback
+        self.usesSharedTraversalExecutor = false
     }
 
     public func measurement(at path: String) async throws -> DirectorySizeMeasurement? {

@@ -85,17 +85,19 @@ struct DiskTreeBuilderTests {
             contents: Data([0x01])
         )
 
-        let gate = TraversalOperationStartGate()
+        let gate = TraversalEntryGate()
         let executor = FileTraversalExecutor(
             maxConcurrentJobs: 2,
-            operationWillStart: { token in gate.waitUntilCancelled(token) }
+            traversalEntryDidRead: { token in gate.didReadEntry(token) }
         )
         let task = Task {
             await DiskTreeBuilder(executor: executor).buildTree(at: root, maxDepth: 2)
         }
-        await gate.waitUntilStarted()
+        await gate.waitUntilEntryRead()
+        #expect(gate.observedEntryCount >= 1)
 
         task.cancel()
+        gate.release()
         let tree = await task.value
 
         #expect(tree.size == 0)

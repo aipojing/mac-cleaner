@@ -8,9 +8,15 @@ public struct DiskScanner: Sendable {
         FTSTraversalGate.tracker
     }
 
-    public init(executor: FileTraversalExecutor = .shared) {
+    public init() {
+        self.executor = .shared
+    }
+
+    package init(executor: FileTraversalExecutor) {
         self.executor = executor
     }
+
+    var usesSharedTraversalExecutor: Bool { executor === FileTraversalExecutor.shared }
 
     /// 同步入口（遗留调用点）：遍历在专用 worker 上执行，但调用线程仍会
     /// 阻塞等待结果。async 代码请使用 `directorySizeAsync(at:)`（等待挂起、可取消）。
@@ -52,6 +58,7 @@ public struct DiskScanner: Sendable {
         var totalSize: Int64 = 0
         var seenObjects: Set<String> = []
         while let entry = fts_read(fts) {
+            executor.didReadTraversalEntry(cancellation)
             try cancellation.checkCancellation()
             let info = entry.pointee.fts_info
             guard info == FTS_F || info == FTS_SL || info == FTS_SLNONE else { continue }
@@ -138,6 +145,7 @@ public struct DiskScanner: Sendable {
             var results: [(path: String, size: Int64)] = []
 
             while let entry = fts_read(fts) {
+                executor.didReadTraversalEntry(cancellation)
                 try cancellation.checkCancellation()
                 let filePath = String(cString: entry.pointee.fts_path)
                 let name = (filePath as NSString).lastPathComponent

@@ -62,7 +62,7 @@ public final class FileTraversalExecutor: @unchecked Sendable {
     )
     private let workerQueueKey = DispatchSpecificKey<UUID>()
     private let workerQueueID = UUID()
-    private let operationWillStart: (@Sendable (TraversalCancellationToken) -> Void)?
+    private let traversalEntryDidRead: (@Sendable (TraversalCancellationToken) -> Void)?
     private let lock = NSLock()
     private var activeJobs = 0
     private var pendingJobs: [PendingJob] = []
@@ -84,20 +84,26 @@ public final class FileTraversalExecutor: @unchecked Sendable {
     }
 
     public init(maxConcurrentJobs: Int) {
-        self.operationWillStart = nil
+        self.traversalEntryDidRead = nil
         precondition(maxConcurrentJobs > 0)
         self.maxConcurrentJobs = maxConcurrentJobs
         queue.setSpecific(key: workerQueueKey, value: workerQueueID)
     }
 
-    init(
+    package init(
         maxConcurrentJobs: Int,
-        operationWillStart: @escaping @Sendable (TraversalCancellationToken) -> Void
+        traversalEntryDidRead: @escaping @Sendable (TraversalCancellationToken) -> Void
     ) {
-        self.operationWillStart = operationWillStart
+        self.traversalEntryDidRead = traversalEntryDidRead
         precondition(maxConcurrentJobs > 0)
         self.maxConcurrentJobs = maxConcurrentJobs
         queue.setSpecific(key: workerQueueKey, value: workerQueueID)
+    }
+
+    /// 测试/基准 seam：只能由同 package 的真实 FTS 循环在
+    /// `fts_read` 成功后调用，不暴露给外部客户端。
+    package func didReadTraversalEntry(_ token: TraversalCancellationToken) {
+        traversalEntryDidRead?(token)
     }
 
     public var diagnostics: FileTraversalDiagnostics {
@@ -126,7 +132,6 @@ public final class FileTraversalExecutor: @unchecked Sendable {
                     id: id,
                     start: { [self] in
                         tracker.enter()
-                        operationWillStart?(token)
                         let result = Result { try operation(token) }
                         tracker.exit()
                         finish(id: id) {
@@ -160,7 +165,6 @@ public final class FileTraversalExecutor: @unchecked Sendable {
             id: id,
             start: { [self] in
                 tracker.enter()
-                operationWillStart?(token)
                 let result = Result { try operation(token) }
                 tracker.exit()
                 finish(id: id) {
