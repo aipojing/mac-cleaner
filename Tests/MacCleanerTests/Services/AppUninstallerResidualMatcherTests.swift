@@ -3,6 +3,28 @@ import Testing
 
 @Suite("App residual matcher")
 struct AppUninstallerResidualMatcherTests {
+    @Test("legacy residual initializer stays unknown while verified exclusive items can bulk select")
+    func residualOwnershipCompatibility() {
+        let identity = FileIdentity(device: 1, inode: 2, kind: .regularFile)
+        let legacy = ResidualItem(path: "/tmp/legacy", name: "legacy", size: 1, fileIdentity: identity)
+        let key = ApplicationCatalogKey(bundleIdentifier: "com.acme.notes", canonicalPath: "/Applications/Notes.app")
+        let verified = ResidualItem(
+            path: "/tmp/verified",
+            name: "verified",
+            size: 1,
+            fileIdentity: identity,
+            ownership: .exclusive,
+            associatedApplicationKeys: [key],
+            evidence: [ResidualEvidence(code: "bundle.boundary", detail: "com.acme.notes")]
+        )
+
+        #expect(legacy.ownership == .unknown)
+        #expect(!legacy.canBulkSelect)
+        #expect(verified.canBulkSelect)
+        #expect(verified.withFileIdentity(nil).ownership == .exclusive)
+        #expect(!verified.withFileIdentity(nil).canBulkSelect)
+    }
+
     @Test(arguments: [
         ("com.acme.notes.plist", "com.acme.notes", true),
         ("com.acme.notes.helper.plist", "com.acme.notes", true),
@@ -40,6 +62,10 @@ struct AppUninstallerResidualMatcherTests {
         ))
         #expect(!AppResidualMatcher.launchAgentProgramIsInsideAppBundle(
             programPath: "/usr/local/bin/notes-helper",
+            appPath: "/Applications/Notes.app"
+        ))
+        #expect(!AppResidualMatcher.launchAgentProgramIsInsideAppBundle(
+            programPath: "/Applications/Notes.app.evil/Contents/MacOS/NotesHelper",
             appPath: "/Applications/Notes.app"
         ))
     }

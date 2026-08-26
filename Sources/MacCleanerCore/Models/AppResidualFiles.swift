@@ -16,6 +16,16 @@ public struct ResidualGroup: Identifiable, Sendable {
     }
 }
 
+public struct ResidualEvidence: Sendable, Equatable, Hashable, Codable {
+    public let code: String
+    public let detail: String
+
+    public init(code: String, detail: String) {
+        self.code = code
+        self.detail = detail
+    }
+}
+
 public struct ResidualItem: Identifiable, Sendable {
     public let id: UUID
     public let path: String
@@ -23,27 +33,79 @@ public struct ResidualItem: Identifiable, Sendable {
     public let size: Int64
     /// 扫描时记录的文件身份。nil 表示无法验证身份，卸载执行会被拒绝。
     public let fileIdentity: FileIdentity?
+    public let ownership: ResidualOwnership
+    public let associatedApplicationKeys: Set<ApplicationCatalogKey>
+    public let evidence: [ResidualEvidence]
 
+    public var canBulkSelect: Bool {
+        ownership == .exclusive && fileIdentity != nil
+    }
+
+    /// 兼容旧测试与调用方。新生产构造点应使用完整初始化器显式声明归属。
     public init(path: String, name: String, size: Int64, fileIdentity: FileIdentity? = nil) {
+        self.init(
+            path: path,
+            name: name,
+            size: size,
+            fileIdentity: fileIdentity,
+            ownership: .unknown,
+            associatedApplicationKeys: [],
+            evidence: []
+        )
+    }
+
+    public init(
+        path: String,
+        name: String,
+        size: Int64,
+        fileIdentity: FileIdentity?,
+        ownership: ResidualOwnership,
+        associatedApplicationKeys: Set<ApplicationCatalogKey>,
+        evidence: [ResidualEvidence]
+    ) {
         self.id = UUID()
         self.path = path
         self.name = name
         self.size = size
         self.fileIdentity = fileIdentity
+        self.ownership = ownership
+        self.associatedApplicationKeys = associatedApplicationKeys
+        self.evidence = evidence
     }
 
     /// 内部完整初始化器：复制时保留同一 id。
-    private init(id: UUID, path: String, name: String, size: Int64, fileIdentity: FileIdentity?) {
+    private init(
+        id: UUID,
+        path: String,
+        name: String,
+        size: Int64,
+        fileIdentity: FileIdentity?,
+        ownership: ResidualOwnership,
+        associatedApplicationKeys: Set<ApplicationCatalogKey>,
+        evidence: [ResidualEvidence]
+    ) {
         self.id = id
         self.path = path
         self.name = name
         self.size = size
         self.fileIdentity = fileIdentity
+        self.ownership = ownership
+        self.associatedApplicationKeys = associatedApplicationKeys
+        self.evidence = evidence
     }
 
     /// 返回带指定身份的副本（同一 id）。
     public func withFileIdentity(_ identity: FileIdentity?) -> ResidualItem {
-        ResidualItem(id: id, path: path, name: name, size: size, fileIdentity: identity)
+        ResidualItem(
+            id: id,
+            path: path,
+            name: name,
+            size: size,
+            fileIdentity: identity,
+            ownership: ownership,
+            associatedApplicationKeys: associatedApplicationKeys,
+            evidence: evidence
+        )
     }
 }
 

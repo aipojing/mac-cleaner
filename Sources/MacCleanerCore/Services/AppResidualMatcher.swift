@@ -46,8 +46,39 @@ public enum AppResidualMatcher {
     /// LaunchAgent 的程序路径是否位于 app bundle 内（组件边界）。
     public static func launchAgentProgramIsInsideAppBundle(programPath: String, appPath: String) -> Bool {
         guard !programPath.isEmpty, !appPath.isEmpty else { return false }
-        let prefix = appPath.hasSuffix("/") ? appPath : appPath + "/"
-        return programPath.hasPrefix(prefix)
+        let normalizedProgram = URL(fileURLWithPath: programPath).standardizedFileURL.path
+        let normalizedApp = URL(fileURLWithPath: appPath).standardizedFileURL.path
+        return TraversalRootPlanner.contains(normalizedApp, path: normalizedProgram)
+    }
+
+    static func filenameStem(_ filename: String) -> String {
+        (filename as NSString).deletingPathExtension
+    }
+
+    /// 返回可能以边界结尾的 bundle ID 前缀。调用方用反向字典查找，
+    /// 因而候选只解析一次，不需要遍历全部应用。
+    static func boundaryPrefixes(of stem: String) -> [String] {
+        guard !stem.isEmpty else { return [] }
+        var result = [stem]
+        for index in stem.indices where index != stem.startIndex {
+            let scalar = stem[index].unicodeScalars
+            guard scalar.allSatisfy(separators.contains) else { continue }
+            result.append(String(stem[..<index]))
+        }
+        return Array(Set(result.filter { !$0.isEmpty })).sorted {
+            $0.count == $1.count ? $0 < $1 : $0.count > $1.count
+        }
+    }
+
+    /// 从 launch program 中提取真实组件边界上的 `.app` bundle 路径。
+    static func containingApplicationBundlePath(_ programPath: String) -> String? {
+        guard (programPath as NSString).isAbsolutePath else { return nil }
+        let standardized = URL(fileURLWithPath: programPath).standardizedFileURL.path
+        let components = (standardized as NSString).pathComponents
+        guard let appIndex = components.lastIndex(where: {
+            $0.lowercased().hasSuffix(".app")
+        }) else { return nil }
+        return NSString.path(withComponents: Array(components.prefix(through: appIndex)))
     }
 
     /// stem 以 token 开头，且 token 之后的第一个字符（如有）是分隔符。

@@ -264,7 +264,13 @@ public actor AppUninstallerService {
             path: path,
             name: (path as NSString).lastPathComponent,
             size: size,
-            fileIdentity: identity
+            fileIdentity: identity,
+            ownership: .unknown,
+            associatedApplicationKeys: [],
+            evidence: [ResidualEvidence(
+                code: "legacy.per-application-scan",
+                detail: "旧版逐应用发现尚未提供可验证归属"
+            )]
         )
     }
 
