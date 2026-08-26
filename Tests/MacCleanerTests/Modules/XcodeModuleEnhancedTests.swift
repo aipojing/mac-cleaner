@@ -16,25 +16,29 @@ struct XcodeModuleEnhancedTests {
     func derivedDataSizeUsesTraversalSnapshot() async throws {
         let home = try TemporaryHome.fixture(files: [
             "Library/Developer/Xcode/DerivedData/Fixture-hash/tiny.bin": "tiny",
+            "Library/Developer/Xcode/DerivedData/ModuleCache.noindex/huge.bin": "must-not-be-traversed",
         ])
         defer { home.remove() }
 
         let derivedDataRoot = home.path("Library/Developer/Xcode/DerivedData")
         let projectPath = home.path("Library/Developer/Xcode/DerivedData/Fixture-hash")
+        let moduleCachePath = home.path("Library/Developer/Xcode/DerivedData/ModuleCache.noindex")
         let snapshotSize: Int64 = 345_678_901
         let module = XcodeModule(homeDirectory: home.url)
         let fallback = ModuleDirectoryFallbackRecorder()
         let store = TraversalSnapshotStore(
             roots: module.directorySizeRoots,
             builder: ModuleSnapshotBuilder(snapshots: [
-                derivedDataRoot: [projectPath: moduleMeasurement(snapshotSize)],
+                projectPath: [projectPath: moduleMeasurement(snapshotSize)],
             ]),
             fallback: fallback
         )
 
         let result = try await module.scan(context: ScanContext(traversalStore: store))
 
-        #expect(module.directorySizeRoots.contains(derivedDataRoot))
+        #expect(module.directorySizeRoots.contains(projectPath))
+        #expect(!module.directorySizeRoots.contains(derivedDataRoot))
+        #expect(!module.directorySizeRoots.contains(moduleCachePath))
         #expect(!module.directorySizeRoots.contains(home.url.path))
         #expect(result.items.first { $0.path == projectPath }?.size == snapshotSize)
         #expect(await fallback.requestedPaths.isEmpty)

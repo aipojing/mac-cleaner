@@ -16,7 +16,7 @@ struct CLICleanBehaviorTests {
         let output: String
     }
 
-    private func runCLI(_ arguments: [String]) throws -> CLIResult {
+    private func runCLI(_ arguments: [String], homeDirectory: URL? = nil) throws -> CLIResult {
         let binary = Self.cliBinary
         guard FileManager.default.fileExists(atPath: binary) else {
             Issue.record("CLI 二进制不存在: \(binary)")
@@ -26,6 +26,13 @@ struct CLICleanBehaviorTests {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: binary)
         process.arguments = arguments
+        if let homeDirectory {
+            var environment = ProcessInfo.processInfo.environment
+            environment["MAC_CLEANER_HOME"] = homeDirectory.path
+            environment.removeValue(forKey: "ANDROID_HOME")
+            environment.removeValue(forKey: "ANDROID_SDK_ROOT")
+            process.environment = environment
+        }
         // 确认提示不应阻塞：stdin 置空，readLine 立即返回 nil
         process.standardInput = FileHandle.nullDevice
         let pipe = Pipe()
@@ -72,25 +79,31 @@ struct CLICleanBehaviorTests {
 
     @Test("--all --dry-run 的扫描模块不包含大文件")
     func allDryRunExcludesLargeFiles() async throws {
-        let result = try runCLI(["clean", "--all", "--dry-run"])
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Logs/CLITest/big.log": String(repeating: "x", count: 1_300_000),
+        ])
+        defer { home.remove() }
+
+        let result = try runCLI(["clean", "--all", "--dry-run"], homeDirectory: home.url)
         #expect(result.status == 0)
         // 多模块扫描确实发生（以系统日志为探针），但用户数据模块不出现
         #expect(result.output.contains("扫描 系统日志"))
+        #expect(result.output.contains(home.url.path))
         #expect(!result.output.contains("大文件"))
     }
 
     @Test("--dry-run 预览逐条列出候选完整路径")
     func dryRunListsCandidatePaths() async throws {
-        let home = NSHomeDirectory()
-        let fakeDir = "\(home)/Library/Logs/DevCleanTest-\(UUID().uuidString)"
-        let fm = FileManager.default
-        try fm.createDirectory(atPath: fakeDir, withIntermediateDirectories: true)
-        // 用户日志候选阈值 > 1MB
-        let payload = Data(repeating: 0x61, count: 2 * 1024 * 1024)
-        try payload.write(to: URL(fileURLWithPath: "\(fakeDir)/test.log"))
-        defer { try? fm.removeItem(atPath: fakeDir) }
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Logs/DevCleanTest/test.log": String(repeating: "a", count: 2 * 1024 * 1024),
+        ])
+        defer { home.remove() }
+        let fakeDir = home.path("Library/Logs/DevCleanTest")
 
-        let result = try runCLI(["clean", "--profile", "日志清理", "--dry-run"])
+        let result = try runCLI(
+            ["clean", "--profile", "日志清理", "--dry-run"],
+            homeDirectory: home.url
+        )
         #expect(result.status == 0)
         #expect(result.output.contains(fakeDir))
         #expect(result.output.contains("试运行"))

@@ -41,6 +41,58 @@ struct DeveloperCachesExtendedTests {
         #expect(await fallback.requestedPaths.isEmpty)
     }
 
+    @Test("动态开发者缓存只声明实际候选叶子")
+    func dynamicRootsExcludeCurrentAndFilteredTrees() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            ".gradle/caches/8.0/cache.bin": "candidate",
+            ".gradle/caches/modules-2/huge.bin": "must-not-be-traversed",
+            "go/pkg/mod/cache/download.bin": "candidate",
+            "go/pkg/mod/github.com/huge-module/source.bin": "must-not-be-traversed",
+            "Cellar/tool/1.0/old.bin": "candidate",
+            "Cellar/tool/2.0/current.bin": "must-not-be-traversed",
+        ])
+        defer { home.remove() }
+
+        let gradleCandidate = home.path(".gradle/caches/8.0")
+        let gradleParent = home.path(".gradle/caches")
+        let gradleModules = home.path(".gradle/caches/modules-2")
+        let goDownloadCache = home.path("go/pkg/mod/cache")
+        let goModuleRepository = home.path("go/pkg/mod")
+        let cellar = home.path("Cellar")
+        let oldVersion = home.path("Cellar/tool/1.0")
+        let currentVersion = home.path("Cellar/tool/2.0")
+        let module = DeveloperCachesModule(
+            homeDirectory: home.url,
+            homebrewCellarPaths: [cellar]
+        )
+
+        #expect(module.directorySizeRoots.contains(gradleCandidate))
+        #expect(!module.directorySizeRoots.contains(gradleParent))
+        #expect(!module.directorySizeRoots.contains(gradleModules))
+        #expect(module.directorySizeRoots.contains(goDownloadCache))
+        #expect(!module.directorySizeRoots.contains(goModuleRepository))
+        #expect(module.directorySizeRoots.contains(oldVersion))
+        #expect(!module.directorySizeRoots.contains(cellar))
+        #expect(!module.directorySizeRoots.contains(currentVersion))
+
+        let fallback = ModuleDirectoryFallbackRecorder()
+        let store = TraversalSnapshotStore(
+            roots: module.directorySizeRoots,
+            builder: ModuleSnapshotBuilder(snapshots: [
+                gradleCandidate: [gradleCandidate: moduleMeasurement(10)],
+                goDownloadCache: [goDownloadCache: moduleMeasurement(20)],
+                oldVersion: [oldVersion: moduleMeasurement(30)],
+            ]),
+            fallback: fallback
+        )
+        let result = try await module.scan(context: ScanContext(traversalStore: store))
+
+        #expect(result.items.first { $0.path == gradleCandidate }?.size == 10)
+        #expect(result.items.first { $0.path == goDownloadCache }?.size == 20)
+        #expect(result.items.first { $0.path == oldVersion }?.size == 30)
+        #expect(await fallback.requestedPaths.isEmpty)
+    }
+
     @Test("Module description includes new tools")
     func descriptionIncludesNewTools() {
         let module = DeveloperCachesModule()

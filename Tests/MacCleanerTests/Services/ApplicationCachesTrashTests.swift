@@ -15,17 +15,18 @@ struct ApplicationCachesTrashTests {
     func scanUsesSharedDirectoryMeasurement() async throws {
         let home = try TemporaryHome.fixture(files: [
             "Library/Caches/com.example.fixture/cache.bin": "small-on-disk-fixture",
+            "Library/Caches/com.apple.huge/ignored.bin": "must-not-be-traversed",
         ])
         defer { home.remove() }
 
-        let cachesRoot = home.path("Library/Caches")
         let cachePath = home.path("Library/Caches/com.example.fixture")
+        let excludedApplePath = home.path("Library/Caches/com.apple.huge")
         let snapshotSize: Int64 = 64 * 1024 * 1024
         let fallback = ApplicationCachesFallbackRecorder()
         let store = TraversalSnapshotStore(
-            roots: [cachesRoot],
+            roots: [cachePath],
             builder: ApplicationCachesSnapshotBuilder(
-                root: cachesRoot,
+                root: cachePath,
                 measurements: [
                     cachePath: DirectorySizeMeasurement(
                         allocatedBytes: snapshotSize,
@@ -40,7 +41,8 @@ struct ApplicationCachesTrashTests {
         let module = ApplicationCachesModule(homeDirectory: home.url)
         let result = try await module.scan(context: ScanContext(traversalStore: store))
 
-        #expect(module.directorySizeRoots == [cachesRoot])
+        #expect(module.directorySizeRoots == [cachePath])
+        #expect(!module.directorySizeRoots.contains(excludedApplePath))
         #expect(result.items.first?.path == cachePath)
         #expect(result.items.first?.size == snapshotSize)
         #expect(await fallback.requestedPaths.isEmpty)

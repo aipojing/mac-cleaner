@@ -18,12 +18,10 @@ public struct XcodeModule: CleanerModule {
     }
 
     public var directorySizeRoots: [String] {
-        [
-            "\(home)/Library/Developer/Xcode/DerivedData",
-            "\(home)/Library/Developer/Xcode/Archives",
-            "\(home)/Library/Developer/Xcode/iOS DeviceSupport",
-            "\(home)/Library/Developer/CoreSimulator/Caches",
-        ]
+        derivedDataDirectories()
+            + archiveDirectories()
+            + deviceSupportDirectories()
+            + ["\(home)/Library/Developer/CoreSimulator/Caches"]
     }
 
     public func isAvailable() -> Bool {
@@ -61,8 +59,7 @@ public struct XcodeModule: CleanerModule {
         let derivedDataPath = "\(home)/Library/Developer/Xcode/DerivedData"
         guard scanner.directoryExists(at: derivedDataPath) else { return [] }
 
-        let dirs = scanner.subdirectories(at: derivedDataPath)
-            .filter { ($0 as NSString).lastPathComponent != "ModuleCache.noindex" }
+        let dirs = derivedDataDirectories()
 
         let fm = FileManager.default
 
@@ -93,6 +90,11 @@ public struct XcodeModule: CleanerModule {
         return items
     }
 
+    private func derivedDataDirectories() -> [String] {
+        scanner.subdirectories(at: "\(home)/Library/Developer/Xcode/DerivedData")
+            .filter { ($0 as NSString).lastPathComponent != "ModuleCache.noindex" }
+    }
+
     /// 从 DerivedData 子目录的 info.plist 解析项目路径
     private func parseProjectName(derivedDataDir: String, fm: FileManager) -> String? {
         let plistPath = (derivedDataDir as NSString).appendingPathComponent("info.plist")
@@ -115,7 +117,7 @@ public struct XcodeModule: CleanerModule {
         let archivesPath = "\(home)/Library/Developer/Xcode/Archives"
         guard scanner.directoryExists(at: archivesPath) else { return [] }
 
-        let dirs = scanner.subdirectories(at: archivesPath)
+        let dirs = archiveDirectories()
         var items: [CleanableItem] = []
         for dir in dirs {
             let size = try await context.directoryMeasurement(at: dir).allocatedBytes
@@ -134,11 +136,15 @@ public struct XcodeModule: CleanerModule {
         return items
     }
 
+    private func archiveDirectories() -> [String] {
+        scanner.subdirectories(at: "\(home)/Library/Developer/Xcode/Archives")
+    }
+
     private func scanDeviceSupport(context: ScanContext) async throws -> [CleanableItem] {
         let deviceSupportPath = "\(home)/Library/Developer/Xcode/iOS DeviceSupport"
         guard scanner.directoryExists(at: deviceSupportPath) else { return [] }
 
-        let dirs = scanner.subdirectories(at: deviceSupportPath)
+        let dirs = deviceSupportDirectories()
         // 解析版本号并找到最新版本
         struct VersionedDir {
             let path: String
@@ -170,6 +176,10 @@ public struct XcodeModule: CleanerModule {
                 evidenceTags: ["cache", "developer-tool", "xcode"]
             )
         }
+    }
+
+    private func deviceSupportDirectories() -> [String] {
+        scanner.subdirectories(at: "\(home)/Library/Developer/Xcode/iOS DeviceSupport")
     }
 
     /// 从 DeviceSupport 目录名提取 iOS 主版本号

@@ -128,7 +128,15 @@ public struct CleanCommand: AsyncParsableCommand {
     /// 扫描 → 排除过滤 → 确认 → 逐模块清理 → 汇总的统一流程。
     /// 单模块清理抛错不中断批次：记录失败并继续，最终以非零退出码结束。
     private mutating func runCleaning(targetModules: [ModuleIdentifier]) async throws {
-        let modules = ModuleRegistry.modules(for: targetModules).filter { $0.isAvailable() }
+        let isolatedHome: URL? = ProcessInfo.processInfo.environment["MAC_CLEANER_HOME"]
+            .flatMap { path in
+                guard path.hasPrefix("/") else { return nil }
+                return URL(fileURLWithPath: path).standardizedFileURL
+            }
+        let modules = ModuleRegistry.modules(
+            for: targetModules,
+            homeDirectory: isolatedHome
+        ).filter { $0.isAvailable() }
         guard !modules.isEmpty else {
             print("没有可用的清理模块")
             return

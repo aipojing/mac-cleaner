@@ -19,7 +19,7 @@ public struct ApplicationCachesModule: CleanerModule {
     }
 
     public var directorySizeRoots: [String] {
-        ["\(home)/Library/Caches"]
+        applicationCacheDirectories()
     }
 
     public func isAvailable() -> Bool {
@@ -31,10 +31,7 @@ public struct ApplicationCachesModule: CleanerModule {
 
         // 顺序型模块：整个元数据读取过程占用一个文件任务许可。
         return try await context.fileTaskLimiter.withPermit {
-            let cachesPath = "\(home)/Library/Caches"
-
-            let dirs = scanner.subdirectories(at: cachesPath)
-                .filter { !($0 as NSString).lastPathComponent.hasPrefix("com.apple.") }
+            let dirs = applicationCacheDirectories()
 
             var items: [CleanableItem] = []
             for dir in dirs {
@@ -62,6 +59,13 @@ public struct ApplicationCachesModule: CleanerModule {
                 scanDuration: Date().timeIntervalSince(start)
             )
         }
+    }
+
+    /// 只把通过 Apple 过滤的直接子目录声明为遍历根，
+    /// 避免为了候选缓存而预先遍历整个 ~/Library/Caches。
+    private func applicationCacheDirectories() -> [String] {
+        scanner.subdirectories(at: "\(home)/Library/Caches")
+            .filter { !($0 as NSString).lastPathComponent.hasPrefix("com.apple.") }
     }
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {

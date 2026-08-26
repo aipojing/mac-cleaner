@@ -352,11 +352,16 @@ actor ModuleSnapshotBuilder: TraversalSnapshotBuilding {
 }
 
 actor ModuleDirectoryFallbackRecorder: DirectorySizeMeasuring {
+    private let sizes: [String: Int64]
     private(set) var requestedPaths: [String] = []
+
+    init(sizes: [String: Int64] = [:]) {
+        self.sizes = sizes
+    }
 
     func directorySizeAsync(at path: String) async -> Int64 {
         requestedPaths.append(path)
-        return 0
+        return sizes[TraversalRootPlanner.normalized(path)] ?? 0
     }
 }
 

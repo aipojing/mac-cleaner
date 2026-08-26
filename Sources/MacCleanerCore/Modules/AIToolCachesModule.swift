@@ -164,6 +164,9 @@ public struct AIToolCachesModule: CleanerModule {
         // 保证全局文件任务并发受 context 上限约束。
         return try await context.fileTaskLimiter.withPermit {
             var items: [CleanableItem] = []
+            // Windsurf/Codeium 等 manifest 条目可能指向同一规范化路径。
+            // 两个候选的业务语义保留，但单次扫描只请求一次测量。
+            var measurements: [String: Int64] = [:]
 
             for tool in tools {
                 // 纯缓存路径：safe, recommended
@@ -172,7 +175,8 @@ public struct AIToolCachesModule: CleanerModule {
                         tool: tool,
                         path: path,
                         isDataPath: false,
-                        context: context
+                        context: context,
+                        measurements: &measurements
                     ) {
                         items.append(item)
                     }
@@ -183,7 +187,8 @@ public struct AIToolCachesModule: CleanerModule {
                         tool: tool,
                         path: path,
                         isDataPath: true,
-                        context: context
+                        context: context,
+                        measurements: &measurements
                     ) {
                         items.append(item)
                     }
@@ -202,10 +207,18 @@ public struct AIToolCachesModule: CleanerModule {
         tool: AITool,
         path: String,
         isDataPath: Bool,
-        context: ScanContext
+        context: ScanContext,
+        measurements: inout [String: Int64]
     ) async throws -> CleanableItem? {
         guard scanner.directoryExists(at: path) else { return nil }
-        let size = try await context.directoryMeasurement(at: path).allocatedBytes
+        let normalizedPath = TraversalRootPlanner.normalized(path)
+        let size: Int64
+        if let cached = measurements[normalizedPath] {
+            size = cached
+        } else {
+            size = try await context.directoryMeasurement(at: normalizedPath).allocatedBytes
+            measurements[normalizedPath] = size
+        }
         guard size > 0 else { return nil }
 
         let dirName = (path as NSString).lastPathComponent

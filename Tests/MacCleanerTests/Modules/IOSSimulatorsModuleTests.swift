@@ -46,39 +46,39 @@ struct IOSSimulatorsModuleTests {
     func missingDeviceSizeUsesTraversalSnapshot() async throws {
         let home = try TemporaryHome.fixture(files: [
             "Library/Developer/CoreSimulator/Devices/AAA-111/data/tiny.bin": "tiny",
+            "Library/Developer/CoreSimulator/Devices/BBB-222/data/huge.bin": "must-not-be-traversed",
         ])
         defer { home.remove() }
 
-        let devicesRoot = home.path("Library/Developer/CoreSimulator/Devices")
         let dataPath = home.path("Library/Developer/CoreSimulator/Devices/AAA-111/data")
+        let sizedSiblingPath = home.path("Library/Developer/CoreSimulator/Devices/BBB-222/data")
         let snapshotSize: Int64 = 567_890_123
         let mock = MockShellExecutor()
         mock.setResponse(for: "xcrun simctl list devices -j", stdout: """
         {
           "devices": {
             "com.apple.CoreSimulator.SimRuntime.iOS-18-5": [
-              {"name": "iPhone 16", "udid": "AAA-111", "dataPath": "\(dataPath)"}
+              {"name": "iPhone 16", "udid": "AAA-111", "dataPath": "\(dataPath)"},
+              {"name": "iPhone 16 Pro", "udid": "BBB-222", "dataPath": "\(sizedSiblingPath)", "dataPathSize": 123456789}
             ]
           }
         }
         """)
         registerEmptyRuntimeResponses(mock)
         let module = IOSSimulatorsModule(homeDirectory: home.url, shell: mock)
-        let fallback = ModuleDirectoryFallbackRecorder()
+        let fallback = ModuleDirectoryFallbackRecorder(sizes: [dataPath: snapshotSize])
         let store = TraversalSnapshotStore(
             roots: module.directorySizeRoots,
-            builder: ModuleSnapshotBuilder(snapshots: [
-                devicesRoot: [dataPath: moduleMeasurement(snapshotSize)],
-            ]),
+            builder: ModuleSnapshotBuilder(snapshots: [:]),
             fallback: fallback
         )
 
         let result = try await module.scan(context: ScanContext(traversalStore: store))
 
-        #expect(module.directorySizeRoots.contains(devicesRoot))
-        #expect(!module.directorySizeRoots.contains(home.url.path))
-        #expect(result.items.first { ($0.subcategory ?? "").hasPrefix("devices:") }?.size == snapshotSize)
-        #expect(await fallback.requestedPaths.isEmpty)
+        #expect(module.directorySizeRoots.isEmpty)
+        #expect(result.items.first { ($0.subcategory ?? "").hasPrefix("devices:") }?.size == snapshotSize + 123_456_789)
+        #expect(await fallback.requestedPaths == [dataPath])
+        #expect(!(await fallback.requestedPaths).contains(sizedSiblingPath))
     }
 
     @Test("Device path is real directory, not UDIDs")

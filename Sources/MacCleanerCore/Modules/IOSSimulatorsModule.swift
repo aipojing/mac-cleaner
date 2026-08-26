@@ -20,11 +20,10 @@ public struct IOSSimulatorsModule: CleanerModule {
     }
 
     public var directorySizeRoots: [String] {
-        [
-            "\(home)/Library/Developer/CoreSimulator/Devices",
-            "/Library/Developer/CoreSimulator/Volumes",
-            "/Library/Developer/CoreSimulator/Profiles/Runtimes",
-        ]
+        // simctl 数据决定哪些精确 data/runtime 路径缺少尺寸；
+        // 这些动态路径交给 TraversalSnapshotStore 的按路径 fallback，
+        // 不预先遍历 Devices/Volumes/Runtimes 整棵父树。
+        []
     }
 
     public func isAvailable() -> Bool {

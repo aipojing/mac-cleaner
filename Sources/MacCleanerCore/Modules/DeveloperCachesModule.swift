@@ -21,10 +21,8 @@ public struct DeveloperCachesModule: CleanerModule {
     }
 
     public var directorySizeRoots: [String] {
-        [
-            "\(home)/.gradle/caches",
+        var roots = [
             "\(home)/.gradle/daemon",
-            "\(home)/.gradle/wrapper/dists",
             "\(home)/.m2/repository",
             "\(home)/.npm",
             "\(home)/Library/Caches/Yarn",
@@ -36,13 +34,19 @@ public struct DeveloperCachesModule: CleanerModule {
             "\(home)/.cargo/registry/cache",
             "\(home)/.cargo/registry/src",
             "\(home)/.cargo/git/db",
-            "\(home)/go/pkg/mod",
             "\(home)/Library/Caches/go-build",
             "\(home)/.cache/pip",
             "\(home)/Library/Caches/pip",
             "\(home)/Library/Caches/org.swift.swiftpm",
             "\(home)/Library/org.swift.swiftpm",
-        ] + homebrewCellarPaths
+        ]
+        roots.append(contentsOf: gradleCacheDirectories())
+        roots.append(contentsOf: gradleWrapperDirectories())
+        roots.append(contentsOf: oldHomebrewVersionDirectories())
+        if let goModuleCache = goModuleCachePath() {
+            roots.append(goModuleCache)
+        }
+        return roots
     }
 
     public func isAvailable() -> Bool {
@@ -110,12 +114,8 @@ public struct DeveloperCachesModule: CleanerModule {
 
         let cachesPath = "\(gradlePath)/caches"
         if scanner.directoryExists(at: cachesPath) {
-            let dirs = scanner.subdirectories(at: cachesPath)
-
-            for dir in dirs {
+            for dir in gradleCacheDirectories() {
                 let name = (dir as NSString).lastPathComponent
-                if GradleVersion.isSharedDirectory(name) || name == "modules-2" { continue }
-
                 let size = try await context.directoryMeasurement(at: dir).allocatedBytes
                 guard size > 0 else { continue }
 
@@ -147,9 +147,7 @@ public struct DeveloperCachesModule: CleanerModule {
 
         let wrapperPath = "\(gradlePath)/wrapper/dists"
         if scanner.directoryExists(at: wrapperPath) {
-            let dirs = scanner.subdirectories(at: wrapperPath)
-
-            for dir in dirs {
+            for dir in gradleWrapperDirectories() {
                 let name = (dir as NSString).lastPathComponent
                 let size = try await context.directoryMeasurement(at: dir).allocatedBytes
                 guard size > 0 else { continue }
@@ -166,6 +164,18 @@ public struct DeveloperCachesModule: CleanerModule {
         }
 
         return items
+    }
+
+    private func gradleCacheDirectories() -> [String] {
+        scanner.subdirectories(at: "\(home)/.gradle/caches")
+            .filter {
+                let name = ($0 as NSString).lastPathComponent
+                return !GradleVersion.isSharedDirectory(name) && name != "modules-2"
+            }
+    }
+
+    private func gradleWrapperDirectories() -> [String] {
+        scanner.subdirectories(at: "\(home)/.gradle/wrapper/dists")
     }
 
     private func scanMaven(context: ScanContext) async throws -> [CleanableItem] {
@@ -269,37 +279,36 @@ public struct DeveloperCachesModule: CleanerModule {
         }
 
         // 旧版本：扫描 Cellar 中非最新的版本目录
-        for cellarPath in homebrewCellarPaths {
-            guard scanner.directoryExists(at: cellarPath) else { continue }
-            let formulaDirs = scanner.subdirectories(at: cellarPath)
-            for formulaDir in formulaDirs {
+        for oldDir in oldHomebrewVersionDirectories() {
+            let size = try await context.directoryMeasurement(at: oldDir).allocatedBytes
+            guard size > 0 else { continue }
+            let formulaDir = (oldDir as NSString).deletingLastPathComponent
+            let formula = (formulaDir as NSString).lastPathComponent
+            let version = (oldDir as NSString).lastPathComponent
+            items.append(CleanableItem(
+                path: oldDir,
+                displayName: "Homebrew \(formula) (\(version))",
+                size: size,
+                category: .developerCaches, subcategory: "homebrew",
+                evidenceTags: ["cache", "developer-tool", "homebrew"]
+            ))
+        }
+
+        return items
+    }
+
+    private func oldHomebrewVersionDirectories() -> [String] {
+        homebrewCellarPaths.flatMap { cellarPath in
+            scanner.subdirectories(at: cellarPath).flatMap { formulaDir in
                 let versions = scanner.subdirectories(at: formulaDir)
                     .sorted { lhs, rhs in
-                        // 按语义版本排序：提取版本号部分进行数值比较
                         let lv = (lhs as NSString).lastPathComponent
                         let rv = (rhs as NSString).lastPathComponent
                         return lv.compare(rv, options: .numeric) == .orderedAscending
                     }
-                guard versions.count >= 2 else { continue }
-                // 保留语义最新版本（排序后最后一个），标记其余为旧版本
-                let oldVersions = versions.dropLast()
-                for oldDir in oldVersions {
-                    let size = try await context.directoryMeasurement(at: oldDir).allocatedBytes
-                    guard size > 0 else { continue }
-                    let formula = (formulaDir as NSString).lastPathComponent
-                    let version = (oldDir as NSString).lastPathComponent
-                    items.append(CleanableItem(
-                        path: oldDir,
-                        displayName: "Homebrew \(formula) (\(version))",
-                        size: size,
-                        category: .developerCaches, subcategory: "homebrew",
-                        evidenceTags: ["cache", "developer-tool", "homebrew"]
-                    ))
-                }
+                return Array(versions.dropLast())
             }
         }
-
-        return items
     }
 
     // MARK: - Cargo (Rust)
@@ -335,23 +344,17 @@ public struct DeveloperCachesModule: CleanerModule {
         var items: [CleanableItem] = []
 
         // GOPATH/pkg/mod/cache 是 go get 下载缓存
-        let goModCachePaths = [
-            "\(home)/go/pkg/mod/cache",
-            "\(home)/go/pkg/mod",
-        ]
-
         // 只取最具体的存在路径，避免重复计算
-        for path in goModCachePaths {
-            guard scanner.directoryExists(at: path) else { continue }
+        if let path = goModuleCachePath() {
             let size = try await context.directoryMeasurement(at: path).allocatedBytes
-            guard size > 0 else { continue }
-            let name = path.hasSuffix("cache") ? "Go 模块下载缓存" : "Go 模块缓存"
-            items.append(CleanableItem(
-                path: path, displayName: name, size: size,
-                category: .developerCaches, subcategory: "go",
-                evidenceTags: ["cache", "developer-tool", "go"]
-            ))
-            break // 只取第一个匹配的
+            if size > 0 {
+                let name = path.hasSuffix("cache") ? "Go 模块下载缓存" : "Go 模块缓存"
+                items.append(CleanableItem(
+                    path: path, displayName: name, size: size,
+                    category: .developerCaches, subcategory: "go",
+                    evidenceTags: ["cache", "developer-tool", "go"]
+                ))
+            }
         }
 
         // Go build cache
@@ -368,6 +371,13 @@ public struct DeveloperCachesModule: CleanerModule {
         }
 
         return items
+    }
+
+    private func goModuleCachePath() -> String? {
+        [
+            "\(home)/go/pkg/mod/cache",
+            "\(home)/go/pkg/mod",
+        ].first { scanner.directoryExists(at: $0) }
     }
 
     // MARK: - pip (Python)
