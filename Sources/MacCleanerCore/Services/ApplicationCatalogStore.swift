@@ -40,6 +40,12 @@ public actor ApplicationCatalogStore {
         var published: [InstalledApp]
     }
 
+    private struct BuildingMetadataCatalog {
+        let id: UUID
+        let signatures: [RootSignature]
+        let task: Task<InstalledApplicationCatalog, Error>
+    }
+
     private struct ApplicationDraft: Sendable {
         let catalogKey: ApplicationCatalogKey
         let name: String
@@ -91,6 +97,8 @@ public actor ApplicationCatalogStore {
     private let pathCanonicalizer: @Sendable (URL) -> String
     private var cached: CachedCatalog?
     private var building: BuildingCatalog?
+    private var metadataCached: CachedCatalog?
+    private var metadataBuilding: BuildingMetadataCatalog?
 
     public static func defaultRoots(homeDirectory: String = DiskScanner.homeDirectory) -> [String] {
         [
@@ -139,6 +147,7 @@ public actor ApplicationCatalogStore {
 
     deinit {
         building?.task.cancel()
+        metadataBuilding?.task.cancel()
     }
 
     public func catalog(
@@ -214,10 +223,62 @@ public actor ApplicationCatalogStore {
         )
     }
 
+    /// 只解析应用包元数据与文件身份，不查询 Spotlight 大小，也不启动 bundle 遍历。
+    /// 该结果仅缓存在当前 store 会话内；如果相同根签名的完整 catalog 已可用，
+    /// 直接复用完整结果。metadata 与完整 build 独立共享、取消和提交，互不覆盖。
+    public func metadataCatalog() async throws -> InstalledApplicationCatalog {
+        let signatures = Self.rootSignatures(roots, canonicalize: pathCanonicalizer)
+        if let cached, cached.signatures == signatures {
+            return cached.catalog
+        }
+        if let metadataCached, metadataCached.signatures == signatures {
+            return metadataCached.catalog
+        }
+
+        let task: Task<InstalledApplicationCatalog, Error>
+        let buildID: UUID
+        if let metadataBuilding, metadataBuilding.signatures == signatures {
+            task = metadataBuilding.task
+            buildID = metadataBuilding.id
+        } else {
+            metadataBuilding?.task.cancel()
+            let id = UUID()
+            let generation = UUID()
+            let roots = self.roots
+            let identityProvider = self.identityProvider
+            let pathCanonicalizer = self.pathCanonicalizer
+            let newTask = Task.detached {
+                try Self.buildMetadataCatalog(
+                    generation: generation,
+                    roots: roots,
+                    identityProvider: identityProvider,
+                    canonicalize: pathCanonicalizer
+                )
+            }
+            metadataBuilding = BuildingMetadataCatalog(
+                id: id,
+                signatures: signatures,
+                task: newTask
+            )
+            metadataCached = nil
+            task = newTask
+            buildID = id
+        }
+
+        return try await finishMetadata(
+            task: task,
+            buildID: buildID,
+            signatures: signatures
+        )
+    }
+
     public func refresh() {
         building?.task.cancel()
+        metadataBuilding?.task.cancel()
         building = nil
+        metadataBuilding = nil
         cached = nil
+        metadataCached = nil
     }
 
     private func finish(
@@ -253,6 +314,33 @@ public actor ApplicationCatalogStore {
         guard var building, building.id == buildID else { return }
         building.listeners.removeValue(forKey: listenerID)
         self.building = building
+    }
+
+    private func finishMetadata(
+        task: Task<InstalledApplicationCatalog, Error>,
+        buildID: UUID,
+        signatures: [RootSignature]
+    ) async throws -> InstalledApplicationCatalog {
+        do {
+            let catalog = try await Self.waitForSharedBuild(task)
+            try Task.checkCancellation()
+            let isCurrentBuild = metadataBuilding?.id == buildID
+            let isCommittedBuild = metadataCached?.signatures == signatures
+                && metadataCached?.catalog.generation == catalog.generation
+            guard isCurrentBuild || isCommittedBuild else {
+                throw CancellationError()
+            }
+            if isCurrentBuild {
+                metadataCached = CachedCatalog(signatures: signatures, catalog: catalog)
+                metadataBuilding = nil
+            }
+            return catalog
+        } catch {
+            if !Task.isCancelled, metadataBuilding?.id == buildID {
+                metadataBuilding = nil
+            }
+            throw error
+        }
     }
 
     private nonisolated static func waitForSharedBuild(
@@ -354,6 +442,45 @@ public actor ApplicationCatalogStore {
                     await publish(outcome.application)
                     try Task.checkCancellation()
                 }
+            }
+        }
+
+        applications.sort {
+            let comparison = $0.name.localizedCaseInsensitiveCompare($1.name)
+            return comparison == .orderedSame
+                ? $0.catalogKey.canonicalPath < $1.catalogKey.canonicalPath
+                : comparison == .orderedAscending
+        }
+        diagnostics.sort {
+            $0.path == $1.path ? $0.reason.rawValue < $1.reason.rawValue : $0.path < $1.path
+        }
+        try Task.checkCancellation()
+        return InstalledApplicationCatalog(
+            generation: generation,
+            applications: applications,
+            diagnostics: diagnostics
+        )
+    }
+
+    private nonisolated static func buildMetadataCatalog(
+        generation: UUID,
+        roots: [String],
+        identityProvider: any FileIdentityProviding,
+        canonicalize: @escaping @Sendable (URL) -> String
+    ) throws -> InstalledApplicationCatalog {
+        try Task.checkCancellation()
+        let discovery = discoverApplicationPaths(roots: roots, canonicalize: canonicalize)
+        var applications: [InstalledApp] = []
+        applications.reserveCapacity(discovery.paths.count)
+        var diagnostics = discovery.diagnostics
+
+        for path in discovery.paths {
+            try Task.checkCancellation()
+            let outcome = parseApplication(at: path, identityProvider: identityProvider)
+            try Task.checkCancellation()
+            diagnostics.append(contentsOf: outcome.diagnostics)
+            if let draft = outcome.draft {
+                applications.append(draft.application(size: 0))
             }
         }
 

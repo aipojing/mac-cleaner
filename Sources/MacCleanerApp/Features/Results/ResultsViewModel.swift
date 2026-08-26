@@ -331,17 +331,18 @@ final class ResultsViewModel {
 
     func toggleModule(_ moduleID: ModuleIdentifier) {
         let items = results.first { $0.module == moduleID }?.items ?? []
-        let allSelected = items.allSatisfy { selectedItemIDs.contains($0.id) }
+        let eligibleItems = items.filter {
+            Self.isLocallyExecutable($0) && CleanupSelectionPolicy.isBulkEligible($0)
+        }
+        guard !eligibleItems.isEmpty else { return }
+        let allSelected = eligibleItems.allSatisfy { selectedItemIDs.contains($0.id) }
         if allSelected {
-            for item in items {
+            for item in eligibleItems {
                 selectedItemIDs.remove(item.id)
             }
         } else {
-            for item in items {
-                // 本地不可执行的项不自动全选
-                if Self.isLocallyExecutable(item) {
-                    selectedItemIDs.insert(item.id)
-                }
+            for item in eligibleItems {
+                selectedItemIDs.insert(item.id)
             }
         }
     }
@@ -354,12 +355,14 @@ final class ResultsViewModel {
         }
     }
 
-    /// 用户主动点击“全选可清理项”。只选择本地可执行性检查通过的项，
-    /// 不依据 AI 结论或静态推荐。
+    /// 用户主动点击“全选可清理项”。只选择 Core 批量资格与本地可执行性
+    /// 检查都通过的项，不依据 AI 结论或静态推荐。
     func selectAllEligible() {
         selectedItemIDs = CleanupSelectionPolicy.selectAll(
             from: allItems,
-            isEligible: Self.isLocallyExecutable
+            isEligible: {
+                Self.isLocallyExecutable($0) && CleanupSelectionPolicy.isBulkEligible($0)
+            }
         )
     }
 

@@ -41,7 +41,7 @@ public struct ApplicationCachesModule: CleanerModule {
         // 顺序型模块：整个元数据读取过程占用一个文件任务许可。
         return try await context.fileTaskLimiter.withPermit {
             let dirs = applicationCacheDirectories()
-            let catalog = try await catalogStore.catalog()
+            let catalog = try await catalogStore.metadataCatalog()
             let resolver = ApplicationCacheAssociationResolver(catalog: catalog)
             let names = dirs.map { ($0 as NSString).lastPathComponent }
             let ownerships = resolver.resolve(cacheNames: names).ownerships

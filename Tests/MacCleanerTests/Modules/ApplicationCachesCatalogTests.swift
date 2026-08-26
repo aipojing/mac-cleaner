@@ -48,6 +48,47 @@ struct ApplicationCachesCatalogTests {
         #expect(resolver.resolve(cacheName: "pro") == .unknown)
     }
 
+    @Test("vendor product 只接受有序相邻 Unicode 组件并允许重复 token")
+    func vendorProductRequiresOrderedAdjacentComponents() {
+        let bounded = cacheApp(
+            name: "Bounded",
+            executableName: "Bounded",
+            bundleID: "com.vendor.product",
+            path: "/Applications/Bounded.app"
+        )
+        let unicode = cacheApp(
+            name: "Unicode",
+            executableName: "Unicode",
+            bundleID: "com.供应商.产品",
+            path: "/Applications/Unicode.app"
+        )
+        let repeated = cacheApp(
+            name: "Repeated",
+            executableName: "Repeated",
+            bundleID: "com.echo.echo",
+            path: "/Applications/Repeated.app"
+        )
+        let resolver = ApplicationCacheAssociationResolver(catalog: InstalledApplicationCatalog(
+            applications: [bounded, unicode, repeated]
+        ))
+
+        #expect(resolver.resolve(cacheName: "vendor.product.worker") == .installed(
+            bounded.catalogKey,
+            evidence: "association-vendor-product"
+        ))
+        #expect(resolver.resolve(cacheName: "product.vendor.worker") == .unknown)
+        #expect(resolver.resolve(cacheName: "vendor.bridge.product") == .unknown)
+        #expect(resolver.resolve(cacheName: "供应商.产品.工作") == .installed(
+            unicode.catalogKey,
+            evidence: "association-vendor-product"
+        ))
+        #expect(resolver.resolve(cacheName: "产品.供应商.工作") == .unknown)
+        #expect(resolver.resolve(cacheName: "echo.echo.worker") == .installed(
+            repeated.catalogKey,
+            evidence: "association-vendor-product"
+        ))
+    }
+
     @Test("Unicode 与大小写规范化固定且不受当前 locale 影响")
     func normalizationIsStable() {
         let app = cacheApp(
@@ -160,14 +201,22 @@ struct ApplicationCachesCatalogTests {
         let resolver = ApplicationCacheAssociationResolver(
             catalog: InstalledApplicationCatalog(applications: apps)
         )
-        let cacheNames = (0..<5_000).map { "unknown-cache-\($0)" }
+        let cacheNames = (0..<5_000).map { index in
+            let appIndex = index % apps.count
+            return index.isMultiple(of: 2)
+                ? "vendor\(appIndex).product\(appIndex).worker"
+                : "product\(appIndex).vendor\(appIndex).worker"
+        }
 
         let batch = resolver.resolve(cacheNames: cacheNames)
 
         #expect(batch.ownerships.count == 5_000)
         #expect(batch.metrics.indexedApplicationCount == 200)
         #expect(batch.metrics.resolvedCacheCount == 5_000)
-        #expect(batch.metrics.dictionaryLookupCount <= 25_000)
+        #expect(batch.metrics.dictionaryLookupCount <= 35_000)
+        #expect(batch.ownerships.enumerated().allSatisfy { index, ownership in
+            index.isMultiple(of: 2) ? ownership != .unknown : ownership == .unknown
+        })
     }
 
     @Test("扫描保留低于50MiB、未知和系统缓存并且超过30项不截断")
@@ -233,6 +282,57 @@ struct ApplicationCachesCatalogTests {
         #expect(unknownItem?.evidenceTags.contains("unknown") == true)
         #expect(systemItem?.displayName.contains("系统管理") == true)
         #expect(systemItem?.evidenceTags.contains("system-managed") == true)
+    }
+
+    @Test("应用缓存扫描只取 catalog 元数据且不测量应用 bundle")
+    func scanUsesMetadataOnlyApplicationCatalog() async throws {
+        let home = try TemporaryHome.fixture()
+        defer { home.remove() }
+        let applicationsRoot = home.url.appendingPathComponent("Applications", isDirectory: true)
+        let cachesRoot = home.url.appendingPathComponent("Library/Caches", isDirectory: true)
+        let cache = cachesRoot.appendingPathComponent("com.example.fast", isDirectory: true)
+        try FileManager.default.createDirectory(at: applicationsRoot, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        _ = try makeCacheApplication(
+            named: "Fast",
+            executableName: "Fast",
+            bundleID: "com.example.fast",
+            in: applicationsRoot
+        )
+        let sizes = RecordingCacheApplicationSizeProvider()
+        let bundleTraversals = UnexpectedApplicationBundleTraversalBuilder()
+        let catalogStore = ApplicationCatalogStore(
+            roots: [applicationsRoot.path],
+            sizeProvider: sizes,
+            traversalBuilder: bundleTraversals,
+            identityProvider: POSIXFileIdentityProvider()
+        )
+        let cacheTraversal = CacheDirectorySnapshotBuilder(
+            root: cachesRoot.path,
+            measurements: [
+                cache.path: DirectorySizeMeasurement(
+                    allocatedBytes: 1_024,
+                    entryCount: 1,
+                    completed: true
+                ),
+            ]
+        )
+        let module = ApplicationCachesModule(
+            catalogStore: catalogStore,
+            homeDirectory: home.url
+        )
+
+        let result = try await module.scan(context: ScanContext(
+            traversalStore: TraversalSnapshotStore(
+                roots: [cachesRoot.path],
+                builder: cacheTraversal,
+                fallback: CacheDirectoryFallbackRecorder()
+            )
+        ))
+
+        #expect(result.items.first?.evidenceTags.contains("installed-application") == true)
+        #expect(sizes.callCount == 0)
+        #expect(await bundleTraversals.buildCount == 0)
     }
 
     @Test("缺失或不完整测量保留为零并标记事实")
@@ -390,6 +490,28 @@ private struct FixedCacheApplicationSizeProvider: ApplicationBundleSizeProviding
     func physicalSize(at appURL: URL) -> Int64? {
         _ = appURL
         return 1
+    }
+}
+
+private final class RecordingCacheApplicationSizeProvider: ApplicationBundleSizeProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private var calls = 0
+
+    var callCount: Int { lock.withLock { calls } }
+
+    func physicalSize(at appURL: URL) -> Int64? {
+        _ = appURL
+        lock.withLock { calls += 1 }
+        return nil
+    }
+}
+
+private actor UnexpectedApplicationBundleTraversalBuilder: TraversalSnapshotBuilding {
+    private(set) var buildCount = 0
+
+    func build(root: String) async throws -> TraversalSnapshot {
+        buildCount += 1
+        throw CocoaError(.fileReadUnknown)
     }
 }
 

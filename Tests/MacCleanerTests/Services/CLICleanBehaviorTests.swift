@@ -108,4 +108,39 @@ struct CLICleanBehaviorTests {
         #expect(result.output.contains(fakeDir))
         #expect(result.output.contains("试运行"))
     }
+
+    @Test("CLI 自动清理跳过非明确归属的普通应用缓存")
+    func appCachesDryRunSkipsItemsRequiringGUIConfirmation() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Caches/com.example.fixture/cache.bin": "installed",
+            "Library/Caches/com.apple.CloudKit/cache.bin": "system",
+            "Library/Caches/unknown.fixture/cache.bin": "unknown",
+        ])
+        defer { home.remove() }
+        let contents = home.url
+            .appendingPathComponent("Applications/Fixture.app/Contents", isDirectory: true)
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        let plist: [String: Any] = [
+            "CFBundleIdentifier": "com.example.fixture",
+            "CFBundleDisplayName": "Fixture",
+            "CFBundleExecutable": "Fixture",
+        ]
+        let plistData = try PropertyListSerialization.data(
+            fromPropertyList: plist,
+            format: .xml,
+            options: 0
+        )
+        try plistData.write(to: contents.appendingPathComponent("Info.plist"))
+
+        let result = try runCLI(
+            ["clean", "--app-caches", "--dry-run", "--yes"],
+            homeDirectory: home.url
+        )
+
+        #expect(result.status == 0)
+        #expect(result.output.contains("3 项候选"))
+        #expect(result.output.contains("已跳过 2 项普通应用缓存"))
+        #expect(result.output.contains("需在图形界面逐项确认"))
+        #expect(result.output.contains("试运行"))
+    }
 }

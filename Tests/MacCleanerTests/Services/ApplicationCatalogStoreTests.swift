@@ -226,6 +226,139 @@ struct ApplicationCatalogStoreTests {
         }
     }
 
+    @Test("metadata catalog 解析应用事实但不查询大小或遍历 bundle")
+    func metadataCatalogSkipsAllBundleSizeWork() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            _ = try createApplication(
+                named: "Metadata",
+                bundleID: "com.example.metadata",
+                in: applications,
+                executableName: "MetadataExec"
+            )
+            let sizes = RecordingApplicationBundleSizeProvider(size: 123)
+            let traversals = CatalogCountingTraversalSnapshotBuilder(sizes: [:])
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: sizes,
+                traversalBuilder: traversals,
+                identityProvider: StubFileIdentityProvider()
+            )
+
+            let catalog = try await store.metadataCatalog()
+            let app = try #require(catalog.applications.first)
+
+            #expect(app.bundleID == "com.example.metadata")
+            #expect(app.executableName == "MetadataExec")
+            #expect(app.bundleSize == 0)
+            #expect(sizes.requestedPaths.isEmpty)
+            #expect(await traversals.totalBuildCount == 0)
+        }
+    }
+
+    @Test("并发 metadata 调用共享一次解析且 refresh 清除会话缓存")
+    func concurrentMetadataCallsShareBuildAndRefreshInvalidatesCache() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            _ = try createApplication(
+                named: "Shared Metadata",
+                bundleID: "com.example.shared-metadata",
+                in: applications
+            )
+            let identities = CountingCatalogIdentityProvider(delay: 0.05)
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: RecordingApplicationBundleSizeProvider(size: 1),
+                traversalBuilder: CatalogCountingTraversalSnapshotBuilder(sizes: [:]),
+                identityProvider: identities
+            )
+
+            async let first = store.metadataCatalog()
+            async let second = store.metadataCatalog()
+            let (firstCatalog, secondCatalog) = try await (first, second)
+
+            #expect(firstCatalog.generation == secondCatalog.generation)
+            #expect(identities.callCount == 1)
+
+            await store.refresh()
+            let refreshed = try await store.metadataCatalog()
+            #expect(refreshed.generation != firstCatalog.generation)
+            #expect(identities.callCount == 2)
+        }
+    }
+
+    @Test("refresh 取消在途 metadata build 且旧 generation 不会提交")
+    func refreshCancelsInFlightMetadataBuild() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            _ = try createApplication(
+                named: "Metadata Generation",
+                bundleID: "com.example.metadata-generation",
+                in: applications
+            )
+            let identities = GatedMetadataIdentityProvider()
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: RecordingApplicationBundleSizeProvider(size: 1),
+                traversalBuilder: CatalogCountingTraversalSnapshotBuilder(sizes: [:]),
+                identityProvider: identities
+            )
+            let old = Task { try await store.metadataCatalog() }
+            await identities.waitUntilFirstCallStarts()
+
+            await store.refresh()
+            let refreshed = try await store.metadataCatalog()
+            identities.releaseFirstCall()
+
+            do {
+                _ = try await old.value
+                Issue.record("refresh 后旧 metadata generation 不应返回")
+            } catch is CancellationError {
+                // Expected.
+            }
+            let cached = try await store.metadataCatalog()
+            #expect(cached.generation == refreshed.generation)
+            #expect(identities.callCount == 2)
+        }
+    }
+
+    @Test("metadata 与完整 catalog 并发互不取消且完整结果随后可复用")
+    func metadataAndFullCatalogBuildsRemainIndependent() async throws {
+        try await withCatalogTemporaryDirectory { temporary in
+            let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+            try createDirectory(applications)
+            _ = try createApplication(
+                named: "Independent",
+                bundleID: "com.example.independent",
+                in: applications
+            )
+            let sizes = GatedApplicationBundleSizeProvider(size: 77)
+            let store = ApplicationCatalogStore(
+                roots: [applications.path],
+                sizeProvider: sizes,
+                traversalBuilder: CatalogCountingTraversalSnapshotBuilder(sizes: [:]),
+                identityProvider: StubFileIdentityProvider()
+            )
+            let fullTask = Task { try await store.catalog() }
+            await sizes.waitUntilFirstCallStarts()
+
+            let metadata = try await store.metadataCatalog()
+            #expect(metadata.applications.first?.bundleSize == 0)
+
+            sizes.releaseFirstCall()
+            let full = try await fullTask.value
+            #expect(full.applications.first?.bundleSize == 77)
+
+            let reused = try await store.metadataCatalog()
+            #expect(reused.generation == full.generation)
+            #expect(reused.applications.first?.bundleSize == 77)
+            #expect(sizes.totalCallCount == 1)
+        }
+    }
+
     @Test("Spotlight nil 与 0 只按缺失 app 根校准")
     func spotlightMissesTraverseOnlyMissingBundles() async throws {
         try await withCatalogTemporaryDirectory { temporary in
@@ -649,6 +782,101 @@ private final class RecordingApplicationBundleSizeProvider: ApplicationBundleSiz
     func physicalSize(at appURL: URL) -> Int64? {
         lock.withLock { paths.append(canonicalPath(appURL)) }
         return size
+    }
+}
+
+private final class CountingCatalogIdentityProvider: FileIdentityProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private let delay: TimeInterval
+    private var calls = 0
+
+    init(delay: TimeInterval = 0) {
+        self.delay = delay
+    }
+
+    var callCount: Int { lock.withLock { calls } }
+
+    func exists(at path: String) -> Bool {
+        _ = path
+        return true
+    }
+
+    func identity(at path: String) throws -> FileIdentity {
+        _ = path
+        lock.withLock { calls += 1 }
+        if delay > 0 {
+            Thread.sleep(forTimeInterval: delay)
+        }
+        return FileIdentity(device: 1, inode: 1, kind: .directory)
+    }
+
+    func canonicalParent(of path: String) throws -> String {
+        (path as NSString).deletingLastPathComponent
+    }
+
+    func resolvedPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
+    }
+}
+
+private final class GatedMetadataIdentityProvider: FileIdentityProviding, @unchecked Sendable {
+    private let condition = NSCondition()
+    private var calls = 0
+    private var firstCallStarted = false
+    private var firstCallReleased = false
+    private var startWaiters: [CheckedContinuation<Void, Never>] = []
+
+    var callCount: Int { condition.withLock { calls } }
+
+    func exists(at path: String) -> Bool {
+        _ = path
+        return true
+    }
+
+    func identity(at path: String) throws -> FileIdentity {
+        _ = path
+        condition.lock()
+        calls += 1
+        let currentCall = calls
+        if currentCall == 1 {
+            firstCallStarted = true
+            let waiters = startWaiters
+            startWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+            while !firstCallReleased {
+                condition.wait()
+            }
+        }
+        condition.unlock()
+        return FileIdentity(device: 1, inode: UInt64(currentCall), kind: .directory)
+    }
+
+    func waitUntilFirstCallStarts() async {
+        await withCheckedContinuation { continuation in
+            condition.lock()
+            if firstCallStarted {
+                condition.unlock()
+                continuation.resume()
+            } else {
+                startWaiters.append(continuation)
+                condition.unlock()
+            }
+        }
+    }
+
+    func releaseFirstCall() {
+        condition.lock()
+        firstCallReleased = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    func canonicalParent(of path: String) throws -> String {
+        (path as NSString).deletingLastPathComponent
+    }
+
+    func resolvedPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
     }
 }
 

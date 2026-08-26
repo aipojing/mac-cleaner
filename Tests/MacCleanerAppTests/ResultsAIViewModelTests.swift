@@ -189,3 +189,64 @@ struct ResultsAIViewModelTests {
         #expect(viewModel.assessmentStates[item.id] == .notAnalyzed)
     }
 }
+
+@MainActor
+@Suite("Results bulk selection")
+struct ResultsBulkSelectionTests {
+    @Test("模块与全局批量选择排除非明确归属应用缓存但保留逐项选择")
+    func bulkSelectionExcludesUnownedApplicationCaches() {
+        let installed = CleanableItem.appFixture(
+            path: "/tmp/installed",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "installed-application"],
+            fileIdentity: FileIdentity(device: 1, inode: 11, kind: .directory)
+        )
+        let unknown = CleanableItem.appFixture(
+            path: "/tmp/unknown",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "unknown"],
+            fileIdentity: FileIdentity(device: 1, inode: 12, kind: .directory)
+        )
+        let systemManaged = CleanableItem.appFixture(
+            path: "/tmp/system",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "system-managed"],
+            fileIdentity: FileIdentity(device: 1, inode: 13, kind: .directory)
+        )
+        let shared = CleanableItem.appFixture(
+            path: "/tmp/shared",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "shared-association"],
+            fileIdentity: FileIdentity(device: 1, inode: 14, kind: .directory)
+        )
+        let developer = CleanableItem.appFixture(
+            path: "/tmp/developer",
+            category: .developerCaches,
+            evidenceTags: ["cache", "developer-tool"],
+            fileIdentity: FileIdentity(device: 1, inode: 15, kind: .directory)
+        )
+        let viewModel = ResultsViewModel(
+            results: [
+                ScanResult(
+                    module: .applicationCaches,
+                    items: [installed, unknown, systemManaged, shared]
+                ),
+                ScanResult(module: .developerCaches, items: [developer]),
+            ],
+            aiService: RecordingAIService()
+        )
+
+        viewModel.selectAllEligible()
+        #expect(viewModel.selectedItemIDs == Set([installed.id, developer.id]))
+
+        viewModel.deselectAll()
+        viewModel.toggleModule(.applicationCaches)
+        #expect(viewModel.selectedItemIDs == Set([installed.id]))
+
+        viewModel.toggleItem(unknown)
+        #expect(viewModel.selectedItemIDs == Set([installed.id, unknown.id]))
+
+        viewModel.toggleModule(.applicationCaches)
+        #expect(viewModel.selectedItemIDs == Set([unknown.id]))
+    }
+}

@@ -12,14 +12,24 @@ public enum CleanupSelectionPolicy {
         return []
     }
 
-    /// 用户主动触发“全选”时，只选择通过本地可执行性检查的项。
+    /// 是否允许条目进入模块全选、全局全选或无逐项确认界面的自动清理。
+    ///
+    /// 普通应用缓存只有 catalog 已明确关联到一个已安装应用时才具备批量资格。
+    /// 系统管理、共享归属和未知缓存仍可展示并由图形界面逐项选择；其它模块
+    /// 保持既有批量行为。事实标签本身不编码策略，本函数负责解释这些事实。
+    public static func isBulkEligible(_ item: CleanableItem) -> Bool {
+        guard item.category == .applicationCaches else { return true }
+        return item.evidenceTags.contains("installed-application")
+    }
+
+    /// 用户主动触发“全选”时，只选择通过批量资格与本地可执行性检查的项。
     ///
     /// `isEligible` 由调用方注入（例如排除本地安全 guard 判定为不可执行的目标），
-    /// 本策略不做任何风险或推荐判断。
+    /// 本策略不读取 AI 风险或推荐判断。
     public static func selectAll(
         from items: [CleanableItem],
         isEligible: (CleanableItem) -> Bool
     ) -> Set<UUID> {
-        Set(items.lazy.filter(isEligible).map(\.id))
+        Set(items.filter { isBulkEligible($0) && isEligible($0) }.map(\.id))
     }
 }

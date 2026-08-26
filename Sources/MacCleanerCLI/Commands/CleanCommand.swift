@@ -152,9 +152,16 @@ public struct CleanCommand: AsyncParsableCommand {
         let filter = ScanResultFilter(exclusionManager: ExclusionManager.shared)
         for result in scanned {
             let filtered = await filter.apply(to: result)
-            // 全部过滤后候选进入确认列表，CLI 不做任何推荐筛选
-            allItems.append(contentsOf: filtered.items)
+            // CLI 没有逐项确认界面，只让具备批量资格的候选进入确认与清理集合。
+            // 普通应用缓存中的系统、共享和未知归属仍由扫描完整展示，但只能
+            // 回到图形界面显式逐项勾选，--yes 不能绕过该边界。
+            let eligibleItems = filtered.items.filter(CleanupSelectionPolicy.isBulkEligible)
+            let skippedCount = filtered.items.count - eligibleItems.count
+            allItems.append(contentsOf: eligibleItems)
             print("  扫描 \(filtered.module.displayName)... \(ANSIStyle.green)✔\(ANSIStyle.reset) \(filtered.items.count) 项候选")
+            if skippedCount > 0 {
+                print("    已跳过 \(skippedCount) 项普通应用缓存（需在图形界面逐项确认）")
+            }
         }
 
         if allItems.isEmpty {

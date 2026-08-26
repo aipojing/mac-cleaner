@@ -60,6 +60,7 @@ public struct CandidateMerger: Sendable {
         let tags = CleanableItem.normalizedTags(group.flatMap(\.evidenceTags))
         let sources = CleanableItem.normalizedSourceModules(group.flatMap(\.sourceModules))
         let identity = group.first(where: { $0.fileIdentity != nil })?.fileIdentity
+        let recordedSnapshot = Self.unanimousRecordedSnapshot(in: group)
 
         return CleanableItem(
             id: primary.id,
@@ -72,8 +73,26 @@ public struct CandidateMerger: Sendable {
             evidenceTags: tags,
             fileIdentity: identity,
             linkCount: group.map(\.linkCount).max() ?? 1,
-            sourceModules: sources
+            sourceModules: sources,
+            recordedModificationNanoseconds: recordedSnapshot.modificationNanoseconds,
+            recordedContentSize: recordedSnapshot.contentSize
         )
+    }
+
+    /// 同一路径的所有发现都记录了相同事实时才保留；任何缺失或冲突都返回 nil，
+    /// 让删除 guard 保守地放弃使用可能来自不同扫描时刻的内容指纹。
+    private static func unanimousRecordedSnapshot(
+        in group: [CleanableItem]
+    ) -> (modificationNanoseconds: Int64?, contentSize: Int64?) {
+        guard let first = group.first,
+              let modificationNanoseconds = first.recordedModificationNanoseconds,
+              let contentSize = first.recordedContentSize,
+              group.allSatisfy({
+                  $0.recordedModificationNanoseconds == modificationNanoseconds
+                      && $0.recordedContentSize == contentSize
+              })
+        else { return (nil, nil) }
+        return (modificationNanoseconds, contentSize)
     }
 
     /// 固定优先级：ModuleIdentifier 声明顺序（与 ModuleRegistry 顺序一致）。

@@ -14,7 +14,9 @@ extension CleanableItem {
         size: Int64 = 4_096,
         allocatedSize: Int64? = nil,
         linkCount: UInt64 = 1,
-        withIdentity: Bool = true
+        withIdentity: Bool = true,
+        recordedModificationNanoseconds: Int64? = nil,
+        recordedContentSize: Int64? = nil
     ) -> CleanableItem {
         CleanableItem(
             path: path,
@@ -24,7 +26,9 @@ extension CleanableItem {
             evidenceTags: tags,
             fileIdentity: withIdentity ? FileIdentity(device: device, inode: inode, kind: kind) : nil,
             allocatedSize: allocatedSize,
-            linkCount: linkCount
+            linkCount: linkCount,
+            recordedModificationNanoseconds: recordedModificationNanoseconds,
+            recordedContentSize: recordedContentSize
         )
     }
 }
@@ -135,6 +139,57 @@ struct CandidateMergerTests {
             "application-cache", "association-unknown", "cache", "developer-tool", "tool",
         ])
         #expect(PhysicalSizeCalculator.uniqueAllocatedBytes(in: merged) == 8_192)
+    }
+
+    @Test("同路径候选内容指纹一致时保留漂移保护")
+    func matchingRecordedSnapshotsSurviveMerge() {
+        let merged = CandidateMerger().merge([
+            .fixture(
+                path: "/tmp/fingerprint",
+                module: .applicationCaches,
+                recordedModificationNanoseconds: 123,
+                recordedContentSize: 456
+            ),
+            .fixture(
+                path: "/tmp/fingerprint",
+                module: .developerCaches,
+                recordedModificationNanoseconds: 123,
+                recordedContentSize: 456
+            ),
+        ])
+
+        #expect(merged.first?.recordedModificationNanoseconds == 123)
+        #expect(merged.first?.recordedContentSize == 456)
+    }
+
+    @Test("同路径候选内容指纹不一致或缺失时保守清空")
+    func conflictingRecordedSnapshotsAreCleared() {
+        let conflicting = CandidateMerger().merge([
+            .fixture(
+                path: "/tmp/conflicting",
+                recordedModificationNanoseconds: 123,
+                recordedContentSize: 456
+            ),
+            .fixture(
+                path: "/tmp/conflicting",
+                module: .largeFiles,
+                recordedModificationNanoseconds: 124,
+                recordedContentSize: 456
+            ),
+        ])
+        let incomplete = CandidateMerger().merge([
+            .fixture(
+                path: "/tmp/incomplete",
+                recordedModificationNanoseconds: 123,
+                recordedContentSize: 456
+            ),
+            .fixture(path: "/tmp/incomplete", module: .largeFiles),
+        ])
+
+        #expect(conflicting.first?.recordedModificationNanoseconds == nil)
+        #expect(conflicting.first?.recordedContentSize == nil)
+        #expect(incomplete.first?.recordedModificationNanoseconds == nil)
+        #expect(incomplete.first?.recordedContentSize == nil)
     }
 }
 

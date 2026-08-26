@@ -144,13 +144,16 @@ public struct ApplicationCacheAssociationResolver: Sendable {
 
         let components = Self.boundaryComponents(in: normalizedName)
         var boundaryMatches: Set<ApplicationCatalogKey> = []
-        for vendor in components {
+        for index in components.indices.dropLast() {
+            let vendor = components[index]
+            let product = components[components.index(after: index)]
+            guard Self.isEligibleBoundaryToken(vendor),
+                  Self.isEligibleBoundaryToken(product)
+            else { continue }
             lookupCount += 1
             guard let products = vendorProducts[vendor] else { continue }
-            for product in components where product != vendor {
-                lookupCount += 1
-                boundaryMatches.formUnion(products[product] ?? [])
-            }
+            lookupCount += 1
+            boundaryMatches.formUnion(products[product] ?? [])
         }
         if let match = Self.ownership(
             for: boundaryMatches,
@@ -193,17 +196,17 @@ public struct ApplicationCacheAssociationResolver: Sendable {
             .lowercased(with: stableLocale)
     }
 
-    private static func boundaryComponents(in value: String) -> Set<String> {
+    private static func boundaryComponents(in value: String) -> [String] {
         let components = value.unicodeScalars.split { scalar in
             !CharacterSet.alphanumerics.contains(scalar)
         }
-        return Set(components
-            .map { String(String.UnicodeScalarView($0)) }
-            .filter(isEligibleBoundaryToken))
+        return components.map { String(String.UnicodeScalarView($0)) }
     }
 
     private static func isEligibleBoundaryToken(_ token: String) -> Bool {
-        guard token.unicodeScalars.count >= 3,
+        let scalars = token.unicodeScalars
+        let minimumLength = scalars.contains { !$0.isASCII } ? 2 : 3
+        guard scalars.count >= minimumLength,
               token.unicodeScalars.contains(where: CharacterSet.letters.contains),
               !genericBoundaryTokens.contains(token)
         else { return false }
