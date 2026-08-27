@@ -5,6 +5,16 @@ import Foundation
 @Suite("IOSSimulatorsModule Tests")
 struct IOSSimulatorsModuleTests {
 
+    private func deviceListJSON(_ udids: [String]) -> String {
+        let devices = udids.map { "{\"udid\":\"\($0)\"}" }.joined(separator: ",")
+        return "{\"devices\":{\"runtime\":[\(devices)]}}"
+    }
+
+    private func runtimeListJSON(_ identifiers: [String]) -> String {
+        let runtimes = identifiers.map { "{\"identifier\":\"\($0)\"}" }.joined(separator: ",")
+        return "{\"runtimes\":[\(runtimes)]}"
+    }
+
     /// 注册空 runtime 响应（防止 runtime 扫描影响 device 测试）
     private func registerEmptyRuntimeResponses(_ mock: MockShellExecutor) {
         mock.setResponse(for: "xcrun simctl runtime list -j", stdout: "[]")
@@ -166,19 +176,25 @@ struct IOSSimulatorsModuleTests {
         // 空设备
         mock.setResponse(for: "xcrun simctl list devices -j", stdout: "{\"devices\":{}}")
         mock.setResponse(for: "xcrun simctl runtime list -j", stdout: "[]")
-        mock.setResponse(for: "xcrun simctl list runtimes -j", stdout: "{\"runtimes\":[]}")
+        let runtimeID = "com.apple.CoreSimulator.SimRuntime.iOS-17-5"
+        mock.setResponses(for: "xcrun simctl list runtimes -j", [
+            ShellOutput(stdout: runtimeListJSON([runtimeID]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: runtimeListJSON([]), stderr: "", exitCode: 0),
+        ])
 
         // 模拟一个 runtime 项（手动构造 CleanableItem）
         let item = CleanableItem(
-            path: "/Library/Developer/CoreSimulator/Volumes/iOS_21F79",
+            path: FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-positive-\(UUID().uuidString)")
+                .path,
             displayName: "iOS 17.5 Runtime",
             size: 7_000_000_000,
             category: .iosSimulators,
-            subcategory: "runtime:com.apple.CoreSimulator.SimRuntime.iOS-17-5",
+            subcategory: "runtime:\(runtimeID)",
             evidenceTags: ["simulator", "developer-tool", "runtime"]
         )
 
-        mock.setResponse(for: "xcrun simctl runtime delete com.apple.CoreSimulator.SimRuntime.iOS-17-5", stdout: "")
+        mock.setResponse(for: "xcrun simctl runtime delete \(runtimeID)", stdout: "")
 
         let module = IOSSimulatorsModule(shell: mock)
         let report = try await module.clean(items: [item], dryRun: false)
@@ -187,7 +203,63 @@ struct IOSSimulatorsModuleTests {
         #expect(report.totalFreed == 7_000_000_000)
         // 确认调用了 simctl runtime delete
         let commands = mock.executedCommands.map { ([$0.command] + $0.arguments).joined(separator: " ") }
-        #expect(commands.contains("xcrun simctl runtime delete com.apple.CoreSimulator.SimRuntime.iOS-17-5"))
+        #expect(commands.contains("xcrun simctl runtime delete \(runtimeID)"))
+    }
+
+    @Test("Grouped devices count only the first UDID when only it disappears")
+    func groupedDevicesVerifyEachUDIDWhenOnlyFirstDisappears() async throws {
+        let mock = MockShellExecutor()
+        mock.setResponses(for: "xcrun simctl list devices -j", [
+            ShellOutput(stdout: deviceListJSON(["AAA-111", "BBB-222"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: deviceListJSON(["BBB-222"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: deviceListJSON(["BBB-222"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: deviceListJSON(["BBB-222"]), stderr: "", exitCode: 0),
+        ])
+        mock.setResponse(for: "xcrun simctl delete AAA-111")
+        mock.setResponse(for: "xcrun simctl delete BBB-222")
+        let item = CleanableItem(
+            path: "simctl://devices",
+            displayName: "Devices",
+            size: 300,
+            category: .iosSimulators,
+            subcategory: "devices:AAA-111,BBB-222"
+        )
+
+        let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
+
+        #expect(report.successCount == 1)
+        #expect(report.failureCount == 1)
+        #expect(report.expectedSize == 150)
+        #expect(report.actualFreed == 150)
+        #expect(report.deletedItems.first?.path == "device:AAA-111")
+    }
+
+    @Test("Grouped devices count only the second UDID when only it disappears")
+    func groupedDevicesVerifyEachUDIDWhenOnlySecondDisappears() async throws {
+        let mock = MockShellExecutor()
+        mock.setResponses(for: "xcrun simctl list devices -j", [
+            ShellOutput(stdout: deviceListJSON(["AAA-111", "BBB-222"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: deviceListJSON(["AAA-111", "BBB-222"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: deviceListJSON(["AAA-111", "BBB-222"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: deviceListJSON(["AAA-111"]), stderr: "", exitCode: 0),
+        ])
+        mock.setResponse(for: "xcrun simctl delete AAA-111")
+        mock.setResponse(for: "xcrun simctl delete BBB-222")
+        let item = CleanableItem(
+            path: "simctl://devices",
+            displayName: "Devices",
+            size: 300,
+            category: .iosSimulators,
+            subcategory: "devices:AAA-111,BBB-222"
+        )
+
+        let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
+
+        #expect(report.successCount == 1)
+        #expect(report.failureCount == 1)
+        #expect(report.expectedSize == 150)
+        #expect(report.actualFreed == 150)
+        #expect(report.deletedItems.first?.path == "device:BBB-222")
     }
 
     @Test("Successful simctl command without deletion verification frees no bytes")
@@ -210,6 +282,59 @@ struct IOSSimulatorsModuleTests {
         let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
 
         #expect(FileManager.default.fileExists(atPath: root.path))
+        #expect(report.actualFreed == 0)
+    }
+
+    @Test("Already-missing absolute runtime path cannot prove freed bytes")
+    func alreadyMissingAbsoluteRuntimePathCannotVerifyDeletion() async throws {
+        let runtimeID = "pre-missing-runtime"
+        let item = CleanableItem(
+            path: FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .path,
+            displayName: "Runtime",
+            size: 16_384,
+            category: .iosSimulators,
+            subcategory: "runtime:\(runtimeID)"
+        )
+        let mock = MockShellExecutor()
+        mock.setResponse(
+            for: "xcrun simctl list runtimes -j",
+            stdout: runtimeListJSON([])
+        )
+        mock.setResponse(for: "xcrun simctl runtime delete \(runtimeID)")
+
+        let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
+
+        #expect(report.successCount == 0)
+        #expect(report.failureCount == 1)
+        #expect(report.expectedSize == 0)
+        #expect(report.actualFreed == 0)
+        #expect(!mock.executedCommands.contains { $0.arguments.contains("delete") })
+    }
+
+    @Test("Unparseable post-delete runtime state cannot prove freed bytes")
+    func unparseableRuntimeVerificationCannotProveDeletion() async throws {
+        let runtimeID = "unparseable-runtime"
+        let item = CleanableItem(
+            path: "/tmp/nonexistent-runtime-\(UUID().uuidString)",
+            displayName: "Runtime",
+            size: 32_768,
+            category: .iosSimulators,
+            subcategory: "runtime:\(runtimeID)"
+        )
+        let mock = MockShellExecutor()
+        mock.setResponses(for: "xcrun simctl list runtimes -j", [
+            ShellOutput(stdout: runtimeListJSON([runtimeID]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: "not-json", stderr: "", exitCode: 0),
+        ])
+        mock.setResponse(for: "xcrun simctl runtime delete \(runtimeID)")
+
+        let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
+
+        #expect(report.successCount == 0)
+        #expect(report.failureCount == 1)
+        #expect(report.expectedSize == 0)
         #expect(report.actualFreed == 0)
     }
 

@@ -40,9 +40,55 @@ struct DuplicateFilesCleanGuardTests {
 
         #expect(report.successCount == 0)
         #expect(report.failedItems.count == 2)
+        #expect(report.expectedSize == 0)
+        #expect(report.actualFreed == 0)
         #expect(report.failedItems.allSatisfy { $0.reason == .unsafeTarget })
         #expect(FileManager.default.fileExists(atPath: a))
         #expect(FileManager.default.fileExists(atPath: b))
+    }
+
+    @Test("混合成功、局部拒绝和 Deleter 失败时 expected 只统计成功项")
+    func mixedOutcomesOnlyCountSuccessfulExpectedBytes() async throws {
+        let (root, a, b) = try makeDuplicateFixture()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let goodPath = (root as NSString).appendingPathComponent("good.bin")
+        try Data(repeating: 0x33, count: 512).write(to: URL(fileURLWithPath: goodPath))
+        let provider = POSIXFileIdentityProvider()
+        let good = CleanableItem(
+            path: goodPath,
+            displayName: "good",
+            size: 512,
+            category: .duplicateFiles,
+            subcategory: "allowed",
+            fileIdentity: try provider.identity(at: goodPath)
+        )
+        let rejected = [a, b].map {
+            CleanableItem(
+                path: $0,
+                displayName: "rejected",
+                size: 8_192,
+                category: .duplicateFiles,
+                subcategory: "reject-group"
+            )
+        }
+        let failed = CleanableItem(
+            path: (root as NSString).appendingPathComponent("missing.bin"),
+            displayName: "missing",
+            size: 1_024,
+            category: .duplicateFiles,
+            subcategory: "missing"
+        )
+
+        let report = try await makeModule(scanRoot: root).clean(
+            items: [good] + rejected + [failed],
+            dryRun: true
+        )
+
+        #expect(report.successCount == 1)
+        #expect(report.failureCount == 3)
+        #expect(report.expectedSize == 512)
+        #expect(report.actualFreed == 0)
     }
 
     @Test("保留一份时允许删除其余副本")

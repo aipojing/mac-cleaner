@@ -20,7 +20,18 @@ struct ModuleSemanticTests {
           }
         }
         """
-        mock.setResponse(for: "xcrun simctl list devices -j", stdout: json)
+        let afterAAA = json.replacingOccurrences(
+            of: "{\"name\": \"iPhone 16\", \"udid\": \"AAA-111\", \"state\": \"Shutdown\", \"isAvailable\": true, \"dataPathSize\": 100, \"dataPath\": \"/tmp/CoreSimulator/Devices/AAA-111/data\"},",
+            with: ""
+        )
+        let afterBoth = "{\"devices\":{}}"
+        mock.setResponses(for: "xcrun simctl list devices -j", [
+            ShellOutput(stdout: json, stderr: "", exitCode: 0),
+            ShellOutput(stdout: json, stderr: "", exitCode: 0),
+            ShellOutput(stdout: afterAAA, stderr: "", exitCode: 0),
+            ShellOutput(stdout: afterAAA, stderr: "", exitCode: 0),
+            ShellOutput(stdout: afterBoth, stderr: "", exitCode: 0),
+        ])
         mock.setResponse(for: "xcrun simctl runtime list -j", stdout: "[]")
         mock.setResponse(for: "xcrun simctl list runtimes -j", stdout: "{\"runtimes\":[]}")
         mock.setResponse(for: "xcrun simctl delete AAA-111")
@@ -49,11 +60,20 @@ struct ModuleSemanticTests {
         let mock = MockShellExecutor()
         mock.setResponse(for: "xcrun simctl list devices -j", stdout: "{\"devices\":{}}")
         mock.setResponse(for: "xcrun simctl runtime list -j", stdout: "[]")
-        mock.setResponse(for: "xcrun simctl list runtimes -j", stdout: "{\"runtimes\":[]}")
 
         let runtimeID = "com.apple.CoreSimulator.SimRuntime.iOS-17-0"
+        mock.setResponses(for: "xcrun simctl list runtimes -j", [
+            ShellOutput(
+                stdout: "{\"runtimes\":[{\"identifier\":\"\(runtimeID)\"}]}",
+                stderr: "",
+                exitCode: 0
+            ),
+            ShellOutput(stdout: "{\"runtimes\":[]}", stderr: "", exitCode: 0),
+        ])
         let item = CleanableItem(
-            path: "/Library/Developer/CoreSimulator/Volumes/iOS_21A328",
+            path: FileManager.default.temporaryDirectory
+                .appendingPathComponent("runtime-semantic-\(UUID().uuidString)")
+                .path,
             displayName: "iOS 17.0 Runtime",
             size: 7_000_000_000,
             category: .iosSimulators,
@@ -74,7 +94,10 @@ struct ModuleSemanticTests {
     @Test("Simulator clean reports failures with structured reasons")
     func simulatorCleanFailureReasons() async throws {
         let mock = MockShellExecutor()
-        mock.setResponse(for: "xcrun simctl list devices -j", stdout: "{\"devices\":{}}")
+        mock.setResponse(
+            for: "xcrun simctl list devices -j",
+            stdout: "{\"devices\":{\"runtime\":[{\"udid\":\"FAIL-UDID\"}]}}"
+        )
         mock.setResponse(for: "xcrun simctl runtime list -j", stdout: "[]")
         mock.setResponse(for: "xcrun simctl list runtimes -j", stdout: "{\"runtimes\":[]}")
 

@@ -200,26 +200,53 @@ public struct IOSSimulatorsModule: CleanerModule {
                     ))
                     continue
                 }
-                let result = try await shell.run("xcrun", arguments: ["simctl", "delete", udid])
-                let verified = result.isSuccess
-                    && item.path.hasPrefix("/")
-                    && !identityProvider.exists(at: item.path)
-                if verified {
-                    deleted.append(.permanentlyRemoved(
+                guard let before = await listedDeviceUDIDs(), before.contains(udid) else {
+                    failed.append(FailedItem(
                         path: "device:\(udid)",
-                        expectedSize: sizePerDevice,
-                        verified: true
+                        error: "无法确认删除前的模拟器设备状态",
+                        reason: .unknown,
+                        expectedSize: sizePerDevice
                     ))
-                } else {
+                    continue
+                }
+
+                let result: ShellOutput
+                do {
+                    result = try await shell.run("xcrun", arguments: ["simctl", "delete", udid])
+                } catch {
+                    failed.append(FailedItem(
+                        path: "device:\(udid)",
+                        error: error.localizedDescription,
+                        reason: .unknown,
+                        expectedSize: sizePerDevice
+                    ))
+                    continue
+                }
+                guard result.isSuccess else {
                     let reason: FailureReason = result.stderr.localizedCaseInsensitiveContains("permission")
                         ? .permissionDenied : .unknown
                     failed.append(FailedItem(
                         path: "device:\(udid)",
-                        error: result.isSuccess ? "命令返回成功，但无法确认目标已删除" : result.stderr,
+                        error: result.stderr,
                         reason: reason,
                         expectedSize: sizePerDevice
                     ))
+                    continue
                 }
+                guard let after = await listedDeviceUDIDs(), !after.contains(udid) else {
+                    failed.append(FailedItem(
+                        path: "device:\(udid)",
+                        error: "命令返回成功，但无法确认模拟器设备已删除",
+                        reason: .unknown,
+                        expectedSize: sizePerDevice
+                    ))
+                    continue
+                }
+                deleted.append(.permanentlyRemoved(
+                    path: "device:\(udid)",
+                    expectedSize: sizePerDevice,
+                    verified: true
+                ))
             }
         }
 
@@ -233,26 +260,56 @@ public struct IOSSimulatorsModule: CleanerModule {
                 ))
                 continue
             }
-            let result = try await shell.run("xcrun", arguments: ["simctl", "runtime", "delete", identifier])
-            let verified = result.isSuccess
-                && item.path.hasPrefix("/")
-                && !identityProvider.exists(at: item.path)
-            if verified {
-                deleted.append(.permanentlyRemoved(
+            guard let before = await listedRuntimeIdentifiers(), before.contains(identifier) else {
+                failed.append(FailedItem(
                     path: "runtime:\(identifier)",
-                    expectedSize: item.size,
-                    verified: true
+                    error: "无法确认删除前的模拟器运行时状态",
+                    reason: .unknown,
+                    expectedSize: item.size
                 ))
-            } else {
+                continue
+            }
+
+            let result: ShellOutput
+            do {
+                result = try await shell.run(
+                    "xcrun",
+                    arguments: ["simctl", "runtime", "delete", identifier]
+                )
+            } catch {
+                failed.append(FailedItem(
+                    path: "runtime:\(identifier)",
+                    error: error.localizedDescription,
+                    reason: .unknown,
+                    expectedSize: item.size
+                ))
+                continue
+            }
+            guard result.isSuccess else {
                 let reason: FailureReason = result.stderr.localizedCaseInsensitiveContains("permission")
                     ? .permissionDenied : .unknown
                 failed.append(FailedItem(
                     path: "runtime:\(identifier)",
-                    error: result.isSuccess ? "命令返回成功，但无法确认目标已删除" : result.stderr,
+                    error: result.stderr,
                     reason: reason,
                     expectedSize: item.size
                 ))
+                continue
             }
+            guard let after = await listedRuntimeIdentifiers(), !after.contains(identifier) else {
+                failed.append(FailedItem(
+                    path: "runtime:\(identifier)",
+                    error: "命令返回成功，但无法确认模拟器运行时已删除",
+                    reason: .unknown,
+                    expectedSize: item.size
+                ))
+                continue
+            }
+            deleted.append(.permanentlyRemoved(
+                path: "runtime:\(identifier)",
+                expectedSize: item.size,
+                verified: true
+            ))
         }
 
         return CleanupReport(
@@ -261,6 +318,32 @@ public struct IOSSimulatorsModule: CleanerModule {
             failedItems: failed,
             dryRun: dryRun
         )
+    }
+
+    private func listedDeviceUDIDs() async -> Set<String>? {
+        guard let output = try? await shell.run(
+            "xcrun",
+            arguments: ["simctl", "list", "devices", "-j"]
+        ), output.isSuccess,
+        let data = output.stdout.data(using: .utf8),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let devices = json["devices"] as? [String: [[String: Any]]]
+        else { return nil }
+
+        return Set(devices.values.flatMap { $0 }.compactMap { $0["udid"] as? String })
+    }
+
+    private func listedRuntimeIdentifiers() async -> Set<String>? {
+        guard let output = try? await shell.run(
+            "xcrun",
+            arguments: ["simctl", "list", "runtimes", "-j"]
+        ), output.isSuccess,
+        let data = output.stdout.data(using: .utf8),
+        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let runtimes = json["runtimes"] as? [[String: Any]]
+        else { return nil }
+
+        return Set(runtimes.compactMap { $0["identifier"] as? String })
     }
 
     private func parseVersionString(from runtime: String) -> String {

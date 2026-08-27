@@ -214,9 +214,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
             module: .duplicateFiles,
             deletedItems: report.deletedItems,
             failedItems: report.failedItems + rejected,
-            dryRun: dryRun,
-            expectedSize: items.reduce(Int64(0)) { $0 + $1.size },
-            actualFreed: report.actualFreed
+            dryRun: dryRun
         )
     }
 
