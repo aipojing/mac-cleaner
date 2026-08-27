@@ -149,6 +149,72 @@ private func selectionItem(
 @MainActor
 @Suite("App uninstaller selection")
 struct AppUninstallerSelectionTests {
+    @Test("CleanupSummary 使用 report 成功事实并保留 dry-run 语义")
+    func cleanupSummaryUsesReportFactsAndDryRunWording() {
+        let report = CleanupReport(
+            module: .developerCaches,
+            deletedItems: [.previewed(path: "/preview", expectedSize: 100)],
+            failedItems: [
+                FailedItem(
+                    path: "/failed",
+                    error: "failed",
+                    reason: .unknown,
+                    expectedSize: 900
+                ),
+            ],
+            dryRun: true
+        )
+
+        let summary = CleanupSummary(reports: [report], dryRun: true)
+
+        #expect(summary.dryRun)
+        #expect(summary.expectedSize == 100, "失败目标不得进入 expected")
+        #expect(summary.actualFreed == 0)
+        #expect(summary.trashedSize == 0)
+        #expect(summary.completionTitle == "预览完成")
+        #expect(summary.primarySizeLabel == "预计可处理")
+    }
+
+    @Test("安全隔离与人工恢复失败原因具有明确图标")
+    func secureDeletionFailureIconsAreExhaustive() {
+        #expect(CleanupFailurePresentation.icon(for: .stagingFailed) == "shippingbox.fill")
+        #expect(CleanupFailurePresentation.icon(for: .recoveryRequired) == "lifepreserver.fill")
+    }
+
+    @Test("卸载完成展示模型区分 app/residual 并保留精确恢复路径")
+    func uninstallPresentationKeepsStructuredRecoveryPaths() {
+        let appRecovery = "/tmp/app-recovery"
+        let residualRecovery = "/tmp/residual-recovery"
+        let report = UninstallReport(
+            appName: "Demo",
+            appRemoved: false,
+            residualsRemoved: 0,
+            appFailure: FailedItem(
+                path: "/Applications/Demo.app",
+                error: "app failed",
+                reason: .recoveryRequired,
+                recoveryPath: appRecovery
+            ),
+            residualFailures: [
+                FailedItem(
+                    path: "/tmp/Demo.plist",
+                    error: "residual failed",
+                    reason: .recoveryRequired,
+                    recoveryPath: residualRecovery
+                ),
+            ],
+            bytesMovedToTrash: 0
+        )
+
+        let failures = report.failurePresentations
+
+        #expect(failures.count == 2)
+        #expect(failures[0].scope == "应用本体")
+        #expect(failures[0].recoveryPath == appRecovery)
+        #expect(failures[1].scope == "残留项")
+        #expect(failures[1].recoveryPath == residualRecovery)
+    }
+
     @Test("快照详情默认不选中，列表总计直接取 O(1) summary")
     func snapshotDetailsAreUnselectedAndTotalIsAvailable() async {
         let app = selectionApp()

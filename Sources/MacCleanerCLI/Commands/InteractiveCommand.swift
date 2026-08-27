@@ -100,7 +100,7 @@ public struct InteractiveCommand {
         // Step 7: Execute
         print("\n\(ANSIStyle.bold)🧹 开始清理...\(ANSIStyle.reset)\n")
 
-        var totalFreed: Int64 = 0
+        var reports: [CleanupReport] = []
         var grouped: [ModuleIdentifier: [CleanableItem]] = [:]
         for item in selectedItems {
             grouped[item.category, default: []].append(item)
@@ -111,7 +111,7 @@ public struct InteractiveCommand {
             print("  清理 \(module.displayName)...", terminator: "")
             fflush(stdout)
             let report = try await module.clean(items: items, dryRun: false)
-            totalFreed += report.totalFreed
+            reports.append(report)
             if report.failureCount > 0 {
                 print(" \(ANSIStyle.yellow)⚠\(ANSIStyle.reset) \(report.successCount)/\(items.count)")
                 for failed in report.failedItems {
@@ -124,7 +124,13 @@ public struct InteractiveCommand {
 
         // Step 8: Summary
         print("\n\(ANSIStyle.green)✨ 清理完成！\(ANSIStyle.reset)")
-        print("已回收空间: \(ANSIStyle.bold)\(ANSIStyle.coloredSize(totalFreed))\(ANSIStyle.reset)")
+        let facts = CleanupRunFacts(reports: reports, dryRun: false)
+        for line in CleanupCLIPresentation.lines(
+            for: facts,
+            formatSize: ANSIStyle.coloredSize
+        ) {
+            print(line)
+        }
     }
 
     private func runNonInteractive(modules: [any CleanerModule]) async throws {

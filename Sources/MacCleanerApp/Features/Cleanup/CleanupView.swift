@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import MacCleanerCore
 
 struct CleanupView: View {
@@ -53,15 +54,22 @@ struct CleanupView: View {
                 .font(.system(size: 48))
                 .foregroundStyle(summary.failureCount == 0 ? .green : .orange)
 
-            Text("清理完成")
+            Text(summary.completionTitle)
                 .font(.title2)
                 .fontWeight(.semibold)
 
             // 回收统计
             VStack(spacing: 6) {
-                if summary.actualFreed > 0 {
+                if summary.dryRun {
                     HStack {
-                        Text("已释放空间:")
+                        Text("\(summary.primarySizeLabel):")
+                        SizeLabel(bytes: summary.expectedSize)
+                            .fontWeight(.bold)
+                    }
+                    .font(.title3)
+                } else if summary.actualFreed > 0 {
+                    HStack {
+                        Text("\(summary.primarySizeLabel):")
                         SizeLabel(bytes: summary.actualFreed)
                             .fontWeight(.bold)
                     }
@@ -154,7 +162,7 @@ struct CleanupView: View {
             ForEach(Array(summary.failuresByReason.keys), id: \.rawValue) { reason in
                 let count = summary.failuresByReason[reason]?.count ?? 0
                 HStack(spacing: 4) {
-                    Image(systemName: iconForReason(reason))
+                    Image(systemName: CleanupFailurePresentation.icon(for: reason))
                         .frame(width: 14)
                     Text("\(reason.localizedDescription) (\(count) 项)")
                 }
@@ -168,16 +176,32 @@ struct CleanupView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(Array(items.prefix(20).enumerated()), id: \.offset) { _, item in
-                    HStack {
-                        Image(systemName: iconForReason(item.reason))
-                            .foregroundStyle(.red)
-                            .frame(width: 12)
-                        Text(shortenPath(item.path))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Text(item.reason.localizedDescription)
-                            .foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Image(systemName: CleanupFailurePresentation.icon(for: item.reason))
+                                .foregroundStyle(.red)
+                                .frame(width: 12)
+                            Text(shortenPath(item.path))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Text(item.reason.localizedDescription)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let recoveryPath = item.recoveryPath {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("需要恢复: \(recoveryPath)")
+                                    .foregroundStyle(.orange)
+                                    .lineLimit(2)
+                                    .textSelection(.enabled)
+                                Spacer()
+                                Button("在 Finder 中显示") {
+                                    revealInFinder(recoveryPath)
+                                }
+                                .buttonStyle(.link)
+                            }
+                            .padding(.leading, 18)
+                        }
                     }
                     .font(.caption2)
                 }
@@ -214,24 +238,16 @@ struct CleanupView: View {
         }
     }
 
-    private func iconForReason(_ reason: FailureReason) -> String {
-        switch reason {
-        case .permissionDenied: return "lock.fill"
-        case .fileInUse: return "person.fill"
-        case .notFound: return "questionmark.circle"
-        case .diskFull: return "externaldrive.fill"
-        case .unsafeTarget, .identityChanged, .identityUnavailable, .contentModified:
-            return "shield.slash.fill"
-        case .unknown: return "exclamationmark.circle"
-        }
-    }
-
     private func shortenPath(_ path: String) -> String {
         let home = DiskScanner.homeDirectory
         if path.hasPrefix(home) {
             return "~" + path.dropFirst(home.count)
         }
         return path
+    }
+
+    private func revealInFinder(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     private func formatSize(_ bytes: Int64) -> String {

@@ -107,6 +107,10 @@ struct CLICleanBehaviorTests {
         #expect(result.status == 0)
         #expect(result.output.contains(fakeDir))
         #expect(result.output.contains("试运行"))
+        #expect(result.output.contains("预计可处理:"))
+        #expect(!result.output.contains("预计可回收:"))
+        #expect(!result.output.contains("已回收"))
+        #expect(!result.output.contains("实际释放"))
     }
 
     @Test("CLI 自动清理跳过非明确归属的普通应用缓存")

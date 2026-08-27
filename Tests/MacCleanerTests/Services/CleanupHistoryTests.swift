@@ -102,6 +102,30 @@ struct CleanupHistoryTests {
         #expect(freed == 0) // Dry runs don't count
     }
 
+    @Test("dry-run 记录即使收到不一致 report 也不持久化已释放字节")
+    func dryRunRecordForcesFreedFactsToZero() async {
+        let tempPath = NSTemporaryDirectory() + "history-test-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tempPath) }
+        let store = CleanupHistoryStore(storePath: tempPath)
+        let inconsistentReport = CleanupReport(
+            module: .developerCaches,
+            deletedItems: [.permanentlyRemoved(
+                path: "/not-actually-removed-in-preview",
+                expectedSize: 500,
+                verified: true
+            )]
+        )
+
+        await store.record(reports: [inconsistentReport], dryRun: true)
+
+        let record = await store.allRecords.first
+        #expect(record?.dryRun == true)
+        #expect(record?.totalExpected == 500)
+        #expect(record?.totalFreed == 0)
+        #expect(record?.modules.first?.freed == 0)
+        #expect(await store.cumulativeFreed == 0)
+    }
+
     @Test("CleanupHistoryStore only accumulates actually freed bytes")
     func onlyAccumulatesActualFreed() async {
         let tempPath = NSTemporaryDirectory() + "history-test-\(UUID().uuidString).json"

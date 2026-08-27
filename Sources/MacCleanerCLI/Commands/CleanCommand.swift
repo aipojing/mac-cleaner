@@ -177,9 +177,7 @@ public struct CleanCommand: AsyncParsableCommand {
 
         print("\n\(ANSIStyle.bold)🧹 开始清理...\(ANSIStyle.reset)\n")
 
-        var totalFreed: Int64 = 0
-        var totalSuccess = 0
-        var totalFailed = 0
+        var reports: [CleanupReport] = []
         var failedModules: [(name: String, error: String)] = []
 
         // Group items by module
@@ -194,9 +192,7 @@ public struct CleanCommand: AsyncParsableCommand {
             fflush(stdout)
             do {
                 let report = try await module.clean(items: items, dryRun: dryRun)
-                totalFreed += report.totalFreed
-                totalSuccess += report.successCount
-                totalFailed += report.failureCount
+                reports.append(report)
 
                 if report.failureCount > 0 {
                     print(" \(ANSIStyle.yellow)⚠\(ANSIStyle.reset) \(report.successCount) 成功, \(report.failureCount) 失败")
@@ -210,13 +206,18 @@ public struct CleanCommand: AsyncParsableCommand {
             }
         }
 
+        let facts = CleanupRunFacts(reports: reports, dryRun: dryRun)
         print("")
         if dryRun {
             print("\(ANSIStyle.yellow)⚠ 试运行模式 — 以上操作未实际执行\(ANSIStyle.reset)")
-            print("预计可回收: \(ANSIStyle.coloredSize(totalFreed))")
         } else {
             print("\(ANSIStyle.green)✨ 清理完成\(ANSIStyle.reset)")
-            print("已回收: \(ANSIStyle.coloredSize(totalFreed))  成功: \(totalSuccess)  失败: \(totalFailed)")
+        }
+        for line in CleanupCLIPresentation.lines(
+            for: facts,
+            formatSize: ANSIStyle.coloredSize
+        ) {
+            print(line)
         }
 
         if !failedModules.isEmpty {

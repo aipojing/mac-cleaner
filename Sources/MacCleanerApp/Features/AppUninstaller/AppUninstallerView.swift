@@ -1,6 +1,43 @@
 import SwiftUI
+import AppKit
 import MacCleanerCore
 import UniformTypeIdentifiers
+
+struct UninstallFailurePresentation: Identifiable {
+    let id: String
+    let scope: String
+    let path: String
+    let error: String
+    let reason: FailureReason
+    let recoveryPath: String?
+}
+
+extension UninstallReport {
+    var failurePresentations: [UninstallFailurePresentation] {
+        var result: [UninstallFailurePresentation] = []
+        if let appFailure {
+            result.append(UninstallFailurePresentation(
+                id: "app:\(appFailure.path)",
+                scope: "应用本体",
+                path: appFailure.path,
+                error: appFailure.error,
+                reason: appFailure.reason,
+                recoveryPath: appFailure.recoveryPath
+            ))
+        }
+        result.append(contentsOf: residualFailures.enumerated().map { index, failure in
+            UninstallFailurePresentation(
+                id: "residual:\(index):\(failure.path)",
+                scope: "残留项",
+                path: failure.path,
+                error: failure.error,
+                reason: failure.reason,
+                recoveryPath: failure.recoveryPath
+            )
+        })
+        return result
+    }
+}
 
 struct AppUninstallerView: View {
     @Bindable var viewModel: AppUninstallerViewModel
@@ -24,16 +61,102 @@ struct AppUninstallerView: View {
         }
         .onAppear { viewModel.loadApps() }
         .onDisappear { viewModel.endSession() }
-        .alert("卸载完成", isPresented: .init(
+        .sheet(isPresented: .init(
             get: { viewModel.report != nil },
             set: { if !$0 { viewModel.report = nil } }
         )) {
-            Button("好") { viewModel.report = nil }
-        } message: {
-            if let r = viewModel.report {
-                Text("已移入废纸篓 \(SizeFormatter.format(bytes: r.bytesMovedToTrash))\n成功 \(r.residualsRemoved) 项，失败 \(r.failures) 项\n清空废纸篓后空间才会真正释放")
+            if let report = viewModel.report {
+                uninstallCompletion(report)
             }
         }
+    }
+
+    private func uninstallCompletion(_ report: UninstallReport) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: report.failures == 0
+                      ? "checkmark.circle.fill"
+                      : "exclamationmark.triangle.fill")
+                    .font(.title)
+                    .foregroundStyle(report.failures == 0 ? .green : .orange)
+                Text("卸载完成")
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                Spacer()
+            }
+
+            if report.appRemoved || report.residualsRemoved > 0 {
+                Text("已移入废纸篓 \(SizeFormatter.format(bytes: report.bytesMovedToTrash))")
+                    .font(.headline)
+                Text("清空废纸篓后空间才会真正释放")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text("应用本体 \(report.appRemoved ? "成功" : "未移除") · 残留成功 \(report.residualsRemoved) 项 · 失败 \(report.failures) 项")
+                .font(.callout)
+
+            let failures = report.failurePresentations
+            if !failures.isEmpty {
+                Divider()
+                Text("失败详情")
+                    .font(.headline)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(failures) { failure in
+                            uninstallFailureRow(failure)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+
+            HStack {
+                Spacer()
+                Button("好") { viewModel.report = nil }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+
+    private func uninstallFailureRow(_ failure: UninstallFailurePresentation) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: CleanupFailurePresentation.icon(for: failure.reason))
+                    .foregroundStyle(.red)
+                Text(failure.scope)
+                    .fontWeight(.semibold)
+                Text(failure.reason.localizedDescription)
+                    .foregroundStyle(.secondary)
+            }
+            Text(failure.path)
+                .font(.caption)
+                .textSelection(.enabled)
+            Text(failure.error)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            if let recoveryPath = failure.recoveryPath {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("需要恢复: \(recoveryPath)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button("在 Finder 中显示") {
+                        revealInFinder(recoveryPath)
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+        }
+        .padding(10)
+        .background(.gray.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func revealInFinder(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     /// 应用列表加载中：全区域居中提示
