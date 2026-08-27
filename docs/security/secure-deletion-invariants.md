@@ -1,32 +1,38 @@
-# 安全删除不变量
+# 安全删除与命令清理不变量
 
-本文描述 DevClean 对用户所选清理目标采用的对象绑定、隔离、删除、回滚与报告契约，
-以及这套契约明确不覆盖的威胁。实现入口位于 `DeletionGuard`、`Deleter`、
-`SecureDeletionExecutor` 和 `POSIXSecureDeletionFileSystem`。
+本文首先描述 DevClean 对由 `Deleter` / `AppUninstaller` 执行的 filesystem-path deletion
+targets 采用的对象绑定、隔离、删除、回滚与报告契约，再单列不属于该链路的 iOS 模拟器
+命令清理和 Docker 磁盘镜像提示行为，以及这些契约明确不覆盖的威胁。文件路径实现入口位于
+`DeletionGuard`、`Deleter`、`SecureDeletionExecutor` 和
+`POSIXSecureDeletionFileSystem`。
 
-删除链路为：
+文件系统路径删除链路为：
 
 ```text
 用户选择 / CLI 参数
-  → 模块固定策略与允许根
+  → filesystem-path 模块固定策略与允许根
   → DeletionGuard 绑定目标身份
   → SecureDeletionExecutor 排他隔离到私有 stage
   → permanent: 私有 quarantine + fd-relative unlinkat
     或 trash: 只把 staged path 交给 Foundation Trash
 ```
 
-## 1. 权限与目标绑定
+该流程图不适用于 `IOSSimulatorsModule` 的 `simctl` 命令对象，也不适用于产品不会直接删除的
+Docker disk-image。两者的真实契约见第 5 节。
 
-- 模块先应用自身的固定选择、ownership/association 与内容策略；这些规则只能缩小候选，
+## 1. 文件路径权限与目标绑定
+
+- 进入 `Deleter` / `AppUninstaller` 的 filesystem-path 模块先应用自身的固定选择、
+  ownership/association 与内容策略；这些规则只能缩小候选，
   不能添加 `DeletionPolicyCatalog` 允许根以外的删除权限。
-- 每个候选必须通过一次 `DeletionGuard`。成功结果携带：解析后的 canonical parent、从原始
-  输入取得且已验证为单一安全组件的 no-follow final component，以及当前对象的
-  device、inode、kind identity。缺少扫描 identity、身份变化、越界、受保护路径或
-  symlink 均 fail closed。
+- 每个进入上述文件路径删除链的候选必须通过一次 `DeletionGuard`。成功结果携带：解析后的
+  canonical parent、从原始输入取得且已验证为单一安全组件的 no-follow final component，
+  以及当前对象的 device、inode、kind identity。缺少扫描 identity、身份变化、越界、
+  受保护路径或 symlink 均 fail closed。
 - 对内容漂移敏感的模块还携带扫描时的 mtime（纳秒）与 logical size fingerprint；
   不完整 fingerprint 不会被伪装成强校验。
 - AI 结论、清理规则、应用 ownership/association、CLI `--yes` 和 SwiftUI 选择状态都不能
-  修改允许根，也不能绕过 guard 或 executor。`--yes` 只跳过交互确认。
+  修改文件路径允许根，也不能绕过 guard 或 executor。`--yes` 只跳过交互确认。
 
 ## 2. Stage 隔离
 
@@ -67,19 +73,44 @@
 - CLI 和 SwiftUI 展示 exact recovery path，并只提供 Finder reveal；产品不会自动移动、
   重命名、恢复或删除 recovery bundle。非空 recovery stage 不进入普通 cleanup。
 
-## 5. Dry-run 与报告事实
+## 5. 非文件路径执行面
 
-- dry-run 只执行模块候选策略、`DeletionGuard` 和适用的内容漂移检查，然后生成 preview。
-  它对每个条目的 executor 调用数为零，也不会创建 stage、调用 Trash、执行 unlink/rename，
-  或为了清理候选而写入/清除缓存。
+### iOS 模拟器
+
+- `IOSSimulatorsModule` 的设备与 runtime 是 command-backed 对象，不进入 `DeletionGuard`、
+  `Deleter`、`SecureDeletionExecutor`、stage 或 quarantine，也不享有 device/inode/no-follow
+  保证。
+- 模块只接受严格解析且无重复的 UDID / runtime identifier。non-dry 删除前必须从
+  authoritative `simctl list devices -j` / `simctl list runtimes -j` 状态确认 identifier
+  存在；随后只把该 identifier 作为 `xcrun simctl delete` 或
+  `xcrun simctl runtime delete` 的独立参数。
+- 删除后必须再次读取并严格解析 authoritative `simctl` 状态。只有删除命令成功且对应
+  identifier 已消失才报告为 verified；命令失败、前后状态无法解析、删除前不存在或删除后
+  仍存在都 fail closed，且不归属 `actualFreed`。
+
+### Docker 磁盘镜像
+
+- `disk-image` 候选只在 dry-run 中生成 preview；non-dry 不调用文件删除、Docker 命令或
+  `SecureDeletionExecutor`，而是返回“在 Docker Desktop 中处理”的结构化失败提示。
+- Docker 的常规 cache、log 与 buildx 文件系统候选才进入第 1–4 节的
+  `DeletionGuard → SecureDeletionExecutor` 链路。
+
+## 6. Dry-run 与报告事实
+
+- 对 filesystem-path 候选，dry-run 只执行模块候选策略、`DeletionGuard` 和适用的内容漂移
+  检查，然后生成 preview。它对每个条目的 executor 调用数为零，也不会创建 stage、调用
+  Trash、执行 unlink/rename，或为了清理候选而写入/清除缓存。
+- 对模拟器命令对象，dry-run 只验证选择 payload 中严格的 UDID / runtime identifier 并生成
+  preview，不调用删除命令；删除前后 authoritative state verification 是 non-dry 删除契约。
+  Docker disk-image 的 dry-run 同样只生成 preview。
 - `CleanupReport` 区分三类事实：preview/成功处理的 `expectedSize`、已验证永久删除的
   `actualFreed`、已验证移入废纸篓的 `trashedSize`。失败目标不进入 expected；trash 在用户
   清空废纸篓前不是已释放空间，history 也只累计 actual freed。
 
-## 6. 威胁边界
+## 7. 威胁边界
 
 DevClean 以当前用户权限运行，不获得额外 entitlement、root 权限或跨用户权限。随机 `0700`
-stage/quarantine 隔离并不构成针对当前 same-UID 恶意进程的权限边界。
+filesystem-path stage/quarantine 隔离并不构成针对当前 same-UID 恶意进程的权限边界。
 
 本设计保护的重点是陈旧扫描结果、普通同名替换竞态、预持有旧 target-directory fd 的并发
 写入，以及可检测的 stage/identity/fingerprint 漂移。它不宣称能够击败完全控制当前账户、
@@ -87,7 +118,10 @@ stage/quarantine 隔离并不构成针对当前 same-UID 恶意进程的权限�
 的恶意进程。检测到的漂移会 fail closed，但没有按 inode 条件执行的系统调用时，事后检测
 不能被描述成对恶意 same-UID 交换的原子防护。
 
-## 7. Core 删除原语核对
+这些 filesystem-path 限定不应被解读为 `simctl` 命令对象的 inode 级保护；模拟器的可信事实
+来自严格 identifier 与删除前后的 authoritative `simctl` 状态。
+
+## 8. Core 删除原语核对
 
 `rg -n "removeItem\\(|trashItem\\(" Sources/MacCleanerCore` 的预期结果只有：
 
@@ -101,7 +135,7 @@ stage/quarantine 隔离并不构成针对当前 same-UID 恶意进程的权限�
 调用 `FileManager.removeItem`。若 grep 结果新增，必须逐项证明对象所有权与边界，或接入上述
 guard/stage/executor 链路。
 
-## 8. 测试安全
+## 9. 测试安全
 
 - 会执行真实 permanent/POSIX 删除的测试只能操作
   `FileManager.default.temporaryDirectory` / `NSTemporaryDirectory()` 下带 UUID 的精确 fixture。

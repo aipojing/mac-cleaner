@@ -2,6 +2,10 @@
 
 ## 结果
 
+- Round 1 文档审查后，README 与安全不变量已把 `DeletionGuard → stage` 契约明确限定为
+  `Deleter` / `AppUninstaller` 的 filesystem-path deletion targets。iOS 模拟器现单列为严格
+  UDID/runtime identifier + 删除前后 authoritative `simctl` 状态验证；Docker disk-image
+  现单列为 dry-run preview、non-dry 人工处理失败。没有修改生产代码。
 - README 新增安全删除概览与完整不变量文档链接，同时明确同 UID / 调试进程威胁边界，
   没有声称随机私有目录构成权限边界。
 - 新增 `docs/security/secure-deletion-invariants.md`，记录 guard 身份绑定、stage/quarantine、
@@ -116,3 +120,7 @@ quarantine 下的绑定名称。
 除唯一 internal ApplicationCaches deleter seam 和测试安全化外，生产变更仅为文档/注释。
 未在真实 home、`/Applications`、`/Library` 或 `~/.Trash` 做 non-dry-run 操作；唯一真实
 home 命令严格带 `--dry-run`。
+
+Round 1 修复只改 README、安全不变量与本报告；filesystem-path 的 same-UID/final-window
+限制和 README 的 API Key/preferences wording 均保持不变。修复后文档 grep、`swift build`
+与 `git diff --check` 均为 PASS。
