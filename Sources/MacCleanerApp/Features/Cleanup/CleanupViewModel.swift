@@ -64,6 +64,36 @@ enum CleanupFailurePresentation {
     }
 }
 
+struct CleanupFailureDetailsPresentation {
+    struct Detail {
+        let item: FailedItem
+        var finderRevealPath: String? { item.recoveryPath }
+    }
+
+    let visibleDetails: [Detail]
+    let hiddenOrdinaryCount: Int
+
+    init(items: [FailedItem]) {
+        var visibleDetails: [Detail] = []
+        var visibleOrdinaryCount = 0
+        var hiddenOrdinaryCount = 0
+
+        for item in items {
+            if item.recoveryPath != nil || visibleOrdinaryCount < 20 {
+                visibleDetails.append(Detail(item: item))
+                if item.recoveryPath == nil {
+                    visibleOrdinaryCount += 1
+                }
+            } else {
+                hiddenOrdinaryCount += 1
+            }
+        }
+
+        self.visibleDetails = visibleDetails
+        self.hiddenOrdinaryCount = hiddenOrdinaryCount
+    }
+}
+
 @Observable
 @MainActor
 final class CleanupViewModel {

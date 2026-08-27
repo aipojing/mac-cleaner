@@ -173,12 +173,46 @@ struct AppUninstallerSelectionTests {
         #expect(summary.trashedSize == 0)
         #expect(summary.completionTitle == "预览完成")
         #expect(summary.primarySizeLabel == "预计可处理")
+        #expect(!summary.hasDiscrepancy)
     }
 
     @Test("安全隔离与人工恢复失败原因具有明确图标")
     func secureDeletionFailureIconsAreExhaustive() {
         #expect(CleanupFailurePresentation.icon(for: .stagingFailed) == "shippingbox.fill")
         #expect(CleanupFailurePresentation.icon(for: .recoveryRequired) == "lifepreserver.fill")
+    }
+
+    @Test("普通失败上限不会截断后置恢复路径与 Finder 动作")
+    func ordinaryFailureLimitKeepsLateRecoveryDetailsVisible() {
+        var failures = (0..<20).map { index in
+            FailedItem(
+                path: "/ordinary/\(index)",
+                error: "ordinary failure",
+                reason: .unknown
+            )
+        }
+        let recoveryPath = "/tmp/late-recovery-bundle"
+        failures.append(FailedItem(
+            path: "/late-recovery",
+            error: "manual recovery required",
+            reason: .recoveryRequired,
+            recoveryPath: recoveryPath
+        ))
+        failures.append(FailedItem(
+            path: "/ordinary/overflow",
+            error: "ordinary overflow",
+            reason: .unknown
+        ))
+
+        let presentation = CleanupFailureDetailsPresentation(items: failures)
+        let recoveryDetail = presentation.visibleDetails.first {
+            $0.item.path == "/late-recovery"
+        }
+
+        #expect(presentation.visibleDetails.count == 21)
+        #expect(presentation.hiddenOrdinaryCount == 1)
+        #expect(recoveryDetail?.item.recoveryPath == recoveryPath)
+        #expect(recoveryDetail?.finderRevealPath == recoveryPath)
     }
 
     @Test("卸载完成展示模型区分 app/residual 并保留精确恢复路径")

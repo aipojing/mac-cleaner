@@ -173,9 +173,11 @@ struct CleanupView: View {
     }
 
     private func failureDetailsList(items: [FailedItem]) -> some View {
-        ScrollView {
+        let presentation = CleanupFailureDetailsPresentation(items: items)
+        return ScrollView {
             VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(items.prefix(20).enumerated()), id: \.offset) { _, item in
+                ForEach(Array(presentation.visibleDetails.enumerated()), id: \.offset) { _, detail in
+                    let item = detail.item
                     VStack(alignment: .leading, spacing: 3) {
                         HStack {
                             Image(systemName: CleanupFailurePresentation.icon(for: item.reason))
@@ -188,7 +190,7 @@ struct CleanupView: View {
                             Text(item.reason.localizedDescription)
                                 .foregroundStyle(.secondary)
                         }
-                        if let recoveryPath = item.recoveryPath {
+                        if let recoveryPath = detail.finderRevealPath {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text("需要恢复: \(recoveryPath)")
                                     .foregroundStyle(.orange)
@@ -205,8 +207,8 @@ struct CleanupView: View {
                     }
                     .font(.caption2)
                 }
-                if items.count > 20 {
-                    Text("... 还有 \(items.count - 20) 项")
+                if presentation.hiddenOrdinaryCount > 0 {
+                    Text("... 还有 \(presentation.hiddenOrdinaryCount) 项普通失败")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
