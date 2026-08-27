@@ -73,6 +73,246 @@ struct SecureDeletionExecutorTests {
         }
     }
 
+    @Test("child swap after identity never deletes the replacement or reports cleaned")
+    func rejectsRegularChildSwapBeforeIsolation() throws {
+        try withFixture { root in
+            let tree = root.appendingPathComponent("tree")
+            try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: false)
+            let child = tree.appendingPathComponent("victim")
+            let escaped = root.appendingPathComponent("escaped-original")
+            #expect(FileManager.default.createFile(
+                atPath: child.path,
+                contents: Data("original".utf8)
+            ))
+            let snapshot = try snapshot(of: tree)
+            let posix = POSIXSecureDeletionFileSystem()
+            let rootFD = try posix.openDirectory(path: root.path)
+            defer { posix.close(rootFD) }
+            let heldTreeFD = try posix.openDirectory(path: tree.path)
+            defer { posix.close(heldTreeFD) }
+            let tracking = TrackingSecureDeletionFileSystem()
+            let hooks = SecureDeletionHooks(afterChildIdentityBeforeIsolation: { name in
+                guard name == "victim" else { return }
+                do {
+                    try posix.rename(
+                        fromParentFD: heldTreeFD,
+                        fromName: "victim",
+                        toParentFD: rootFD,
+                        toName: "escaped-original"
+                    )
+                    try createRelativeFile(
+                        parentFD: heldTreeFD,
+                        name: "victim",
+                        contents: Data("replacement".utf8)
+                    )
+                } catch {
+                    Issue.record("could not arrange child swap: \(error)")
+                }
+            })
+
+            let result = SecureDeletionExecutor(fileSystem: tracking, hooks: hooks).execute(
+                target: snapshot.target,
+                expectedSize: 8,
+                expectedFingerprint: snapshot.fingerprint,
+                mode: .permanent
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("child swap must fail closed")
+                return
+            }
+            #expect(failure.reason == .identityChanged)
+            #expect(try Data(contentsOf: escaped) == Data("original".utf8))
+            #expect(try Data(contentsOf: child) == Data("replacement".utf8))
+            #expect(stageNames(in: root).isEmpty)
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
+    @Test("directory swap after final identity never deletes the replacement or reports cleaned")
+    func rejectsChildDirectorySwapBeforeRemoval() throws {
+        try withFixture { root in
+            let tree = root.appendingPathComponent("tree")
+            let child = tree.appendingPathComponent("victim-directory")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            let snapshot = try snapshot(of: tree)
+            let posix = POSIXSecureDeletionFileSystem()
+            let rootFD = try posix.openDirectory(path: root.path)
+            defer { posix.close(rootFD) }
+            let heldTreeFD = try posix.openDirectory(path: tree.path)
+            defer { posix.close(heldTreeFD) }
+            let tracking = TrackingSecureDeletionFileSystem()
+            let hooks = SecureDeletionHooks(
+                afterChildDirectoryIdentityBeforeRemoval: { name in
+                    guard name == "victim-directory" else { return }
+                    do {
+                        do {
+                            try posix.rename(
+                                fromParentFD: heldTreeFD,
+                                fromName: "victim-directory",
+                                toParentFD: rootFD,
+                                toName: "escaped-directory"
+                            )
+                        } catch let error as SecureDeletionFileSystemError where error.code == ENOENT {
+                            // The quarantine implementation has already moved A away.
+                        }
+                        try posix.createDirectory(
+                            parentFD: heldTreeFD,
+                            name: "victim-directory",
+                            mode: 0o700
+                        )
+                    } catch {
+                        Issue.record("could not arrange child-directory swap: \(error)")
+                    }
+                }
+            )
+
+            let result = SecureDeletionExecutor(fileSystem: tracking, hooks: hooks).execute(
+                target: snapshot.target,
+                expectedSize: 0,
+                expectedFingerprint: snapshot.fingerprint,
+                mode: .permanent
+            )
+
+            guard case .failed = result else {
+                Issue.record("child-directory swap must fail closed")
+                return
+            }
+            var isDirectory: ObjCBool = false
+            #expect(FileManager.default.fileExists(atPath: child.path, isDirectory: &isDirectory))
+            #expect(isDirectory.boolValue)
+            #expect(stageNames(in: root).isEmpty)
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
+    @Test("enumerated quarantine file swap fails closed without deleting replacement")
+    func rejectsQuarantinedRootFileSwapBeforeRemoval() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            let escaped = root.appendingPathComponent("escaped-original")
+            #expect(FileManager.default.createFile(
+                atPath: file.path,
+                contents: Data("original".utf8)
+            ))
+            let item = try snapshot(of: file)
+            let posix = POSIXSecureDeletionFileSystem()
+            let rootFD = try posix.openDirectory(path: root.path)
+            defer { posix.close(rootFD) }
+            let tracking = TrackingSecureDeletionFileSystem()
+            let replacementName = LockedBox<String?>(nil)
+            let replacementIdentity = LockedBox<FileIdentity?>(nil)
+            let hooks = SecureDeletionHooks(
+                afterIsolatedEntryBoundBeforeRemoval: { quarantineFD, name, identity in
+                    guard identity.kind == .regularFile, replacementName.value == nil else { return }
+                    do {
+                        try posix.rename(
+                            fromParentFD: quarantineFD,
+                            fromName: name,
+                            toParentFD: rootFD,
+                            toName: "escaped-original"
+                        )
+                        try createRelativeFile(
+                            parentFD: quarantineFD,
+                            name: name,
+                            contents: Data("replacement".utf8)
+                        )
+                        let identity = try posix.identity(parentFD: quarantineFD, name: name)
+                        replacementName.withLock { $0 = name }
+                        replacementIdentity.withLock { $0 = identity }
+                    } catch {
+                        Issue.record("could not arrange quarantine file swap: \(error)")
+                    }
+                }
+            )
+
+            let result = SecureDeletionExecutor(fileSystem: tracking, hooks: hooks).execute(
+                target: item.target,
+                expectedSize: 8,
+                expectedFingerprint: item.fingerprint,
+                mode: .permanent
+            )
+
+            guard case .failed = result else {
+                Issue.record("quarantine file swap must fail closed")
+                return
+            }
+            #expect(try Data(contentsOf: escaped) == Data("original".utf8))
+            let name = try #require(replacementName.value)
+            let replacement = try #require(quarantineEntry(in: root, name: name))
+            let expectedReplacementIdentity = try #require(replacementIdentity.value)
+            #expect(try Data(contentsOf: replacement) == Data("replacement".utf8))
+            #expect(try snapshot(of: replacement).target.identity
+                == expectedReplacementIdentity)
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
+    @Test("enumerated quarantine directory swap fails closed without deleting replacement")
+    func rejectsQuarantinedRootDirectorySwapBeforeRemoval() throws {
+        try withFixture { root in
+            let tree = root.appendingPathComponent("tree")
+            let escaped = root.appendingPathComponent("escaped-original-directory")
+            try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: false)
+            let item = try snapshot(of: tree)
+            let posix = POSIXSecureDeletionFileSystem()
+            let rootFD = try posix.openDirectory(path: root.path)
+            defer { posix.close(rootFD) }
+            let tracking = TrackingSecureDeletionFileSystem()
+            let replacementName = LockedBox<String?>(nil)
+            let replacementIdentity = LockedBox<FileIdentity?>(nil)
+            let hooks = SecureDeletionHooks(
+                afterIsolatedEntryBoundBeforeRemoval: { quarantineFD, name, identity in
+                    guard identity.kind == .directory, replacementName.value == nil else { return }
+                    do {
+                        try posix.rename(
+                            fromParentFD: quarantineFD,
+                            fromName: name,
+                            toParentFD: rootFD,
+                            toName: "escaped-original-directory"
+                        )
+                        try posix.createDirectory(
+                            parentFD: quarantineFD,
+                            name: name,
+                            mode: 0o700
+                        )
+                        let identity = try posix.identity(parentFD: quarantineFD, name: name)
+                        replacementName.withLock { $0 = name }
+                        replacementIdentity.withLock { $0 = identity }
+                    } catch {
+                        Issue.record("could not arrange quarantine directory swap: \(error)")
+                    }
+                }
+            )
+
+            let result = SecureDeletionExecutor(fileSystem: tracking, hooks: hooks).execute(
+                target: item.target,
+                expectedSize: 0,
+                expectedFingerprint: item.fingerprint,
+                mode: .permanent
+            )
+
+            guard case .failed = result else {
+                Issue.record("quarantine directory swap must fail closed")
+                return
+            }
+            #expect(FileManager.default.fileExists(atPath: escaped.path))
+            let name = try #require(replacementName.value)
+            let replacement = try #require(quarantineEntry(in: root, name: name))
+            let expectedReplacementIdentity = try #require(replacementIdentity.value)
+            var isDirectory: ObjCBool = false
+            #expect(FileManager.default.fileExists(atPath: replacement.path, isDirectory: &isDirectory))
+            #expect(isDirectory.boolValue)
+            #expect(try snapshot(of: replacement).target.identity
+                == expectedReplacementIdentity)
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
     @Test("root symlink is rejected without touching the link or destination")
     func rejectsRootSymlink() throws {
         try withFixture { root in
@@ -147,6 +387,89 @@ struct SecureDeletionExecutorTests {
             #expect(values.allSatisfy { !$0.0.contains("target-") })
             #expect(values.allSatisfy { $0.1 == mode_t(0o700) })
             #expect(stageNames(in: root).isEmpty)
+        }
+    }
+
+    @Test("stage replacement between create and open is rejected and preserved")
+    func bindsCreatedStageToOpenedDescriptor() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            #expect(FileManager.default.createFile(
+                atPath: file.path,
+                contents: Data("keep".utf8)
+            ))
+            let item = try snapshot(of: file)
+            let escapedStage = root.appendingPathComponent("escaped-created-stage")
+            let replacementStage = LockedBox<URL?>(nil)
+            let tracking = TrackingSecureDeletionFileSystem()
+            let hooks = SecureDeletionHooks(afterStageCreatedBeforeOpen: { stageName in
+                let stage = root.appendingPathComponent(stageName)
+                do {
+                    try FileManager.default.moveItem(at: stage, to: escapedStage)
+                    try FileManager.default.createDirectory(
+                        at: stage,
+                        withIntermediateDirectories: false,
+                        attributes: [.posixPermissions: NSNumber(value: 0o700)]
+                    )
+                    replacementStage.withLock { $0 = stage }
+                } catch {
+                    Issue.record("could not arrange create-open stage replacement: \(error)")
+                }
+            })
+
+            let result = SecureDeletionExecutor(
+                fileSystem: tracking,
+                hooks: hooks
+            ).execute(
+                target: item.target,
+                expectedSize: 4,
+                expectedFingerprint: item.fingerprint,
+                mode: .permanent
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("stage create-open replacement must fail closed")
+                return
+            }
+            #expect(failure.recoveryPath == nil)
+            #expect(try Data(contentsOf: file) == Data("keep".utf8))
+            #expect(FileManager.default.fileExists(atPath: escapedStage.path))
+            let replacement = try #require(replacementStage.value)
+            #expect(FileManager.default.fileExists(atPath: replacement.path))
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
+    @Test("quarantine open failure removes the bound intermediate directory")
+    func quarantineOpenFailureCleansUp() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            #expect(FileManager.default.createFile(
+                atPath: file.path,
+                contents: Data("keep".utf8)
+            ))
+            let item = try snapshot(of: file)
+            let tracking = TrackingSecureDeletionFileSystem(
+                relativeOpenFailurePrefix: ".mac-cleaner-delete-"
+            )
+
+            let result = SecureDeletionExecutor(fileSystem: tracking).execute(
+                target: item.target,
+                expectedSize: 4,
+                expectedFingerprint: item.fingerprint,
+                mode: .permanent
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("expected quarantine open failure")
+                return
+            }
+            #expect(failure.reason == .permissionDenied)
+            #expect(try Data(contentsOf: file) == Data("keep".utf8))
+            #expect(stageNames(in: root).isEmpty)
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
         }
     }
 
@@ -385,6 +708,136 @@ struct SecureDeletionExecutorTests {
         }
     }
 
+    @Test("recovery path is withheld when staged target was replaced")
+    func rollbackNeverPublishesReplacementRecoveryPath() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            let escaped = root.appendingPathComponent("escaped-original")
+            #expect(FileManager.default.createFile(
+                atPath: file.path,
+                contents: Data("original".utf8)
+            ))
+            let item = try snapshot(of: file)
+            let tracking = TrackingSecureDeletionFileSystem()
+            let stagedReplacement = LockedBox<URL?>(nil)
+            let hooks = SecureDeletionHooks(afterStagingBeforeIdentityCheck: {
+                guard let stageName = stageNames(in: root).only else {
+                    Issue.record("missing active stage")
+                    return
+                }
+                let stagedFile = root.appendingPathComponent(stageName)
+                    .appendingPathComponent("target")
+                do {
+                    try FileManager.default.moveItem(at: stagedFile, to: escaped)
+                    #expect(FileManager.default.createFile(
+                        atPath: stagedFile.path,
+                        contents: Data("replacement".utf8)
+                    ))
+                    #expect(FileManager.default.createFile(
+                        atPath: file.path,
+                        contents: Data("placeholder".utf8)
+                    ))
+                    stagedReplacement.withLock { $0 = stagedFile }
+                } catch {
+                    Issue.record("could not arrange staged replacement: \(error)")
+                }
+            })
+
+            let result = SecureDeletionExecutor(
+                fileSystem: tracking,
+                hooks: hooks
+            ).execute(
+                target: item.target,
+                expectedSize: 8,
+                expectedFingerprint: item.fingerprint,
+                mode: .permanent
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("expected conservative recovery failure")
+                return
+            }
+            #expect(failure.reason == .recoveryRequired)
+            #expect(failure.recoveryPath == nil)
+            #expect(try Data(contentsOf: file) == Data("placeholder".utf8))
+            #expect(try Data(contentsOf: escaped) == Data("original".utf8))
+            let replacement = try #require(stagedReplacement.value)
+            #expect(try Data(contentsOf: replacement) == Data("replacement".utf8))
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
+    @Test("recovery path is withheld when the stage directory binding changed")
+    func rollbackNeverPublishesPathThroughReplacementStage() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            #expect(FileManager.default.createFile(
+                atPath: file.path,
+                contents: Data("original".utf8)
+            ))
+            let item = try snapshot(of: file)
+            let escapedStage = root.appendingPathComponent("escaped-stage")
+            let replacementStage = LockedBox<URL?>(nil)
+            let tracking = TrackingSecureDeletionFileSystem()
+            let hooks = SecureDeletionHooks(afterStagingBeforeIdentityCheck: {
+                guard let stageName = stageNames(in: root).only else {
+                    Issue.record("missing active stage")
+                    return
+                }
+                let stage = root.appendingPathComponent(stageName)
+                do {
+                    try FileManager.default.moveItem(at: stage, to: escapedStage)
+                    try overwritePreservingInode(
+                        escapedStage.appendingPathComponent("target"),
+                        contents: Data("changed".utf8)
+                    )
+                    #expect(FileManager.default.createFile(
+                        atPath: file.path,
+                        contents: Data("placeholder".utf8)
+                    ))
+                    try FileManager.default.createDirectory(
+                        at: stage,
+                        withIntermediateDirectories: false,
+                        attributes: [.posixPermissions: NSNumber(value: 0o700)]
+                    )
+                    #expect(FileManager.default.createFile(
+                        atPath: stage.appendingPathComponent("target").path,
+                        contents: Data("replacement".utf8)
+                    ))
+                    replacementStage.withLock { $0 = stage }
+                } catch {
+                    Issue.record("could not arrange replacement stage recovery: \(error)")
+                }
+            })
+
+            let result = SecureDeletionExecutor(
+                fileSystem: tracking,
+                hooks: hooks
+            ).execute(
+                target: item.target,
+                expectedSize: 8,
+                expectedFingerprint: item.fingerprint,
+                mode: .permanent
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("expected recovery-required failure")
+                return
+            }
+            #expect(failure.reason == .recoveryRequired)
+            #expect(failure.recoveryPath == nil)
+            #expect(try Data(contentsOf: file) == Data("placeholder".utf8))
+            #expect(try Data(contentsOf: escapedStage.appendingPathComponent("target"))
+                == Data("changed".utf8))
+            let replacement = try #require(replacementStage.value)
+            #expect(try Data(contentsOf: replacement.appendingPathComponent("target"))
+                == Data("replacement".utf8))
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
     @Test("trash receives only staged path and reports moved bytes without freed bytes")
     func trashUsesStagedPath() throws {
         try withFixture { root in
@@ -423,6 +876,169 @@ struct SecureDeletionExecutorTests {
             #expect(cleaned.verified)
             #expect(!FileManager.default.fileExists(atPath: file.path))
             #expect(stageNames(in: root).isEmpty)
+        }
+    }
+
+    @Test("stage replacement before trash is rejected without invoking handler on replacement")
+    func trashRejectsReplacedStageBeforeHandler() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            #expect(FileManager.default.createFile(
+                atPath: file.path,
+                contents: Data("original".utf8)
+            ))
+            let item = try snapshot(of: file)
+            let escapedStage = root.appendingPathComponent("escaped-trash-stage")
+            let replacementStage = LockedBox<URL?>(nil)
+            let handlerCalled = LockedBox(false)
+            let tracking = TrackingSecureDeletionFileSystem()
+            let hooks = SecureDeletionHooks(beforeTrashStageBindingCheck: { stageName in
+                let stage = root.appendingPathComponent(stageName)
+                do {
+                    try FileManager.default.moveItem(at: stage, to: escapedStage)
+                    try FileManager.default.createDirectory(
+                        at: stage,
+                        withIntermediateDirectories: false,
+                        attributes: [.posixPermissions: NSNumber(value: 0o700)]
+                    )
+                    #expect(FileManager.default.createFile(
+                        atPath: stage.appendingPathComponent("target").path,
+                        contents: Data("replacement".utf8)
+                    ))
+                    replacementStage.withLock { $0 = stage }
+                } catch {
+                    Issue.record("could not arrange pre-trash stage replacement: \(error)")
+                }
+            })
+            let executor = SecureDeletionExecutor(
+                fileSystem: tracking,
+                hooks: hooks,
+                trashItem: { replacementURL in
+                    handlerCalled.withLock { $0 = true }
+                    try FileManager.default.removeItem(at: replacementURL)
+                }
+            )
+
+            let result = executor.execute(
+                target: item.target,
+                expectedSize: 8,
+                expectedFingerprint: item.fingerprint,
+                mode: .trash
+            )
+
+            guard case .failed = result else {
+                Issue.record("replaced trash stage must fail closed")
+                return
+            }
+            #expect(!handlerCalled.value)
+            #expect(try Data(contentsOf: file) == Data("original".utf8))
+            let replacement = try #require(replacementStage.value)
+            #expect(try Data(contentsOf: replacement.appendingPathComponent("target"))
+                == Data("replacement".utf8))
+            #expect(FileManager.default.fileExists(atPath: escapedStage.path))
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
+    @Test("stage replacement after trash is detected and replacement remains untouched")
+    func trashVerifiesStageBindingAfterHandler() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            #expect(FileManager.default.createFile(
+                atPath: file.path,
+                contents: Data("original".utf8)
+            ))
+            let item = try snapshot(of: file)
+            let escapedStage = root.appendingPathComponent("escaped-post-trash-stage")
+            let replacementStage = LockedBox<URL?>(nil)
+            let tracking = TrackingSecureDeletionFileSystem()
+            let executor = SecureDeletionExecutor(
+                fileSystem: tracking,
+                trashItem: { stagedURL in
+                    try FileManager.default.removeItem(at: stagedURL)
+                    let stage = stagedURL.deletingLastPathComponent()
+                    try FileManager.default.moveItem(at: stage, to: escapedStage)
+                    try FileManager.default.createDirectory(
+                        at: stage,
+                        withIntermediateDirectories: false,
+                        attributes: [.posixPermissions: NSNumber(value: 0o700)]
+                    )
+                    #expect(FileManager.default.createFile(
+                        atPath: stage.appendingPathComponent("target").path,
+                        contents: Data("replacement".utf8)
+                    ))
+                    replacementStage.withLock { $0 = stage }
+                }
+            )
+
+            let result = executor.execute(
+                target: item.target,
+                expectedSize: 8,
+                expectedFingerprint: item.fingerprint,
+                mode: .trash
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("post-trash stage replacement must fail closed")
+                return
+            }
+            #expect(failure.recoveryPath == nil)
+            let replacement = try #require(replacementStage.value)
+            #expect(try Data(contentsOf: replacement.appendingPathComponent("target"))
+                == Data("replacement".utf8))
+            #expect(FileManager.default.fileExists(atPath: escapedStage.path))
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+        }
+    }
+
+    @Test("cleanup never removes a replacement stage directory")
+    func cleanupPreservesReplacedStage() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            #expect(FileManager.default.createFile(atPath: file.path, contents: Data()))
+            let item = try snapshot(of: file)
+            let escapedStage = root.appendingPathComponent("escaped-cleanup-stage")
+            let replacementStage = LockedBox<URL?>(nil)
+            let tracking = TrackingSecureDeletionFileSystem()
+            let didReplace = LockedBox(false)
+            let hooks = SecureDeletionHooks(beforeStageCleanupBindingCheck: { stageName in
+                guard !didReplace.value else { return }
+                didReplace.withLock { $0 = true }
+                let stage = root.appendingPathComponent(stageName)
+                do {
+                    try FileManager.default.moveItem(at: stage, to: escapedStage)
+                    try FileManager.default.createDirectory(
+                        at: stage,
+                        withIntermediateDirectories: false,
+                        attributes: [.posixPermissions: NSNumber(value: 0o700)]
+                    )
+                    replacementStage.withLock { $0 = stage }
+                } catch {
+                    Issue.record("could not arrange cleanup stage replacement: \(error)")
+                }
+            })
+
+            let result = SecureDeletionExecutor(
+                fileSystem: tracking,
+                hooks: hooks
+            ).execute(
+                target: item.target,
+                expectedSize: 0,
+                expectedFingerprint: item.fingerprint,
+                mode: .permanent
+            )
+
+            guard case .cleaned = result else {
+                Issue.record("target deletion should remain a truthful success")
+                return
+            }
+            let replacement = try #require(replacementStage.value)
+            #expect(FileManager.default.fileExists(atPath: replacement.path))
+            #expect(FileManager.default.fileExists(atPath: escapedStage.path))
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
         }
     }
 
@@ -772,6 +1388,16 @@ private func stageNames(in root: URL) -> [String] {
         .sorted() ?? []
 }
 
+private func quarantineEntry(in root: URL, name: String) -> URL? {
+    guard let stageName = stageNames(in: root).only else { return nil }
+    let stage = root.appendingPathComponent(stageName)
+    guard let quarantineName = (try? FileManager.default.contentsOfDirectory(atPath: stage.path))?
+        .first(where: { $0.hasPrefix(".mac-cleaner-delete-") }) else {
+        return nil
+    }
+    return stage.appendingPathComponent(quarantineName).appendingPathComponent(name)
+}
+
 private func overwritePreservingInode(_ url: URL, contents: Data) throws {
     let fd = Darwin.open(url.path, O_WRONLY | O_TRUNC | O_CLOEXEC)
     guard fd >= 0 else {
@@ -787,6 +1413,27 @@ private func overwritePreservingInode(_ url: URL, contents: Data) throws {
                 baseAddress.advanced(by: written),
                 rawBuffer.count - written
             )
+            guard count >= 0 else {
+                throw POSIXTestError(operation: "write", code: errno)
+            }
+            written += count
+        }
+    }
+}
+
+private func createRelativeFile(parentFD: Int32, name: String, contents: Data) throws {
+    let fd = name.withCString {
+        Darwin.openat(parentFD, $0, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+    }
+    guard fd >= 0 else {
+        throw POSIXTestError(operation: "openat", code: errno)
+    }
+    defer { _ = Darwin.close(fd) }
+    try contents.withUnsafeBytes { rawBuffer in
+        guard let baseAddress = rawBuffer.baseAddress else { return }
+        var written = 0
+        while written < rawBuffer.count {
+            let count = Darwin.write(fd, baseAddress.advanced(by: written), rawBuffer.count - written)
             guard count >= 0 else {
                 throw POSIXTestError(operation: "write", code: errno)
             }
@@ -869,6 +1516,16 @@ private final class FailingSecureDeletionFileSystem: SecureDeletionFileSystem, @
         return -1
     }
 
+    func openEntry(parentFD: Int32, name: String, kind: FileObjectKind) throws -> Int32 {
+        Issue.record("unexpected entry open")
+        return -1
+    }
+
+    func linkCount(fd: Int32) throws -> UInt64 {
+        Issue.record("unexpected link-count query")
+        return 0
+    }
+
     func rename(
         fromParentFD: Int32,
         fromName: String,
@@ -935,6 +1592,16 @@ private final class StageOpenFailingFileSystem: SecureDeletionFileSystem, @unche
         throw SecureDeletionFileSystemError(operation: "openat", path: name, code: EACCES)
     }
 
+    func openEntry(parentFD: Int32, name: String, kind: FileObjectKind) throws -> Int32 {
+        let fd = try base.openEntry(parentFD: parentFD, name: name, kind: kind)
+        locked { _openedFDs.append(fd) }
+        return fd
+    }
+
+    func linkCount(fd: Int32) throws -> UInt64 {
+        try base.linkCount(fd: fd)
+    }
+
     func rename(
         fromParentFD: Int32,
         fromName: String,
@@ -969,7 +1636,7 @@ private final class TrashVerificationFailingFileSystem: SecureDeletionFileSystem
     private let base = POSIXSecureDeletionFileSystem()
     private let injectedCode: Int32
     private let lock = NSLock()
-    private var identityCallCount = 0
+    private var targetIdentityCallCount = 0
     private var _openedFDs: [Int32] = []
     private var _closedFDs: [Int32] = []
 
@@ -992,16 +1659,18 @@ private final class TrashVerificationFailingFileSystem: SecureDeletionFileSystem
     }
 
     func identity(parentFD: Int32, name: String) throws -> FileIdentity {
-        let call = locked {
-            identityCallCount += 1
-            return identityCallCount
-        }
-        if call == 3 {
-            throw SecureDeletionFileSystemError(
-                operation: "fstatat",
-                path: name,
-                code: injectedCode
-            )
+        if name == "target" {
+            let call = locked {
+                targetIdentityCallCount += 1
+                return targetIdentityCallCount
+            }
+            if call == 3 {
+                throw SecureDeletionFileSystemError(
+                    operation: "fstatat",
+                    path: name,
+                    code: injectedCode
+                )
+            }
         }
         return try base.identity(parentFD: parentFD, name: name)
     }
@@ -1022,6 +1691,16 @@ private final class TrashVerificationFailingFileSystem: SecureDeletionFileSystem
         let fd = try base.openDirectory(parentFD: parentFD, name: name)
         locked { _openedFDs.append(fd) }
         return fd
+    }
+
+    func openEntry(parentFD: Int32, name: String, kind: FileObjectKind) throws -> Int32 {
+        let fd = try base.openEntry(parentFD: parentFD, name: name, kind: kind)
+        locked { _openedFDs.append(fd) }
+        return fd
+    }
+
+    func linkCount(fd: Int32) throws -> UInt64 {
+        try base.linkCount(fd: fd)
     }
 
     func rename(
@@ -1081,10 +1760,15 @@ private extension Array {
 
 private final class TrackingSecureDeletionFileSystem: SecureDeletionFileSystem, @unchecked Sendable {
     private let base = POSIXSecureDeletionFileSystem()
+    private let relativeOpenFailurePrefix: String?
     private let lock = NSLock()
     private var _absoluteOpenPaths: [String] = []
     private var _openedFDs: [Int32] = []
     private var _closedFDs: [Int32] = []
+
+    init(relativeOpenFailurePrefix: String? = nil) {
+        self.relativeOpenFailurePrefix = relativeOpenFailurePrefix
+    }
 
     var absoluteOpenPaths: [String] { locked { _absoluteOpenPaths } }
     var openedFDs: [Int32] { locked { _openedFDs } }
@@ -1121,9 +1805,22 @@ private final class TrackingSecureDeletionFileSystem: SecureDeletionFileSystem, 
     }
 
     func openDirectory(parentFD: Int32, name: String) throws -> Int32 {
+        if let relativeOpenFailurePrefix, name.hasPrefix(relativeOpenFailurePrefix) {
+            throw SecureDeletionFileSystemError(operation: "openat", path: name, code: EACCES)
+        }
         let fd = try base.openDirectory(parentFD: parentFD, name: name)
         locked { _openedFDs.append(fd) }
         return fd
+    }
+
+    func openEntry(parentFD: Int32, name: String, kind: FileObjectKind) throws -> Int32 {
+        let fd = try base.openEntry(parentFD: parentFD, name: name, kind: kind)
+        locked { _openedFDs.append(fd) }
+        return fd
+    }
+
+    func linkCount(fd: Int32) throws -> UInt64 {
+        try base.linkCount(fd: fd)
     }
 
     func rename(

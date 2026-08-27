@@ -93,6 +93,31 @@ struct POSIXSecureDeletionFileSystemTests {
         }
     }
 
+    @Test("held entry fd exposes the link-count transition after unlink")
+    func entryFDVerifiesRemovedLink() throws {
+        try withFixture { root in
+            let file = root.appendingPathComponent("target")
+            #expect(FileManager.default.createFile(atPath: file.path, contents: Data()))
+            let parentFD = try fileSystem.openDirectory(path: root.path)
+            defer { fileSystem.close(parentFD) }
+            let entryFD = try fileSystem.openEntry(
+                parentFD: parentFD,
+                name: "target",
+                kind: .regularFile
+            )
+            defer { fileSystem.close(entryFD) }
+
+            #expect(try fileSystem.identity(directoryFD: entryFD)
+                == fileSystem.identity(parentFD: parentFD, name: "target"))
+            let before = try fileSystem.linkCount(fd: entryFD)
+            try fileSystem.unlink(parentFD: parentFD, name: "target", removeDirectory: false)
+            let after = try fileSystem.linkCount(fd: entryFD)
+
+            #expect(before == after + 1)
+            #expect(after == 0)
+        }
+    }
+
     @Test("filesystem errors retain operation path and errno")
     func errorContext() throws {
         try withFixture { root in

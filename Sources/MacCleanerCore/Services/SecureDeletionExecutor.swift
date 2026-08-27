@@ -14,10 +14,18 @@ public enum SecureDeletionResult: Sendable {
 struct SecureDeletionHooks: Sendable {
     var afterInitialIdentityCheck: (@Sendable () -> Void)? = nil
     var afterStagingBeforeIdentityCheck: (@Sendable () -> Void)? = nil
+    var afterChildIdentityBeforeIsolation: (@Sendable (String) -> Void)? = nil
+    var afterChildDirectoryIdentityBeforeRemoval: (@Sendable (String) -> Void)? = nil
+    var afterIsolatedEntryBoundBeforeRemoval:
+        (@Sendable (Int32, String, FileIdentity) -> Void)? = nil
+    var afterStageCreatedBeforeOpen: (@Sendable (String) -> Void)? = nil
+    var beforeTrashStageBindingCheck: (@Sendable (String) -> Void)? = nil
+    var beforeStageCleanupBindingCheck: (@Sendable (String) -> Void)? = nil
 }
 
 public struct SecureDeletionExecutor: Sendable {
     private static let stagePrefix = ".mac-cleaner-stage-"
+    private static let quarantinePrefix = ".mac-cleaner-delete-"
     private static let maximumStageAttempts = 8
 
     private let fileSystem: any SecureDeletionFileSystem
@@ -97,9 +105,12 @@ public struct SecureDeletionExecutor: Sendable {
 
         hooks.afterInitialIdentityCheck?()
 
-        let stageName: String
+        let createdStage: CreatedDirectory
         do {
-            stageName = try createStage(parentFD: parentFD)
+            createdStage = try createPrivateDirectory(
+                parentFD: parentFD,
+                prefix: Self.stagePrefix
+            )
         } catch {
             return failed(
                 target: target,
@@ -109,14 +120,21 @@ public struct SecureDeletionExecutor: Sendable {
             )
         }
 
+        let stageName = createdStage.name
+        hooks.afterStageCreatedBeforeOpen?(stageName)
+
         let stageFD: Int32
         do {
-            stageFD = try fileSystem.openDirectory(parentFD: parentFD, name: stageName)
+            stageFD = try openBoundDirectory(
+                parentFD: parentFD,
+                directory: createdStage
+            )
         } catch {
             var diagnostics = Self.describe(error)
             appendStageCleanupDiagnostic(
                 parentFD: parentFD,
-                stageName: stageName,
+                stage: createdStage,
+                stageFD: nil,
                 diagnostics: &diagnostics
             )
             return failed(
@@ -127,6 +145,11 @@ public struct SecureDeletionExecutor: Sendable {
             )
         }
         defer { fileSystem.close(stageFD) }
+        let stage = BoundDirectory(
+            name: createdStage.name,
+            identity: createdStage.identity,
+            fd: stageFD
+        )
 
         do {
             try fileSystem.rename(
@@ -139,7 +162,8 @@ public struct SecureDeletionExecutor: Sendable {
             var diagnostics = Self.describe(error)
             appendStageCleanupDiagnostic(
                 parentFD: parentFD,
-                stageName: stageName,
+                stage: createdStage,
+                stageFD: stageFD,
                 diagnostics: &diagnostics
             )
             return failed(
@@ -163,7 +187,7 @@ public struct SecureDeletionExecutor: Sendable {
                     expectedSize: expectedSize,
                     parentFD: parentFD,
                     stageFD: stageFD,
-                    stageName: stageName,
+                    stage: stage,
                     message: "隔离后的目标身份与扫描快照不一致",
                     reason: .identityChanged
                 )
@@ -179,7 +203,7 @@ public struct SecureDeletionExecutor: Sendable {
                         expectedSize: expectedSize,
                         parentFD: parentFD,
                         stageFD: stageFD,
-                        stageName: stageName,
+                        stage: stage,
                         message: "隔离后的目标内容与扫描快照不一致",
                         reason: .contentModified
                     )
@@ -191,7 +215,7 @@ public struct SecureDeletionExecutor: Sendable {
                 expectedSize: expectedSize,
                 parentFD: parentFD,
                 stageFD: stageFD,
-                stageName: stageName,
+                stage: stage,
                 message: Self.describe(error),
                 reason: reason(for: error)
             )
@@ -201,7 +225,7 @@ public struct SecureDeletionExecutor: Sendable {
         case .permanent:
             do {
                 try permanentlyDelete(
-                    parentFD: stageFD,
+                    stageFD: stageFD,
                     name: target.finalComponent,
                     expectedIdentity: target.identity
                 )
@@ -211,7 +235,7 @@ public struct SecureDeletionExecutor: Sendable {
                     expectedSize: expectedSize,
                     parentFD: parentFD,
                     stageFD: stageFD,
-                    stageName: stageName,
+                    stage: stage,
                     message: Self.describe(error),
                     reason: reason(for: error)
                 )
@@ -221,7 +245,10 @@ public struct SecureDeletionExecutor: Sendable {
                 .appendingPathComponent(stageName, isDirectory: true)
                 .appendingPathComponent(target.finalComponent)
             do {
+                hooks.beforeTrashStageBindingCheck?(stageName)
+                try verifyBoundDirectory(parentFD: parentFD, directory: stage)
                 try trashItem(stagedURL)
+                try verifyBoundDirectory(parentFD: parentFD, directory: stage)
                 do {
                     _ = try fileSystem.identity(
                         parentFD: stageFD,
@@ -237,7 +264,7 @@ public struct SecureDeletionExecutor: Sendable {
                     expectedSize: expectedSize,
                     parentFD: parentFD,
                     stageFD: stageFD,
-                    stageName: stageName,
+                    stage: stage,
                     message: Self.describe(error),
                     reason: reason(for: error, default: .stagingFailed)
                 )
@@ -246,7 +273,8 @@ public struct SecureDeletionExecutor: Sendable {
             var ignoredDiagnostics = ""
             appendStageCleanupDiagnostic(
                 parentFD: parentFD,
-                stageName: stageName,
+                stage: createdStage,
+                stageFD: stageFD,
                 diagnostics: &ignoredDiagnostics
             )
             return .cleaned(.movedToTrash(
@@ -259,7 +287,8 @@ public struct SecureDeletionExecutor: Sendable {
         var ignoredDiagnostics = ""
         appendStageCleanupDiagnostic(
             parentFD: parentFD,
-            stageName: stageName,
+            stage: createdStage,
+            stageFD: stageFD,
             diagnostics: &ignoredDiagnostics
         )
         return .cleaned(.permanentlyRemoved(
@@ -269,76 +298,362 @@ public struct SecureDeletionExecutor: Sendable {
         ))
     }
 
-    private func createStage(parentFD: Int32) throws -> String {
+    private func createPrivateDirectory(
+        parentFD: Int32,
+        prefix: String
+    ) throws -> CreatedDirectory {
         var lastCollision: Error?
         for _ in 0..<Self.maximumStageAttempts {
-            let name = Self.stagePrefix + UUID().uuidString
+            let name = prefix + UUID().uuidString
             do {
                 try fileSystem.createDirectory(parentFD: parentFD, name: name, mode: 0o700)
-                return name
+                let identity = try fileSystem.identity(parentFD: parentFD, name: name)
+                guard identity.kind == .directory else {
+                    throw SecureDeletionStateError.identityChanged
+                }
+                return CreatedDirectory(name: name, identity: identity)
             } catch let error as SecureDeletionFileSystemError where error.code == EEXIST {
                 lastCollision = error
             }
         }
         throw lastCollision ?? SecureDeletionFileSystemError(
             operation: "mkdirat",
-            path: Self.stagePrefix + "<uuid>",
+            path: prefix + "<uuid>",
             code: EEXIST
         )
     }
 
-    private func permanentlyDelete(
+    private func openBoundDirectory(
         parentFD: Int32,
+        directory: CreatedDirectory
+    ) throws -> Int32 {
+        let fd = try fileSystem.openDirectory(parentFD: parentFD, name: directory.name)
+        do {
+            guard try fileSystem.identity(directoryFD: fd) == directory.identity,
+                  try fileSystem.identity(parentFD: parentFD, name: directory.name)
+                    == directory.identity else {
+                throw SecureDeletionStateError.identityChanged
+            }
+            return fd
+        } catch {
+            fileSystem.close(fd)
+            throw error
+        }
+    }
+
+    private func verifyBoundDirectory(
+        parentFD: Int32,
+        directory: BoundDirectory
+    ) throws {
+        guard try fileSystem.identity(parentFD: parentFD, name: directory.name)
+                == directory.identity,
+              try fileSystem.identity(directoryFD: directory.fd) == directory.identity else {
+            throw SecureDeletionStateError.identityChanged
+        }
+    }
+
+    private func permanentlyDelete(
+        stageFD: Int32,
         name: String,
         expectedIdentity: FileIdentity
     ) throws {
-        let currentIdentity = try fileSystem.identity(parentFD: parentFD, name: name)
+        let quarantine = try createBoundDirectory(
+            parentFD: stageFD,
+            prefix: Self.quarantinePrefix
+        )
+        defer { fileSystem.close(quarantine.fd) }
+
+        var isolatedRootName: String?
+        do {
+            let rootName = try isolate(
+                parentFD: stageFD,
+                name: name,
+                expectedIdentity: expectedIdentity,
+                quarantineFD: quarantine.fd,
+                invokeChildHook: false
+            )
+            isolatedRootName = rootName
+            try deleteIsolated(
+                quarantineFD: quarantine.fd,
+                quarantineName: rootName,
+                originalName: name,
+                expectedIdentity: expectedIdentity,
+                isRoot: true
+            )
+            isolatedRootName = nil
+            try removeBoundDirectory(parentFD: stageFD, directory: quarantine)
+        } catch {
+            if let isolatedRootName {
+                try? restoreIsolatedEntry(
+                    quarantineFD: quarantine.fd,
+                    quarantineName: isolatedRootName,
+                    parentFD: stageFD,
+                    originalName: name,
+                    expectedIdentity: expectedIdentity
+                )
+            }
+            try? removeBoundDirectory(parentFD: stageFD, directory: quarantine)
+            throw error
+        }
+    }
+
+    /// Moves every entry out of the directory controlled by the target into a
+    /// separate, held quarantine directory before deleting it. A process that
+    /// only retained the target directory fd can still add an old-name entry,
+    /// but cannot exchange the quarantined final name that is actually unlinked.
+    private func recursivelyDeleteChildren(
+        directoryFD: Int32,
+        quarantineFD: Int32
+    ) throws {
+        for childName in try fileSystem.childNames(directoryFD: directoryFD) {
+            let childIdentity = try fileSystem.identity(parentFD: directoryFD, name: childName)
+            let quarantineName = try isolate(
+                parentFD: directoryFD,
+                name: childName,
+                expectedIdentity: childIdentity,
+                quarantineFD: quarantineFD,
+                invokeChildHook: true
+            )
+            do {
+                try deleteIsolated(
+                    quarantineFD: quarantineFD,
+                    quarantineName: quarantineName,
+                    originalName: childName,
+                    expectedIdentity: childIdentity,
+                    isRoot: false
+                )
+            } catch {
+                try? restoreIsolatedEntry(
+                    quarantineFD: quarantineFD,
+                    quarantineName: quarantineName,
+                    parentFD: directoryFD,
+                    originalName: childName,
+                    expectedIdentity: childIdentity
+                )
+                throw error
+            }
+        }
+    }
+
+    private func isolate(
+        parentFD: Int32,
+        name: String,
+        expectedIdentity: FileIdentity,
+        quarantineFD: Int32,
+        invokeChildHook: Bool
+    ) throws -> String {
+        guard try fileSystem.identity(parentFD: parentFD, name: name) == expectedIdentity else {
+            throw SecureDeletionStateError.identityChanged
+        }
+        if invokeChildHook {
+            hooks.afterChildIdentityBeforeIsolation?(name)
+        }
+
+        var lastCollision: Error?
+        for _ in 0..<Self.maximumStageAttempts {
+            let quarantineName = Self.quarantinePrefix + UUID().uuidString
+            do {
+                try fileSystem.rename(
+                    fromParentFD: parentFD,
+                    fromName: name,
+                    toParentFD: quarantineFD,
+                    toName: quarantineName
+                )
+            } catch let error as SecureDeletionFileSystemError where error.code == EEXIST {
+                lastCollision = error
+                continue
+            }
+
+            do {
+                guard try fileSystem.identity(
+                    parentFD: quarantineFD,
+                    name: quarantineName
+                ) == expectedIdentity else {
+                    throw SecureDeletionStateError.identityChanged
+                }
+                return quarantineName
+            } catch {
+                try? fileSystem.rename(
+                    fromParentFD: quarantineFD,
+                    fromName: quarantineName,
+                    toParentFD: parentFD,
+                    toName: name
+                )
+                throw error
+            }
+        }
+        throw lastCollision ?? SecureDeletionFileSystemError(
+            operation: "renameatx_np",
+            path: Self.quarantinePrefix + "<uuid>",
+            code: EEXIST
+        )
+    }
+
+    private func deleteIsolated(
+        quarantineFD: Int32,
+        quarantineName: String,
+        originalName: String,
+        expectedIdentity: FileIdentity,
+        isRoot: Bool
+    ) throws {
+        let currentIdentity = try fileSystem.identity(
+            parentFD: quarantineFD,
+            name: quarantineName
+        )
         guard currentIdentity == expectedIdentity else {
             throw SecureDeletionStateError.identityChanged
         }
 
         if currentIdentity.kind == .directory {
-            let directoryFD = try fileSystem.openDirectory(parentFD: parentFD, name: name)
+            let directoryFD = try fileSystem.openDirectory(
+                parentFD: quarantineFD,
+                name: quarantineName
+            )
             defer { fileSystem.close(directoryFD) }
             guard try fileSystem.identity(directoryFD: directoryFD) == currentIdentity else {
                 throw SecureDeletionStateError.identityChanged
             }
-            try recursivelyDeleteChildren(directoryFD: directoryFD)
-            guard try fileSystem.identity(parentFD: parentFD, name: name) == currentIdentity else {
+            try recursivelyDeleteChildren(
+                directoryFD: directoryFD,
+                quarantineFD: quarantineFD
+            )
+            guard try fileSystem.identity(
+                parentFD: quarantineFD,
+                name: quarantineName
+            ) == currentIdentity else {
                 throw SecureDeletionStateError.identityChanged
             }
-            try fileSystem.unlink(parentFD: parentFD, name: name, removeDirectory: true)
+            if !isRoot {
+                hooks.afterChildDirectoryIdentityBeforeRemoval?(originalName)
+            }
+            hooks.afterIsolatedEntryBoundBeforeRemoval?(
+                quarantineFD,
+                quarantineName,
+                currentIdentity
+            )
+            guard try fileSystem.identity(
+                parentFD: quarantineFD,
+                name: quarantineName
+            ) == currentIdentity else {
+                throw SecureDeletionStateError.identityChanged
+            }
+            try fileSystem.unlink(
+                parentFD: quarantineFD,
+                name: quarantineName,
+                removeDirectory: true
+            )
+            // This postcondition only prevents a later same-UID quarantine
+            // exchange from being reported verified. It cannot undo damage to
+            // a replacement exchanged after the final identity check.
+            try verifyRemovedDirectoryFD(directoryFD)
         } else {
-            try fileSystem.unlink(parentFD: parentFD, name: name, removeDirectory: false)
+            let entryFD = try fileSystem.openEntry(
+                parentFD: quarantineFD,
+                name: quarantineName,
+                kind: currentIdentity.kind
+            )
+            defer { fileSystem.close(entryFD) }
+            guard try fileSystem.identity(directoryFD: entryFD) == currentIdentity else {
+                throw SecureDeletionStateError.identityChanged
+            }
+            let linkCountBeforeRemoval = try fileSystem.linkCount(fd: entryFD)
+            hooks.afterIsolatedEntryBoundBeforeRemoval?(
+                quarantineFD,
+                quarantineName,
+                currentIdentity
+            )
+            guard try fileSystem.identity(
+                parentFD: quarantineFD,
+                name: quarantineName
+            ) == currentIdentity else {
+                throw SecureDeletionStateError.identityChanged
+            }
+            try fileSystem.unlink(
+                parentFD: quarantineFD,
+                name: quarantineName,
+                removeDirectory: false
+            )
+            let linkCountAfterRemoval = try fileSystem.linkCount(fd: entryFD)
+            // As above, this is a fail-closed postcondition, not an
+            // inode-conditional unlink primitive.
+            guard linkCountBeforeRemoval > linkCountAfterRemoval,
+                  linkCountBeforeRemoval - linkCountAfterRemoval == 1 else {
+                throw SecureDeletionStateError.identityChanged
+            }
         }
     }
 
-    private func recursivelyDeleteChildren(directoryFD: Int32) throws {
-        for childName in try fileSystem.childNames(directoryFD: directoryFD) {
-            let childIdentity = try fileSystem.identity(parentFD: directoryFD, name: childName)
-            if childIdentity.kind == .directory {
-                let childFD = try fileSystem.openDirectory(parentFD: directoryFD, name: childName)
-                defer { fileSystem.close(childFD) }
-                guard try fileSystem.identity(directoryFD: childFD) == childIdentity else {
-                    throw SecureDeletionStateError.identityChanged
-                }
-                try recursivelyDeleteChildren(directoryFD: childFD)
-                guard try fileSystem.identity(parentFD: directoryFD, name: childName) == childIdentity else {
-                    throw SecureDeletionStateError.identityChanged
-                }
-                try fileSystem.unlink(
-                    parentFD: directoryFD,
-                    name: childName,
-                    removeDirectory: true
-                )
-            } else {
-                try fileSystem.unlink(
-                    parentFD: directoryFD,
-                    name: childName,
-                    removeDirectory: false
-                )
-            }
+    private func verifyRemovedDirectoryFD(_ directoryFD: Int32) throws {
+        let probeName = Self.quarantinePrefix + "probe-" + UUID().uuidString
+        do {
+            try fileSystem.createDirectory(parentFD: directoryFD, name: probeName, mode: 0o700)
+            try? fileSystem.unlink(
+                parentFD: directoryFD,
+                name: probeName,
+                removeDirectory: true
+            )
+            throw SecureDeletionStateError.identityChanged
+        } catch let error as SecureDeletionFileSystemError where error.code == ENOENT {
+            // On macOS, mutation through an fd of a removed directory fails ENOENT.
         }
+    }
+
+    private func restoreIsolatedEntry(
+        quarantineFD: Int32,
+        quarantineName: String,
+        parentFD: Int32,
+        originalName: String,
+        expectedIdentity: FileIdentity
+    ) throws {
+        guard try fileSystem.identity(
+            parentFD: quarantineFD,
+            name: quarantineName
+        ) == expectedIdentity else {
+            throw SecureDeletionStateError.identityChanged
+        }
+        try fileSystem.rename(
+            fromParentFD: quarantineFD,
+            fromName: quarantineName,
+            toParentFD: parentFD,
+            toName: originalName
+        )
+    }
+
+    private func createBoundDirectory(
+        parentFD: Int32,
+        prefix: String
+    ) throws -> BoundDirectory {
+        let created = try createPrivateDirectory(parentFD: parentFD, prefix: prefix)
+        do {
+            let fd = try openBoundDirectory(parentFD: parentFD, directory: created)
+            return BoundDirectory(name: created.name, identity: created.identity, fd: fd)
+        } catch {
+            try? removeCreatedDirectory(
+                parentFD: parentFD,
+                name: created.name,
+                expectedIdentity: created.identity
+            )
+            throw error
+        }
+    }
+
+    private func removeCreatedDirectory(
+        parentFD: Int32,
+        name: String,
+        expectedIdentity: FileIdentity
+    ) throws {
+        guard try fileSystem.identity(parentFD: parentFD, name: name) == expectedIdentity else {
+            throw SecureDeletionStateError.identityChanged
+        }
+        try fileSystem.unlink(parentFD: parentFD, name: name, removeDirectory: true)
+    }
+
+    private func removeBoundDirectory(parentFD: Int32, directory: BoundDirectory) throws {
+        guard try fileSystem.identity(parentFD: parentFD, name: directory.name) == directory.identity,
+              try fileSystem.identity(directoryFD: directory.fd) == directory.identity else {
+            throw SecureDeletionStateError.identityChanged
+        }
+        try fileSystem.unlink(parentFD: parentFD, name: directory.name, removeDirectory: true)
     }
 
     private func rollback(
@@ -346,7 +661,7 @@ public struct SecureDeletionExecutor: Sendable {
         expectedSize: Int64,
         parentFD: Int32,
         stageFD: Int32,
-        stageName: String,
+        stage: BoundDirectory,
         message: String,
         reason failureReason: FailureReason
     ) -> SecureDeletionResult {
@@ -360,7 +675,8 @@ public struct SecureDeletionExecutor: Sendable {
             var diagnostics = message
             appendStageCleanupDiagnostic(
                 parentFD: parentFD,
-                stageName: stageName,
+                stage: CreatedDirectory(name: stage.name, identity: stage.identity),
+                stageFD: stageFD,
                 diagnostics: &diagnostics
             )
             return failed(
@@ -371,19 +687,29 @@ public struct SecureDeletionExecutor: Sendable {
             )
         } catch let rollbackError {
             let recoveryPath = (target.canonicalParentPath as NSString)
-                .appendingPathComponent(stageName)
+                .appendingPathComponent(stage.name)
                 .appending("/\(target.finalComponent)")
             do {
-                _ = try fileSystem.identity(
+                try verifyBoundDirectory(parentFD: parentFD, directory: stage)
+                let recoveryIdentity = try fileSystem.identity(
                     parentFD: stageFD,
                     name: target.finalComponent
                 )
+                guard recoveryIdentity == target.identity else {
+                    return failed(
+                        target: target,
+                        expectedSize: expectedSize,
+                        message: "\(message)；自动回滚失败且隔离路径身份不再匹配原目标：\(Self.describe(rollbackError))",
+                        reason: .recoveryRequired
+                    )
+                }
             } catch let verificationError as SecureDeletionFileSystemError
                 where verificationError.code == ENOENT {
                 var diagnostics = "\(message)；自动回滚失败：\(Self.describe(rollbackError))"
                 appendStageCleanupDiagnostic(
                     parentFD: parentFD,
-                    stageName: stageName,
+                    stage: CreatedDirectory(name: stage.name, identity: stage.identity),
+                    stageFD: stageFD,
                     diagnostics: &diagnostics
                 )
                 return failed(
@@ -412,11 +738,22 @@ public struct SecureDeletionExecutor: Sendable {
 
     private func appendStageCleanupDiagnostic(
         parentFD: Int32,
-        stageName: String,
+        stage: CreatedDirectory,
+        stageFD: Int32?,
         diagnostics: inout String
     ) {
+        hooks.beforeStageCleanupBindingCheck?(stage.name)
         do {
-            try fileSystem.unlink(parentFD: parentFD, name: stageName, removeDirectory: true)
+            guard try fileSystem.identity(parentFD: parentFD, name: stage.name)
+                    == stage.identity else {
+                throw SecureDeletionStateError.identityChanged
+            }
+            if let stageFD {
+                guard try fileSystem.identity(directoryFD: stageFD) == stage.identity else {
+                    throw SecureDeletionStateError.identityChanged
+                }
+            }
+            try fileSystem.unlink(parentFD: parentFD, name: stage.name, removeDirectory: true)
         } catch {
             if !diagnostics.isEmpty { diagnostics += "；" }
             diagnostics += "隔离目录清理失败：\(Self.describe(error))"
@@ -506,4 +843,15 @@ public struct SecureDeletionExecutor: Sendable {
 private enum SecureDeletionStateError: Error {
     case identityChanged
     case trashDidNotRemoveItem
+}
+
+private struct BoundDirectory {
+    let name: String
+    let identity: FileIdentity
+    let fd: Int32
+}
+
+private struct CreatedDirectory {
+    let name: String
+    let identity: FileIdentity
 }

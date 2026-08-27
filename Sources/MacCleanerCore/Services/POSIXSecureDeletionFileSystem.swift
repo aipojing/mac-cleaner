@@ -52,6 +52,25 @@ struct POSIXSecureDeletionFileSystem: SecureDeletionFileSystem {
         return fd
     }
 
+    func openEntry(parentFD: Int32, name: String, kind: FileObjectKind) throws -> Int32 {
+        let flags = kind == .symbolicLink
+            ? O_SYMLINK | O_CLOEXEC
+            : O_EVTONLY | O_CLOEXEC | O_NOFOLLOW
+        let fd = openat(parentFD, name, flags)
+        guard fd >= 0 else {
+            throw Self.error(operation: "openat", path: name)
+        }
+        return fd
+    }
+
+    func linkCount(fd: Int32) throws -> UInt64 {
+        var status = Darwin.stat()
+        guard fstat(fd, &status) == 0 else {
+            throw Self.error(operation: "fstat", path: "fd:\(fd)")
+        }
+        return UInt64(status.st_nlink)
+    }
+
     func rename(
         fromParentFD: Int32,
         fromName: String,

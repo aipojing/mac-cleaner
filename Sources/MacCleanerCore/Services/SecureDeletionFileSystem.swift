@@ -9,6 +9,8 @@ protocol SecureDeletionFileSystem: Sendable {
     func fingerprint(parentFD: Int32, name: String) throws -> DeletionContentFingerprint
     func createDirectory(parentFD: Int32, name: String, mode: mode_t) throws
     func openDirectory(parentFD: Int32, name: String) throws -> Int32
+    func openEntry(parentFD: Int32, name: String, kind: FileObjectKind) throws -> Int32
+    func linkCount(fd: Int32) throws -> UInt64
     /// Atomically renames only when the destination does not exist.
     func rename(
         fromParentFD: Int32,
