@@ -1,0 +1,31 @@
+import Darwin
+import Foundation
+
+protocol SecureDeletionFileSystem: Sendable {
+    func openDirectory(path: String) throws -> Int32
+    func close(_ fd: Int32)
+    func identity(parentFD: Int32, name: String) throws -> FileIdentity
+    func identity(directoryFD: Int32) throws -> FileIdentity
+    func fingerprint(parentFD: Int32, name: String) throws -> DeletionContentFingerprint
+    func createDirectory(parentFD: Int32, name: String, mode: mode_t) throws
+    func openDirectory(parentFD: Int32, name: String) throws -> Int32
+    /// Atomically renames only when the destination does not exist.
+    func rename(
+        fromParentFD: Int32,
+        fromName: String,
+        toParentFD: Int32,
+        toName: String
+    ) throws
+    func unlink(parentFD: Int32, name: String, removeDirectory: Bool) throws
+    func childNames(directoryFD: Int32) throws -> [String]
+}
+
+struct SecureDeletionFileSystemError: Error, Equatable, Sendable, CustomStringConvertible {
+    let operation: String
+    let path: String
+    let code: Int32
+
+    var description: String {
+        "\(operation) failed for \(path) (errno=\(code): \(String(cString: strerror(code))))"
+    }
+}

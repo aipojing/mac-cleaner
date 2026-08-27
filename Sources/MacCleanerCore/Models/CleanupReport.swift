@@ -135,6 +135,10 @@ public enum FailureReason: String, Sendable {
     case identityUnavailable = "identity_unavailable"
     /// 文件内容（修改时间/大小）在扫描后发生变化
     case contentModified = "content_modified"
+    /// 无法把目标安全隔离到同父目录的私有 stage。
+    case stagingFailed = "staging_failed"
+    /// 删除失败且自动回滚不能安全恢复原名，需要人工恢复。
+    case recoveryRequired = "recovery_required"
     /// 其他未知错误
     case unknown = "unknown"
 
@@ -148,6 +152,8 @@ public enum FailureReason: String, Sendable {
         case .identityChanged: return "文件在扫描后已被替换，已拒绝执行"
         case .identityUnavailable: return "无法确认文件身份，已拒绝执行"
         case .contentModified: return "文件内容在扫描后已变化，已拒绝执行"
+        case .stagingFailed: return "无法安全隔离目标，原文件未删除"
+        case .recoveryRequired: return "自动回滚失败，请从隔离路径恢复"
         case .unknown: return "未知错误"
         }
     }
@@ -158,19 +164,28 @@ public struct FailedItem: Sendable {
     public let error: String
     public let reason: FailureReason
     public let expectedSize: Int64
+    public let recoveryPath: String?
 
     public init(path: String, error: String) {
         self.path = path
         self.error = error
         self.reason = Self.classifyError(error)
         self.expectedSize = 0
+        self.recoveryPath = nil
     }
 
-    public init(path: String, error: String, reason: FailureReason, expectedSize: Int64 = 0) {
+    public init(
+        path: String,
+        error: String,
+        reason: FailureReason,
+        expectedSize: Int64 = 0,
+        recoveryPath: String? = nil
+    ) {
         self.path = path
         self.error = error
         self.reason = reason
         self.expectedSize = expectedSize
+        self.recoveryPath = recoveryPath
     }
 
     /// 根据错误信息自动分类失败原因
