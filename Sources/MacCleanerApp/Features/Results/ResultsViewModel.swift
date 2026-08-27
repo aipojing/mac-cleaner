@@ -40,12 +40,25 @@ struct ResultsSearchPipelineMetrics: Equatable {
     let itemLookupBuildCount: Int
 }
 
-protocol ResultSearchSnapshotPublishing: Sendable {
+protocol ResultSearchIndexServing: Sendable {
     func beginFullBuild(generation: UInt64) async
     func replaceAll(_ documents: [SearchDocument], generation: UInt64) async -> Bool
+    func upsert(_ documents: [SearchDocument]) async
+    func searchIDs(_ query: ResultSearchQuery) async -> [String]
+    var metrics: ResultSearchIndex.Metrics { get async }
 }
 
-extension ResultSearchIndex: ResultSearchSnapshotPublishing {}
+extension ResultSearchIndex: ResultSearchIndexServing {}
+
+protocol ResultSearchDebouncing: Sendable {
+    func wait() async throws
+}
+
+struct ProductionResultSearchDebouncer: ResultSearchDebouncing {
+    func wait() async throws {
+        try await Task.sleep(for: .milliseconds(150))
+    }
+}
 
 @Observable
 @MainActor
@@ -82,10 +95,14 @@ final class ResultsViewModel {
     /// 搜索 + 筛选 + 排序后的可见条目。搜索未激活时等于全部条目。
     private(set) var visibleItems: [CleanableItem] = []
     private var searchTask: Task<Void, Never>?
+    private var searchGeneration: UInt64 = 0
+    private var isSuppressingSearchScheduling = false
+    private var inFlightSearchTaskCount = 0
+    private var searchSettleWaiters: [CheckedContinuation<Void, Never>] = []
     private let allItemsStorage: [CleanableItem]
     private let itemBySearchID: [String: CleanableItem]
-    private let searchIndex: ResultSearchIndex
-    private let searchIndexPublisher: any ResultSearchSnapshotPublishing
+    private let searchIndex: any ResultSearchIndexServing
+    private let searchDebouncer: any ResultSearchDebouncing
     private let searchDocumentBuilder: any ResultSearchDocumentBuilding
     private var searchIndexBuildTask: Task<Void, Never>?
     private var searchIndexBuildGeneration: UInt64 = 0
@@ -119,8 +136,8 @@ final class ResultsViewModel {
         results: [ScanResult],
         aiService: any AIAnalysisServing,
         subjectFactory: AIAssessmentSubjectFactory = AIAssessmentSubjectFactory(),
-        searchIndex: ResultSearchIndex = ResultSearchIndex(),
-        searchIndexPublisher: (any ResultSearchSnapshotPublishing)? = nil,
+        searchIndex: any ResultSearchIndexServing = ResultSearchIndex(),
+        searchDebouncer: any ResultSearchDebouncing = ProductionResultSearchDebouncer(),
         searchDocumentBuilder: any ResultSearchDocumentBuilding = DefaultResultSearchDocumentBuilder()
     ) {
         let items = results.flatMap(\.items)
@@ -130,7 +147,7 @@ final class ResultsViewModel {
         self.allItemsStorage = items
         self.itemBySearchID = Dictionary(items.map { ($0.id.uuidString, $0) }) { first, _ in first }
         self.searchIndex = searchIndex
-        self.searchIndexPublisher = searchIndexPublisher ?? searchIndex
+        self.searchDebouncer = searchDebouncer
         self.searchDocumentBuilder = searchDocumentBuilder
         self.itemLookupBuildCount = 1
         // 产品原则：所有扫描结果默认不选中，只有用户主动操作才改变选择状态。
@@ -319,9 +336,15 @@ final class ResultsViewModel {
 
     /// 测试入口：跳过 150ms debounce 立即重算可见条目。
     func updateSearchResultsImmediatelyForTesting() async {
-        searchTask?.cancel()
-        guard await waitUntilSearchIndexReady() else { return }
-        await applyCurrentSearchQuery()
+        let task = scheduleSearchUpdate(debounced: false)
+        await task?.value
+    }
+
+    /// 确定性等待当前与已被取代的 query task 都退出；不使用 timing sleep。
+    func waitForSearchToSettleForTesting() async {
+        while inFlightSearchTaskCount > 0 {
+            await withCheckedContinuation { searchSettleWaiters.append($0) }
+        }
     }
 
     /// Rebuilds the current assessment snapshot off MainActor. A current build
@@ -340,6 +363,10 @@ final class ResultsViewModel {
         await searchIndex.metrics
     }
 
+    var searchGenerationForTesting: UInt64 {
+        searchGeneration
+    }
+
     var searchPipelineMetricsForTesting: ResultsSearchPipelineMetrics {
         ResultsSearchPipelineMetrics(
             documentBuildCount: searchDocumentBuildCount,
@@ -349,7 +376,7 @@ final class ResultsViewModel {
 
     /// 重置全部搜索与筛选条件；只清筛选，绝不清选择状态。
     func resetFilters() {
-        searchTask?.cancel()
+        isSuppressingSearchScheduling = true
         searchText = ""
         selectedModules = []
         selectedRisks = []
@@ -357,19 +384,45 @@ final class ResultsViewModel {
         selectedAssessmentStatuses = []
         minimumAllocatedSize = nil
         sortMode = .relevance
+        isSuppressingSearchScheduling = false
         scheduleSearchUpdate()
     }
 
-    /// 输入 150ms debounce；新输入取消上次 search task。
-    private func scheduleSearchUpdate() {
+    /// 捕获 value query 与 generation；用户输入走固定 150ms debounce，
+    /// index-ready requery 与测试入口复用同一提交路径但跳过等待。
+    @discardableResult
+    private func scheduleSearchUpdate(debounced: Bool = true) -> Task<Void, Never>? {
+        guard !isSuppressingSearchScheduling else { return nil }
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        let query = currentSearchQuery
         searchTask?.cancel()
-        searchTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
+        inFlightSearchTaskCount += 1
+        let index = searchIndex
+        let debouncer = searchDebouncer
+        let task = Task { @MainActor [weak self] in
+            defer { self?.searchTaskDidFinish() }
+            if debounced {
+                do {
+                    try await debouncer.wait()
+                } catch {
+                    return
+                }
+            }
             guard !Task.isCancelled else { return }
             guard let self, await self.waitUntilSearchIndexReady() else { return }
             guard !Task.isCancelled else { return }
-            await self.applyCurrentSearchQuery()
+            let buildGeneration = self.searchIndexBuildGeneration
+            let ids = await index.searchIDs(query)
+            guard !Task.isCancelled,
+                  generation == self.searchGeneration,
+                  self.isSearchIndexReady,
+                  buildGeneration == self.searchIndexBuildGeneration
+            else { return }
+            self.visibleItems = ids.compactMap { self.itemBySearchID[$0] }
         }
+        searchTask = task
+        return task
     }
 
     private var currentSearchQuery: ResultSearchQuery {
@@ -384,19 +437,6 @@ final class ResultsViewModel {
         )
     }
 
-    /// 纯本地查询：只读取 actor 中已完成的 snapshot；不调用 AI、文件系统，
-    /// 不构建文档或 lookup，也不改变选择状态。
-    private func applyCurrentSearchQuery() async {
-        guard isSearchIndexReady else { return }
-        let buildGeneration = searchIndexBuildGeneration
-        let ids = await searchIndex.searchIDs(currentSearchQuery)
-        guard !Task.isCancelled,
-              isSearchIndexReady,
-              buildGeneration == searchIndexBuildGeneration
-        else { return }
-        visibleItems = ids.compactMap { itemBySearchID[$0] }
-    }
-
     private func waitUntilSearchIndexReady() async -> Bool {
         while !isSearchIndexReady {
             let generation = searchIndexBuildGeneration
@@ -406,6 +446,16 @@ final class ResultsViewModel {
             if generation == searchIndexBuildGeneration { return false }
         }
         return true
+    }
+
+    private func searchTaskDidFinish() {
+        inFlightSearchTaskCount -= 1
+        guard inFlightSearchTaskCount == 0 else { return }
+        let waiters = searchSettleWaiters
+        searchSettleWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
     }
 
     @discardableResult
@@ -419,9 +469,9 @@ final class ResultsViewModel {
         let items = allItemsStorage
         let assessmentSnapshot = assessmentStates
         let builder = searchDocumentBuilder
-        let publisher = searchIndexPublisher
+        let index = searchIndex
         let task = Task { @MainActor [weak self] in
-            await publisher.beginFullBuild(generation: generation)
+            await index.beginFullBuild(generation: generation)
             guard let self,
                   !Task.isCancelled,
                   generation == self.searchIndexBuildGeneration
@@ -453,7 +503,7 @@ final class ResultsViewModel {
                 return
             }
 
-            let accepted = await publisher.replaceAll(documents, generation: generation)
+            let accepted = await index.replaceAll(documents, generation: generation)
             guard generation == self.searchIndexBuildGeneration else { return }
             guard !Task.isCancelled, accepted else {
                 self.isSearchIndexReady = false
@@ -462,7 +512,8 @@ final class ResultsViewModel {
             }
 
             self.isSearchIndexReady = true
-            await self.applyCurrentSearchQuery()
+            let queryTask = self.scheduleSearchUpdate(debounced: false)
+            await queryTask?.value
         }
         searchIndexBuildTask = task
         return task

@@ -85,7 +85,7 @@ private actor ControlledResultSearchDocumentBuilder: ResultSearchDocumentBuildin
     }
 }
 
-private actor ControlledResultSearchIndexPublisher: ResultSearchSnapshotPublishing {
+private actor ControlledResultSearchIndexPublisher: ResultSearchIndexServing {
     private let index: ResultSearchIndex
     private let blockedGenerations: Set<UInt64>
     private var startedGenerations: Set<UInt64> = []
@@ -113,6 +113,18 @@ private actor ControlledResultSearchIndexPublisher: ResultSearchSnapshotPublishi
         finishedGenerations.insert(generation)
         resumeFinishedWaiters()
         return accepted
+    }
+
+    func upsert(_ documents: [SearchDocument]) async {
+        await index.upsert(documents)
+    }
+
+    func searchIDs(_ query: ResultSearchQuery) async -> [String] {
+        await index.searchIDs(query)
+    }
+
+    var metrics: ResultSearchIndex.Metrics {
+        get async { await index.metrics }
     }
 
     func waitUntilPublishStarted(generation: UInt64) async {
@@ -351,8 +363,7 @@ struct ResultsSearchResponsivenessTests {
         let viewModel = makeViewModel(
             builder: builder,
             aiService: ai,
-            searchIndex: index,
-            searchIndexPublisher: publisher
+            searchIndex: publisher
         )
         await publisher.waitUntilPublishStarted(generation: 1)
         let item = try #require(viewModel.allItems.first)
@@ -387,8 +398,7 @@ struct ResultsSearchResponsivenessTests {
         let builder = ControlledResultSearchDocumentBuilder(failingCalls: [2])
         let viewModel = makeViewModel(
             builder: builder,
-            searchIndex: index,
-            searchIndexPublisher: publisher
+            searchIndex: publisher
         )
         await publisher.waitUntilPublishStarted(generation: 1)
 
@@ -613,8 +623,7 @@ struct ResultsSearchResponsivenessTests {
         items: [CleanableItem]? = nil,
         builder: any ResultSearchDocumentBuilding,
         aiService: any AIAnalysisServing = RecordingAIService(),
-        searchIndex: ResultSearchIndex = ResultSearchIndex(),
-        searchIndexPublisher: (any ResultSearchSnapshotPublishing)? = nil
+        searchIndex: any ResultSearchIndexServing = ResultSearchIndex()
     ) -> ResultsViewModel {
         let items = items ?? [
             CleanableItem.appFixture(),
@@ -628,7 +637,6 @@ struct ResultsSearchResponsivenessTests {
             results: [ScanResult(module: .developerCaches, items: items)],
             aiService: aiService,
             searchIndex: searchIndex,
-            searchIndexPublisher: searchIndexPublisher,
             searchDocumentBuilder: builder
         )
     }
