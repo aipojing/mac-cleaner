@@ -26,9 +26,11 @@ struct AppUninstallerServiceTests {
             try FileManager.default.createDirectory(at: path, withIntermediateDirectories: true)
         }
 
+        let executor = RecordingSecureDeletionExecutor()
         let service = makeDeletionTestService(
             applicationsRoot: applications.path,
-            home: temporary.path
+            home: temporary.path,
+            executor: executor
         )
         let directReport = await service.uninstall(
             app: try makeInstalledApp(at: direct, bundleID: "com.example.direct"),
@@ -46,6 +48,7 @@ struct AppUninstallerServiceTests {
         #expect(directReport.appRemoved)
         #expect(nestedReport.appRemoved)
         #expect(!deepReport.appRemoved)
+        #expect(executor.invocations.count == 2)
         #expect(FileManager.default.fileExists(atPath: tooDeep.path))
     }
 
@@ -70,9 +73,11 @@ struct AppUninstallerServiceTests {
         try FileManager.default.removeItem(at: replaced)
         try FileManager.default.createDirectory(at: replaced, withIntermediateDirectories: true)
 
+        let executor = RecordingSecureDeletionExecutor()
         let service = makeDeletionTestService(
             applicationsRoot: applications.path,
-            home: temporary.path
+            home: temporary.path,
+            executor: executor
         )
         let escaped = try makeInstalledApp(
             at: escapedOperationalPath,
@@ -83,6 +88,7 @@ struct AppUninstallerServiceTests {
 
         #expect(!escapedReport.appRemoved)
         #expect(!replacementReport.appRemoved)
+        #expect(executor.invocations.isEmpty)
         #expect(FileManager.default.fileExists(atPath: escapedApp.path))
         #expect(FileManager.default.fileExists(atPath: replaced.path))
     }
@@ -109,11 +115,13 @@ struct AppUninstallerServiceTests {
             path: "/Applications/Notes.app", bundleSize: 1000, fileIdentity: nil
         )
 
-        let service = AppUninstallerService()
+        let executor = RecordingSecureDeletionExecutor()
+        let service = AppUninstallerService(executor: executor)
         let report = await service.uninstall(app: app, residualItems: [residual])
 
         #expect(report.residualsRemoved == 0, "身份已变化的残留不应被删除")
         #expect(report.failures >= 1)
+        #expect(executor.invocations.isEmpty)
         #expect(FileManager.default.fileExists(atPath: residualPath), "残留文件必须仍然存在")
     }
 
@@ -135,10 +143,12 @@ struct AppUninstallerServiceTests {
             path: "/Applications/Notes.app", bundleSize: 1000, fileIdentity: nil
         )
 
-        let service = AppUninstallerService()
+        let executor = RecordingSecureDeletionExecutor()
+        let service = AppUninstallerService(executor: executor)
         let report = await service.uninstall(app: app, residualItems: [residual])
 
         #expect(report.residualsRemoved == 0)
+        #expect(executor.invocations.isEmpty)
         #expect(FileManager.default.fileExists(atPath: residualPath))
     }
 
@@ -171,16 +181,20 @@ struct AppUninstallerServiceTests {
             associatedApplicationKeys: [app.catalogKey],
             evidence: []
         )
+        let executor = RecordingSecureDeletionExecutor()
         let service = makeDeletionTestService(
             applicationsRoot: applications.path,
-            home: home.path
+            home: home.path,
+            executor: executor
         )
 
         let report = await service.uninstall(app: app, residualItems: [residual])
 
         #expect(report.residualsRemoved == 1)
         #expect(report.failures == 1, "应用本体身份缺失仍应单独失败")
-        #expect(!FileManager.default.fileExists(atPath: residualURL.path))
+        #expect(executor.invocations.count == 1)
+        #expect(executor.invocations.first?.target.identity == identity)
+        #expect(FileManager.default.fileExists(atPath: residualURL.path), "fake executor 不修改磁盘")
     }
 
     @Test("关联 key 为空或属于其他应用的残留必须拒绝")
@@ -231,9 +245,11 @@ struct AppUninstallerServiceTests {
             associatedApplicationKeys: [other.catalogKey],
             evidence: []
         )
+        let executor = RecordingSecureDeletionExecutor()
         let service = makeDeletionTestService(
             applicationsRoot: applications.path,
-            home: home.path
+            home: home.path,
+            executor: executor
         )
 
         let report = await service.uninstall(
@@ -243,14 +259,194 @@ struct AppUninstallerServiceTests {
 
         #expect(report.residualsRemoved == 0)
         #expect(report.failures == 3, "应用本体和两个错误关联残留都应拒绝")
+        #expect(executor.invocations.isEmpty)
         #expect(FileManager.default.fileExists(atPath: emptyURL.path))
         #expect(FileManager.default.fileExists(atPath: mismatchURL.path))
+    }
+
+    @Test("应用本体与残留共用同一 executor 且均使用 trash")
+    func appAndResidualUseSameExecutor() async throws {
+        let temporary = URL(fileURLWithPath: makeTempDir(), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let home = temporary.appendingPathComponent("Home", isDirectory: true)
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let caches = home.appendingPathComponent("Library/Caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let appURL = applications.appendingPathComponent("Target.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        let app = try makeInstalledApp(at: appURL, bundleID: "com.example.target")
+        let residualURL = caches.appendingPathComponent("com.example.target")
+        try Data(repeating: 0x2, count: 64).write(to: residualURL)
+        let residualIdentity = try POSIXFileIdentityProvider().identity(at: residualURL.path)
+        let residual = ResidualItem(
+            path: residualURL.path,
+            name: residualURL.lastPathComponent,
+            size: 64,
+            fileIdentity: residualIdentity,
+            ownership: .exclusive,
+            associatedApplicationKeys: [app.catalogKey],
+            evidence: []
+        )
+        let executor = RecordingSecureDeletionExecutor()
+        let service = makeDeletionTestService(
+            applicationsRoot: applications.path,
+            home: home.path,
+            executor: executor
+        )
+
+        let report = await service.uninstall(app: app, residualItems: [residual])
+
+        #expect(report.appRemoved)
+        #expect(report.residualsRemoved == 1)
+        #expect(report.failures == 0)
+        #expect(report.bytesMovedToTrash == 65)
+        #expect(executor.invocations.count == 2)
+        #expect(executor.invocations[0].target.identity == app.fileIdentity)
+        #expect(executor.invocations[1].target.identity == residualIdentity)
+        #expect(executor.invocations.allSatisfy { invocation in
+            if case .trash = invocation.mode { return true }
+            return false
+        })
+        #expect(executor.invocations.allSatisfy { $0.expectedFingerprint == nil })
+    }
+
+    @Test("结构化 app/residual 失败原样保留 reason 与 recoveryPath")
+    func structuredFailuresPassThrough() async throws {
+        let temporary = URL(fileURLWithPath: makeTempDir(), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let home = temporary.appendingPathComponent("Home", isDirectory: true)
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let caches = home.appendingPathComponent("Library/Caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let appURL = applications.appendingPathComponent("Target.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        let app = try makeInstalledApp(at: appURL, bundleID: "com.example.target")
+        let residualURL = caches.appendingPathComponent("com.example.target")
+        try Data(repeating: 0x3, count: 64).write(to: residualURL)
+        let residual = ResidualItem(
+            path: residualURL.path,
+            name: residualURL.lastPathComponent,
+            size: 64,
+            fileIdentity: try POSIXFileIdentityProvider().identity(at: residualURL.path),
+            ownership: .exclusive,
+            associatedApplicationKeys: [app.catalogKey],
+            evidence: []
+        )
+        let appRecovery = temporary.appendingPathComponent("app-recovery").path
+        let residualRecovery = temporary.appendingPathComponent("residual-recovery").path
+        let appFailure = FailedItem(
+            path: app.path,
+            error: "app rollback failed",
+            reason: .recoveryRequired,
+            expectedSize: app.bundleSize,
+            recoveryPath: appRecovery
+        )
+        let residualFailure = FailedItem(
+            path: residual.path,
+            error: "residual identity changed",
+            reason: .identityChanged,
+            expectedSize: residual.size,
+            recoveryPath: residualRecovery
+        )
+        let executor = RecordingSecureDeletionExecutor(results: [
+            .failed(appFailure),
+            .failed(residualFailure),
+        ])
+        let service = makeDeletionTestService(
+            applicationsRoot: applications.path,
+            home: home.path,
+            executor: executor
+        )
+
+        let report = await service.uninstall(app: app, residualItems: [residual])
+
+        let reportedAppFailure = try #require(report.appFailure)
+        let reportedResidualFailure = try #require(report.residualFailures.first)
+        #expect(report.failures == 2)
+        #expect(reportedAppFailure.reason == .recoveryRequired)
+        #expect(reportedAppFailure.error == "app rollback failed")
+        #expect(reportedAppFailure.recoveryPath == appRecovery)
+        #expect(reportedResidualFailure.reason == .identityChanged)
+        #expect(reportedResidualFailure.error == "residual identity changed")
+        #expect(reportedResidualFailure.recoveryPath == residualRecovery)
+    }
+
+    @Test("bytesMovedToTrash 只累加 verified movedToTrash 执行事实")
+    func bytesMovedUsesOnlyVerifiedTrashFacts() async throws {
+        let temporary = URL(fileURLWithPath: makeTempDir(), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let home = temporary.appendingPathComponent("Home", isDirectory: true)
+        let applications = temporary.appendingPathComponent("Applications", isDirectory: true)
+        let caches = home.appendingPathComponent("Library/Caches", isDirectory: true)
+        try FileManager.default.createDirectory(at: applications, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: caches, withIntermediateDirectories: true)
+        let appURL = applications.appendingPathComponent("Target.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: appURL, withIntermediateDirectories: true)
+        let app = try makeInstalledApp(at: appURL, bundleID: "com.example.target")
+        let residualURL = caches.appendingPathComponent("com.example.target")
+        try Data(repeating: 0x4, count: 64).write(to: residualURL)
+        let residual = ResidualItem(
+            path: residualURL.path,
+            name: residualURL.lastPathComponent,
+            size: 64,
+            fileIdentity: try POSIXFileIdentityProvider().identity(at: residualURL.path),
+            ownership: .exclusive,
+            associatedApplicationKeys: [app.catalogKey],
+            evidence: []
+        )
+        let executor = RecordingSecureDeletionExecutor(results: [
+            .cleaned(.movedToTrash(path: app.path, expectedSize: 10, verified: false)),
+            .cleaned(.movedToTrash(path: residual.path, expectedSize: 64, verified: true)),
+        ])
+        let service = makeDeletionTestService(
+            applicationsRoot: applications.path,
+            home: home.path,
+            executor: executor
+        )
+
+        let report = await service.uninstall(app: app, residualItems: [residual])
+
+        #expect(report.appRemoved)
+        #expect(report.residualsRemoved == 1)
+        #expect(report.bytesMovedToTrash == 64)
+    }
+
+    @Test("UninstallReport 结构化失败计数与旧初始器保持一致")
+    func uninstallReportFailureCountsRemainCompatible() {
+        let legacy = UninstallReport(
+            appName: "Legacy",
+            appRemoved: false,
+            residualsRemoved: 0,
+            failures: 7,
+            bytesMovedToTrash: 0
+        )
+        let failure = FailedItem(
+            path: "/tmp/failure",
+            error: "failed",
+            reason: .unknown
+        )
+        let structured = UninstallReport(
+            appName: "Structured",
+            appRemoved: false,
+            residualsRemoved: 0,
+            appFailure: failure,
+            residualFailures: [failure, failure],
+            bytesMovedToTrash: 0
+        )
+
+        #expect(legacy.failures == 7)
+        #expect(legacy.appFailure == nil)
+        #expect(legacy.residualFailures.isEmpty)
+        #expect(structured.failures == 3)
     }
 }
 
 private func makeDeletionTestService(
     applicationsRoot: String,
-    home: String
+    home: String,
+    executor: any SecureDeletionExecuting = RecordingSecureDeletionExecutor()
 ) -> AppUninstallerService {
     let catalogStore = ApplicationCatalogStore(roots: [applicationsRoot])
     let roots = ApplicationAssociationRuleStore.defaultRootURLs(homeDirectory: home)
@@ -264,7 +460,8 @@ private func makeDeletionTestService(
         ),
         configuredApplicationRoots: [applicationsRoot],
         identityProvider: POSIXFileIdentityProvider(),
-        homeDirectory: home
+        homeDirectory: home,
+        executor: executor
     )
 }
 

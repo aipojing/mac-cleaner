@@ -4,13 +4,16 @@ import Darwin
 public struct Deleter: Sendable {
     private let policyCatalog: any DeletionPolicyProviding
     private let identityProvider: any FileIdentityProviding
+    private let executor: any SecureDeletionExecuting
 
     public init(
         policyCatalog: any DeletionPolicyProviding = DeletionPolicyCatalog(),
-        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        executor: any SecureDeletionExecuting = SecureDeletionExecutor()
     ) {
         self.policyCatalog = policyCatalog
         self.identityProvider = identityProvider
+        self.executor = executor
     }
 
     public func delete(
@@ -23,7 +26,6 @@ public struct Deleter: Sendable {
         var deleted: [CleanedItem] = []
         var failed: [FailedItem] = []
         let total = items.count
-        let fm = FileManager.default
 
         // 按模块取删除策略，构造执行层 guard。AI 层没有 policy 写入口。
         let policy = policyCatalog.policy(for: module)
@@ -37,67 +39,51 @@ public struct Deleter: Sendable {
         for (index, item) in items.enumerated() {
             onProgress?(item.displayName, index + 1, total)
 
-            // 执行前（含 dry-run）统一验证：允许根、受保护路径、
-            // 符号链接、扫描后身份是否变化，以及强制模块的内容漂移。
-            // 失败只记录，不降级删除。
-            switch validate(item, with: guardrail, enforceContentDrift: policy.rejectOnContentDrift) {
+            let target: DeletionGuard.ValidatedTarget
+            switch validate(item, with: guardrail) {
             case .failure(let failure):
                 failed.append(failure)
                 continue
-            case .success:
-                break
+            case .success(let validatedTarget):
+                target = validatedTarget
             }
 
             if dryRun {
+                if policy.rejectOnContentDrift,
+                   contentDrifted(item, at: target.canonicalPath) {
+                    failed.append(FailedItem(
+                        path: item.path,
+                        error: "文件内容在扫描后已变化（修改时间或大小不一致）",
+                        reason: .contentModified,
+                        expectedSize: item.size
+                    ))
+                    continue
+                }
                 deleted.append(.previewed(path: item.path, expectedSize: item.size))
                 continue
             }
 
-            // 真正执行前再验证一次身份：校验与删除之间目标可能被替换，
-            // 缩小路径替换竞态窗口；失败同样只记录不删除。
-            // 删除直接使用本次验证返回的规范化路径（父目录符号链接已解析），
-            // 避免校验与删除各做一次路径解析导致删除被重定向。
-            // 这只能缩小 TOCTOU 窗口而非消除；彻底方案需基于目录 fd 的
-            // unlinkat（当前未实现）。
-            let executionPath: String
-            switch validate(item, with: guardrail, enforceContentDrift: policy.rejectOnContentDrift) {
-            case .failure(let failure):
-                failed.append(failure)
-                continue
-            case .success(let canonicalPath):
-                executionPath = canonicalPath
+            let fingerprint: DeletionContentFingerprint?
+            if policy.rejectOnContentDrift,
+               let modificationNanoseconds = item.recordedModificationNanoseconds,
+               let logicalSize = item.recordedContentSize {
+                fingerprint = DeletionContentFingerprint(
+                    modificationNanoseconds: modificationNanoseconds,
+                    logicalSize: logicalSize
+                )
+            } else {
+                fingerprint = nil
             }
-
-            do {
-                if useTrash {
-                    try fm.trashItem(at: URL(fileURLWithPath: executionPath), resultingItemURL: nil)
-                } else {
-                    try fm.removeItem(atPath: executionPath)
-                }
-
-                // 删除后验证：确认目标已不存在
-                let verified = !fm.fileExists(atPath: executionPath)
-                if useTrash {
-                    deleted.append(.movedToTrash(
-                        path: item.path,
-                        expectedSize: item.size,
-                        verified: verified
-                    ))
-                } else {
-                    deleted.append(.permanentlyRemoved(
-                        path: item.path,
-                        expectedSize: item.size,
-                        verified: verified
-                    ))
-                }
-            } catch {
-                let reason = classifyDeletionError(error)
-                failed.append(FailedItem(
-                    path: item.path,
-                    error: error.localizedDescription,
-                    reason: reason,
-                    expectedSize: item.size
-                ))
+            switch executor.execute(
+                target: target,
+                expectedSize: item.size,
+                expectedFingerprint: fingerprint,
+                mode: useTrash ? .trash : .permanent
+            ) {
+            case .cleaned(let cleanedItem):
+                deleted.append(cleanedItem)
+            case .failed(let failedItem):
+                failed.append(failedItem)
             }
         }
 
@@ -109,17 +95,15 @@ public struct Deleter: Sendable {
         )
     }
 
-    /// 单条目验证结果：成功给出用于执行删除的规范化路径，失败给出 FailedItem。
+    /// 单条目验证结果：成功给出用于 fd-relative 执行的绑定目标。
     private enum ValidationOutcome {
-        case success(String)
+        case success(DeletionGuard.ValidatedTarget)
         case failure(FailedItem)
     }
 
-    /// 验证单个条目；成功返回用于执行删除的规范化路径，失败返回 FailedItem。
     private func validate(
         _ item: CleanableItem,
-        with guardrail: DeletionGuard,
-        enforceContentDrift: Bool
+        with guardrail: DeletionGuard
     ) -> ValidationOutcome {
         let target: DeletionGuard.ValidatedTarget
         do {
@@ -140,18 +124,7 @@ public struct Deleter: Sendable {
             ))
         }
 
-        // 内容漂移检测：身份（device/inode）未变不代表内容未变，
-        // 文件可能在扫描后被原地改写。只对策略开启的模块（large-files）强制。
-        if enforceContentDrift, contentDrifted(item, at: target.canonicalPath) {
-            return .failure(FailedItem(
-                path: item.path,
-                error: "文件内容在扫描后已变化（修改时间或大小不一致）",
-                reason: .contentModified,
-                expectedSize: item.size
-            ))
-        }
-
-        return .success(target.canonicalPath)
+        return .success(target)
     }
 
     /// 对验证过的规范化路径重新 lstat，比对扫描时记录的 mtime（纳秒）与 size。
@@ -205,26 +178,4 @@ public struct Deleter: Sendable {
         }
     }
 
-    private func classifyDeletionError(_ error: Error) -> FailureReason {
-        let nsError = error as NSError
-        switch nsError.code {
-        case NSFileWriteNoPermissionError, CocoaError.fileWriteNoPermission.rawValue:
-            return .permissionDenied
-        case NSFileNoSuchFileError, CocoaError.fileNoSuchFile.rawValue,
-             CocoaError.fileReadNoSuchFile.rawValue:
-            return .notFound
-        default:
-            let desc = error.localizedDescription.lowercased()
-            if desc.contains("permission") || desc.contains("not permitted") {
-                return .permissionDenied
-            }
-            if desc.contains("busy") || desc.contains("in use") || desc.contains("locked") {
-                return .fileInUse
-            }
-            if desc.contains("no space") {
-                return .diskFull
-            }
-            return .unknown
-        }
-    }
 }

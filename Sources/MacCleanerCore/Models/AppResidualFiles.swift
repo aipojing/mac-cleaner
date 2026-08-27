@@ -291,7 +291,12 @@ public struct UninstallReport: Sendable {
     public let appName: String
     public let appRemoved: Bool
     public let residualsRemoved: Int
-    public let failures: Int
+    public let appFailure: FailedItem?
+    public let residualFailures: [FailedItem]
+    private let legacyFailureCount: Int?
+    public var failures: Int {
+        legacyFailureCount ?? (appFailure == nil ? 0 : 1) + residualFailures.count
+    }
     /// 已移入废纸篓的大小。移到废纸篓并未真正释放磁盘空间，
     /// 需要用户清空废纸篓后才释放，因此不命名为"已释放"。
     public let bytesMovedToTrash: Int64
@@ -303,7 +308,26 @@ public struct UninstallReport: Sendable {
         self.appName = appName
         self.appRemoved = appRemoved
         self.residualsRemoved = residualsRemoved
-        self.failures = failures
+        self.appFailure = nil
+        self.residualFailures = []
+        self.legacyFailureCount = failures
+        self.bytesMovedToTrash = bytesMovedToTrash
+    }
+
+    public init(
+        appName: String,
+        appRemoved: Bool,
+        residualsRemoved: Int,
+        appFailure: FailedItem?,
+        residualFailures: [FailedItem],
+        bytesMovedToTrash: Int64
+    ) {
+        self.appName = appName
+        self.appRemoved = appRemoved
+        self.residualsRemoved = residualsRemoved
+        self.appFailure = appFailure
+        self.residualFailures = residualFailures
+        self.legacyFailureCount = nil
         self.bytesMovedToTrash = bytesMovedToTrash
     }
 }

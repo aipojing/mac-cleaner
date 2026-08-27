@@ -76,6 +76,7 @@ public actor AppUninstallerService {
     private let home: String
     private let configuredApplicationRoots: [String]
     private let identityProvider: any FileIdentityProviding
+    private let executor: any SecureDeletionExecuting
     private let finishWaiterHook: (@Sendable (UUID) async -> Void)?
     private let refreshStepHook: (@Sendable (RefreshStep, UUID) async -> Void)?
     private let lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)?
@@ -90,7 +91,8 @@ public actor AppUninstallerService {
     public init(
         scanner: DiskScanner = DiskScanner(),
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
-        homeDirectory: String = DiskScanner.homeDirectory
+        homeDirectory: String = DiskScanner.homeDirectory,
+        executor: any SecureDeletionExecuting = SecureDeletionExecutor()
     ) {
         _ = scanner // 旧参数仅保留源码兼容；扫描已迁移到会话级 stores。
         let applicationRoots = ApplicationCatalogStore.defaultRoots(homeDirectory: homeDirectory)
@@ -111,6 +113,7 @@ public actor AppUninstallerService {
         self.home = homeDirectory
         self.configuredApplicationRoots = applicationRoots.map(identityProvider.resolvedPath)
         self.identityProvider = identityProvider
+        self.executor = executor
         self.finishWaiterHook = nil
         self.refreshStepHook = nil
         self.lifecycleObserver = nil
@@ -126,7 +129,8 @@ public actor AppUninstallerService {
         homeDirectory: String,
         finishWaiterHook: (@Sendable (UUID) async -> Void)? = nil,
         refreshStepHook: (@Sendable (RefreshStep, UUID) async -> Void)? = nil,
-        lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)? = nil
+        lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)? = nil,
+        executor: any SecureDeletionExecuting = SecureDeletionExecutor()
     ) {
         self.catalogStore = catalogStore
         self.residualSnapshotStore = residualSnapshotStore
@@ -135,6 +139,7 @@ public actor AppUninstallerService {
             identityProvider.resolvedPath
         )
         self.identityProvider = identityProvider
+        self.executor = executor
         self.finishWaiterHook = finishWaiterHook
         self.refreshStepHook = refreshStepHook
         self.lifecycleObserver = lifecycleObserver
@@ -461,57 +466,93 @@ public actor AppUninstallerService {
         app: InstalledApp,
         residualItems: [ResidualItem]
     ) async -> UninstallReport {
-        let fileManager = FileManager.default
         var bytesMovedToTrash: Int64 = 0
         var appRemoved = false
         var removed = 0
-        var failures = 0
+        var appFailure: FailedItem?
+        var residualFailures: [FailedItem] = []
 
         let appGuard = makeGuard(for: appBundlePolicy)
-        if app.fileIdentity != nil,
-           let validated = try? appGuard.validatedTarget(
-               path: app.path,
-               expectedIdentity: app.fileIdentity
-           ),
-           isAllowedApplicationBundle(
-               validatedPath: validated.canonicalPath,
-               catalogKey: app.catalogKey
-           ) {
-            do {
-                try fileManager.trashItem(
-                    at: URL(fileURLWithPath: validated.canonicalPath),
-                    resultingItemURL: nil
-                )
-                bytesMovedToTrash += app.bundleSize
-                appRemoved = true
-            } catch {
-                failures += 1
-            }
+        if app.fileIdentity == nil {
+            appFailure = identityUnavailableFailure(path: app.path, expectedSize: app.bundleSize)
         } else {
-            failures += 1
+            do {
+                let validated = try appGuard.validatedTarget(
+                    path: app.path,
+                    expectedIdentity: app.fileIdentity
+                )
+                if isAllowedApplicationBundle(
+                    validatedPath: validated.canonicalPath,
+                    catalogKey: app.catalogKey
+                ) {
+                    switch executor.execute(
+                        target: validated,
+                        expectedSize: app.bundleSize,
+                        expectedFingerprint: nil,
+                        mode: .trash
+                    ) {
+                    case .cleaned(let cleanedItem):
+                        appRemoved = true
+                        bytesMovedToTrash += verifiedTrashBytes(cleanedItem)
+                    case .failed(let failedItem):
+                        appFailure = failedItem
+                    }
+                } else {
+                    appFailure = unsafeTargetFailure(
+                        path: app.path,
+                        expectedSize: app.bundleSize,
+                        message: "应用包路径结构或 catalog key 不匹配"
+                    )
+                }
+            } catch {
+                appFailure = failedItem(
+                    path: app.path,
+                    expectedSize: app.bundleSize,
+                    error: error
+                )
+            }
         }
 
         let residualGuard = makeGuard(for: residualPolicy)
         for item in residualItems {
-            guard item.canSelectIndividually,
-                  item.associatedApplicationKeys.contains(app.catalogKey),
-                  let validated = try? residualGuard.validatedTarget(
-                      path: item.path,
-                      expectedIdentity: item.fileIdentity
-                  )
-            else {
-                failures += 1
+            guard item.canSelectIndividually else {
+                residualFailures.append(identityUnavailableFailure(
+                    path: item.path,
+                    expectedSize: item.size
+                ))
+                continue
+            }
+            guard item.associatedApplicationKeys.contains(app.catalogKey) else {
+                residualFailures.append(unsafeTargetFailure(
+                    path: item.path,
+                    expectedSize: item.size,
+                    message: "残留项与目标应用无明确关联"
+                ))
                 continue
             }
             do {
-                try fileManager.trashItem(
-                    at: URL(fileURLWithPath: validated.canonicalPath),
-                    resultingItemURL: nil
+                let validated = try residualGuard.validatedTarget(
+                    path: item.path,
+                    expectedIdentity: item.fileIdentity
                 )
-                bytesMovedToTrash += item.size
-                removed += 1
+                switch executor.execute(
+                    target: validated,
+                    expectedSize: item.size,
+                    expectedFingerprint: nil,
+                    mode: .trash
+                ) {
+                case .cleaned(let cleanedItem):
+                    removed += 1
+                    bytesMovedToTrash += verifiedTrashBytes(cleanedItem)
+                case .failed(let failedItem):
+                    residualFailures.append(failedItem)
+                }
             } catch {
-                failures += 1
+                residualFailures.append(failedItem(
+                    path: item.path,
+                    expectedSize: item.size,
+                    error: error
+                ))
             }
         }
 
@@ -519,13 +560,92 @@ public actor AppUninstallerService {
             appName: app.name,
             appRemoved: appRemoved,
             residualsRemoved: removed,
-            failures: failures,
+            appFailure: appFailure,
+            residualFailures: residualFailures,
             bytesMovedToTrash: bytesMovedToTrash
         )
         if report.appRemoved || report.residualsRemoved > 0 {
             await refreshApplications()
         }
         return report
+    }
+
+    private func verifiedTrashBytes(_ item: CleanedItem) -> Int64 {
+        item.verified && item.movedToTrash ? item.expectedSize : 0
+    }
+
+    private func identityUnavailableFailure(path: String, expectedSize: Int64) -> FailedItem {
+        FailedItem(
+            path: path,
+            error: "无法确认文件身份",
+            reason: .identityUnavailable,
+            expectedSize: expectedSize
+        )
+    }
+
+    private func unsafeTargetFailure(
+        path: String,
+        expectedSize: Int64,
+        message: String
+    ) -> FailedItem {
+        FailedItem(
+            path: path,
+            error: message,
+            reason: .unsafeTarget,
+            expectedSize: expectedSize
+        )
+    }
+
+    private func failedItem(path: String, expectedSize: Int64, error: Error) -> FailedItem {
+        if let guardError = error as? DeletionGuardError {
+            return FailedItem(
+                path: path,
+                error: describe(guardError),
+                reason: reason(for: guardError),
+                expectedSize: expectedSize
+            )
+        }
+        return FailedItem(
+            path: path,
+            error: "无法确认文件身份",
+            reason: .identityUnavailable,
+            expectedSize: expectedSize
+        )
+    }
+
+    private func reason(for error: DeletionGuardError) -> FailureReason {
+        switch error {
+        case .targetMissing:
+            return .notFound
+        case .invalidFinalComponent, .outsideAllowedRoots, .protectedRoot,
+             .protectedSubtree, .symbolicLink:
+            return .unsafeTarget
+        case .identityChanged:
+            return .identityChanged
+        case .identityUnavailable:
+            return .identityUnavailable
+        }
+    }
+
+    private func describe(_ error: DeletionGuardError) -> String {
+        switch error {
+        case .invalidFinalComponent:
+            return "目标路径的最终组件不安全"
+        case .targetMissing:
+            return "目标不存在或无法访问"
+        case .outsideAllowedRoots:
+            return "目标超出允许的删除范围"
+        case .protectedRoot:
+            return "目标是受保护的系统或用户路径"
+        case .protectedSubtree:
+            return "目标位于受保护的系统目录内"
+        case .symbolicLink:
+            return "目标是符号链接，已拒绝执行"
+        case .identityChanged:
+            return "文件在扫描后已被替换或移动"
+        case .identityUnavailable:
+            return "无法确认文件身份"
+        }
     }
 
     private func isAllowedApplicationBundle(

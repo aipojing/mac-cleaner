@@ -923,6 +923,9 @@ private func withApplicationScanFixture(
         }
     )
     let residualStore = ResidualDiscoverySnapshotStore(builder: builder)
+    let deletionExecutor = RecordingSecureDeletionExecutor(onExecute: { invocation in
+        try? FileManager.default.removeItem(atPath: invocation.target.canonicalPath)
+    })
     let service = AppUninstallerService(
         catalogStore: catalogStore,
         residualSnapshotStore: residualStore,
@@ -931,7 +934,8 @@ private func withApplicationScanFixture(
         homeDirectory: home.path,
         finishWaiterHook: finishWaiterHook,
         refreshStepHook: refreshStepHook,
-        lifecycleObserver: lifecycleObserver
+        lifecycleObserver: lifecycleObserver,
+        executor: deletionExecutor
     )
 
     try await operation(ApplicationScanFixture(

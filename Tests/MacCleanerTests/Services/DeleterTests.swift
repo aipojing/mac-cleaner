@@ -40,8 +40,17 @@ struct DeleterTests {
         try? FileManager.default.removeItem(atPath: path)
     }
 
-    private func makeDeleter(allowedRoots: [String]) -> Deleter {
-        Deleter(policyCatalog: TestDeletionPolicyCatalog(allowedRoots: allowedRoots))
+    private func makeDeleter(
+        allowedRoots: [String],
+        executor: (any SecureDeletionExecuting)? = nil
+    ) -> Deleter {
+        if let executor {
+            return Deleter(
+                policyCatalog: TestDeletionPolicyCatalog(allowedRoots: allowedRoots),
+                executor: executor
+            )
+        }
+        return Deleter(policyCatalog: TestDeletionPolicyCatalog(allowedRoots: allowedRoots))
     }
 
     /// 带真实身份的条目：模拟扫描阶段记录了身份。
@@ -520,9 +529,73 @@ final class FlipFlopIdentityProvider: FileIdentityProviding, @unchecked Sendable
     }
 }
 
+final class RecordingSecureDeletionExecutor: SecureDeletionExecuting, @unchecked Sendable {
+    struct Invocation: Sendable {
+        let target: DeletionGuard.ValidatedTarget
+        let expectedSize: Int64
+        let expectedFingerprint: DeletionContentFingerprint?
+        let mode: SecureDeletionMode
+    }
+
+    private let lock = NSLock()
+    private var storedInvocations: [Invocation] = []
+    private var storedResults: [SecureDeletionResult]
+    private let onExecute: (@Sendable (Invocation) -> Void)?
+
+    init(
+        results: [SecureDeletionResult] = [],
+        onExecute: (@Sendable (Invocation) -> Void)? = nil
+    ) {
+        self.storedResults = results
+        self.onExecute = onExecute
+    }
+
+    var invocations: [Invocation] {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedInvocations
+    }
+
+    func execute(
+        target: DeletionGuard.ValidatedTarget,
+        expectedSize: Int64,
+        expectedFingerprint: DeletionContentFingerprint?,
+        mode: SecureDeletionMode
+    ) -> SecureDeletionResult {
+        let invocation = Invocation(
+            target: target,
+            expectedSize: expectedSize,
+            expectedFingerprint: expectedFingerprint,
+            mode: mode
+        )
+        let scripted: SecureDeletionResult? = {
+            lock.lock()
+            defer { lock.unlock() }
+            storedInvocations.append(invocation)
+            return storedResults.isEmpty ? nil : storedResults.removeFirst()
+        }()
+        onExecute?(invocation)
+        if let scripted { return scripted }
+        switch mode {
+        case .permanent:
+            return .cleaned(.permanentlyRemoved(
+                path: target.canonicalPath,
+                expectedSize: expectedSize,
+                verified: true
+            ))
+        case .trash:
+            return .cleaned(.movedToTrash(
+                path: target.canonicalPath,
+                expectedSize: expectedSize,
+                verified: true
+            ))
+        }
+    }
+}
+
 extension DeleterTests {
-    @Test("校验与删除之间目标被替换时，执行前的再次校验拒绝删除")
-    func revalidationRejectsReplacedTarget() throws {
+    @Test("non-dry 每项只调用一次 guard 和一次 executor，并精确传递指纹")
+    func nonDryRunValidatesAndExecutesOnceWithExactFingerprint() throws {
         let dir = createTempDir()
         defer { cleanupPath(dir) }
         let filePath = createTempFile(in: dir)
@@ -530,20 +603,248 @@ extension DeleterTests {
         let scanned = try POSIXFileIdentityProvider().identity(at: filePath)
         let replaced = FileIdentity(device: scanned.device, inode: scanned.inode + 1, kind: scanned.kind)
         let provider = FlipFlopIdentityProvider(first: scanned, second: replaced)
+        let executor = RecordingSecureDeletionExecutor()
         let deleter = Deleter(
             policyCatalog: TestDeletionPolicyCatalog(allowedRoots: [dir]),
-            identityProvider: provider
+            identityProvider: provider,
+            executor: executor
         )
         let item = CleanableItem(
             path: filePath, displayName: "t", size: 1024,
-            category: .developerCaches, fileIdentity: scanned
+            category: .largeFiles,
+            fileIdentity: scanned,
+            recordedModificationNanoseconds: 123_456,
+            recordedContentSize: 789
         )
 
-        let report = deleter.delete(items: [item], module: .developerCaches, dryRun: false, useTrash: false)
+        let report = deleter.delete(items: [item], module: .largeFiles, dryRun: false, useTrash: false)
+
+        #expect(report.successCount == 1)
+        #expect(report.failedItems.isEmpty)
+        #expect(provider.identityCalls == 1)
+        let invocation = try #require(executor.invocations.first)
+        #expect(executor.invocations.count == 1)
+        #expect(invocation.target.identity == scanned)
+        #expect(invocation.target.canonicalPath == (
+            (try identityProvider.canonicalParent(of: filePath) as NSString)
+                .appendingPathComponent((filePath as NSString).lastPathComponent)
+        ))
+        #expect(invocation.expectedSize == 1024)
+        #expect(invocation.expectedFingerprint == DeletionContentFingerprint(
+            modificationNanoseconds: 123_456,
+            logicalSize: 789
+        ))
+        if case .permanent = invocation.mode {
+            // expected
+        } else {
+            Issue.record("应使用 permanent 模式")
+        }
+        #expect(FileManager.default.fileExists(atPath: filePath), "fake executor 不应修改磁盘")
+    }
+
+    @Test("dry-run 只运行一次 guard 且不调用 executor")
+    func dryRunValidatesOnceWithoutExecuting() throws {
+        let dir = createTempDir()
+        defer { cleanupPath(dir) }
+        let filePath = createTempFile(in: dir)
+        let scanned = try POSIXFileIdentityProvider().identity(at: filePath)
+        let replaced = FileIdentity(device: scanned.device, inode: scanned.inode + 1, kind: scanned.kind)
+        let provider = FlipFlopIdentityProvider(first: scanned, second: replaced)
+        let executor = RecordingSecureDeletionExecutor()
+        let deleter = Deleter(
+            policyCatalog: TestDeletionPolicyCatalog(allowedRoots: [dir]),
+            identityProvider: provider,
+            executor: executor
+        )
+        let item = CleanableItem(
+            path: filePath,
+            displayName: "dry",
+            size: 1024,
+            category: .developerCaches,
+            fileIdentity: scanned
+        )
+
+        let report = deleter.delete(
+            items: [item],
+            module: .developerCaches,
+            dryRun: true,
+            useTrash: true
+        )
+
+        #expect(report.successCount == 1)
+        #expect(report.expectedSize == 1024)
+        #expect(provider.identityCalls == 1)
+        #expect(executor.invocations.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: filePath))
+    }
+
+    @Test("non-enforcing 模块不向 executor 传递内容指纹")
+    func nonEnforcingModulePassesNilFingerprint() throws {
+        let dir = createTempDir()
+        defer { cleanupPath(dir) }
+        let filePath = createTempFile(in: dir)
+        let scanned = try identityProvider.identity(at: filePath)
+        let executor = RecordingSecureDeletionExecutor()
+        let item = CleanableItem(
+            path: filePath,
+            displayName: "cache",
+            size: 1024,
+            category: .developerCaches,
+            fileIdentity: scanned,
+            recordedModificationNanoseconds: 123,
+            recordedContentSize: 1024
+        )
+
+        _ = makeDeleter(allowedRoots: [dir], executor: executor).delete(
+            items: [item],
+            module: .developerCaches,
+            dryRun: false,
+            useTrash: true
+        )
+
+        let invocation = try #require(executor.invocations.first)
+        #expect(invocation.expectedFingerprint == nil)
+        if case .trash = invocation.mode {
+            // expected
+        } else {
+            Issue.record("应使用 trash 模式")
+        }
+    }
+
+    @Test("enforcing 模块只有完整扫描指纹才传给 executor")
+    func enforcingModuleWithPartialFingerprintPassesNil() throws {
+        let dir = createTempDir()
+        defer { cleanupPath(dir) }
+        let filePath = createTempFile(in: dir)
+        let scanned = try identityProvider.identity(at: filePath)
+        let executor = RecordingSecureDeletionExecutor()
+        let item = CleanableItem(
+            path: filePath,
+            displayName: "large",
+            size: 1024,
+            category: .largeFiles,
+            fileIdentity: scanned,
+            recordedModificationNanoseconds: 123,
+            recordedContentSize: nil
+        )
+
+        _ = makeDeleter(allowedRoots: [dir], executor: executor).delete(
+            items: [item], module: .largeFiles, dryRun: false, useTrash: false
+        )
+
+        #expect(executor.invocations.first?.expectedFingerprint == nil)
+    }
+
+    @Test("dry-run 仍拒绝 enforcing 模块的内容漂移且不调用 executor")
+    func dryRunContentDriftFailsWithoutExecuting() throws {
+        let dir = createTempDir()
+        defer { cleanupPath(dir) }
+        let filePath = createTempFile(in: dir, size: 1024)
+        let item = CleanableItem(
+            path: filePath,
+            displayName: "large",
+            size: 1024,
+            category: .largeFiles
+        ).recordingIdentity(via: identityProvider)
+        let handle = try FileHandle(forWritingTo: URL(fileURLWithPath: filePath))
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(count: 1))
+        try handle.close()
+        let executor = RecordingSecureDeletionExecutor()
+
+        let report = makeDeleter(allowedRoots: [dir], executor: executor).delete(
+            items: [item], module: .largeFiles, dryRun: true, useTrash: false
+        )
 
         #expect(report.successCount == 0)
-        #expect(report.failedItems.first?.reason == .identityChanged)
-        #expect(FileManager.default.fileExists(atPath: filePath), "身份变化时不得删除目标")
+        #expect(report.failedItems.first?.reason == .contentModified)
+        #expect(executor.invocations.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: filePath))
+    }
+
+    @Test("executor trash 成功只计入已验证的预计与废纸篓字节")
+    func executorTrashSuccessUsesReturnedFacts() throws {
+        let dir = createTempDir()
+        defer { cleanupPath(dir) }
+        let filePath = createTempFile(in: dir, size: 2048)
+        let item = makeItem(path: filePath, size: 2048)
+        let executor = RecordingSecureDeletionExecutor(results: [
+            .cleaned(.movedToTrash(path: filePath, expectedSize: 2048, verified: true)),
+        ])
+
+        let report = makeDeleter(allowedRoots: [dir], executor: executor).delete(
+            items: [item], module: .developerCaches, dryRun: false, useTrash: true
+        )
+
+        #expect(report.expectedSize == 2048)
+        #expect(report.trashedSize == 2048)
+        #expect(report.actualFreed == 0)
+        #expect(executor.invocations.count == 1)
+        #expect(FileManager.default.fileExists(atPath: filePath))
+    }
+
+    @Test("executor permanent 未验证结果不计入 actualFreed")
+    func executorPermanentResultControlsActualFreed() throws {
+        let dir = createTempDir()
+        defer { cleanupPath(dir) }
+        let filePath = createTempFile(in: dir, size: 2048)
+        let item = makeItem(path: filePath, size: 2048)
+        let executor = RecordingSecureDeletionExecutor(results: [
+            .cleaned(.permanentlyRemoved(path: filePath, expectedSize: 2048, verified: false)),
+        ])
+
+        let report = makeDeleter(allowedRoots: [dir], executor: executor).delete(
+            items: [item], module: .developerCaches, dryRun: false, useTrash: false
+        )
+
+        #expect(report.expectedSize == 2048)
+        #expect(report.actualFreed == 0)
+        #expect(report.trashedSize == 0)
+        #expect(executor.invocations.count == 1)
+    }
+
+    @Test("guard 失败不调用 executor 且不计入 expectedSize")
+    func guardFailureNeverExecutes() {
+        let executor = RecordingSecureDeletionExecutor()
+        let missingPath = "/tmp/nonexistent-\(UUID().uuidString)/missing"
+        let item = makeItem(path: missingPath, size: 4096, recordIdentity: false)
+
+        let report = makeDeleter(allowedRoots: ["/tmp"], executor: executor).delete(
+            items: [item], module: .developerCaches, dryRun: false, useTrash: false
+        )
+
+        #expect(report.successCount == 0)
+        #expect(report.failureCount == 1)
+        #expect(report.expectedSize == 0)
+        #expect(executor.invocations.isEmpty)
+    }
+
+    @Test("executor recoveryRequired 的 reason 与 recoveryPath 原样透传")
+    func executorRecoveryFailurePassesThrough() throws {
+        let dir = createTempDir()
+        defer { cleanupPath(dir) }
+        let filePath = createTempFile(in: dir)
+        let item = makeItem(path: filePath, size: 1024)
+        let recoveryPath = (dir as NSString).appendingPathComponent("recovery-bundle")
+        let scripted = FailedItem(
+            path: filePath,
+            error: "rollback requires recovery",
+            reason: .recoveryRequired,
+            expectedSize: 1024,
+            recoveryPath: recoveryPath
+        )
+        let executor = RecordingSecureDeletionExecutor(results: [.failed(scripted)])
+
+        let report = makeDeleter(allowedRoots: [dir], executor: executor).delete(
+            items: [item], module: .developerCaches, dryRun: false, useTrash: false
+        )
+
+        let failure = try #require(report.failedItems.first)
+        #expect(report.successCount == 0)
+        #expect(report.expectedSize == 0)
+        #expect(failure.reason == .recoveryRequired)
+        #expect(failure.error == "rollback requires recovery")
+        #expect(failure.recoveryPath == recoveryPath)
     }
 
     @Test("item.path 经符号链接父目录时，删除落在规范化路径上")

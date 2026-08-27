@@ -11,6 +11,15 @@ public enum SecureDeletionResult: Sendable {
     case failed(FailedItem)
 }
 
+public protocol SecureDeletionExecuting: Sendable {
+    func execute(
+        target: DeletionGuard.ValidatedTarget,
+        expectedSize: Int64,
+        expectedFingerprint: DeletionContentFingerprint?,
+        mode: SecureDeletionMode
+    ) -> SecureDeletionResult
+}
+
 struct SecureDeletionHooks: Sendable {
     var afterInitialIdentityCheck: (@Sendable () -> Void)? = nil
     var afterStagingBeforeIdentityCheck: (@Sendable () -> Void)? = nil
@@ -23,7 +32,7 @@ struct SecureDeletionHooks: Sendable {
     var beforeStageCleanupBindingCheck: (@Sendable (String) -> Void)? = nil
 }
 
-public struct SecureDeletionExecutor: Sendable {
+public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
     private static let stagePrefix = ".mac-cleaner-stage-"
     private static let quarantinePrefix = ".mac-cleaner-delete-"
     private static let maximumStageAttempts = 8
