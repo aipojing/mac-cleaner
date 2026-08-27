@@ -16,12 +16,35 @@ public actor ResultSearchIndex {
     private var batchUpsertCount = 0
     private var documentNormalizationCount = 0
     private var queryCount = 0
+    private var latestFullBuildGeneration: UInt64?
 
     public init() {}
 
     /// Replaces the complete snapshot. The first occurrence owns the stable
     /// position while the last occurrence supplies the document content.
     public func replaceAll(_ documents: [SearchDocument]) {
+        replaceContents(with: documents)
+    }
+
+    /// Invalidates every older versioned full build, including when this build
+    /// later fails before it has documents to publish.
+    public func beginFullBuild(generation: UInt64) {
+        guard latestFullBuildGeneration.map({ generation > $0 }) ?? true else { return }
+        latestFullBuildGeneration = generation
+    }
+
+    /// Atomically accepts and replaces only the snapshot belonging to the
+    /// latest generation registered in this actor isolation domain.
+    @discardableResult
+    public func replaceAll(_ documents: [SearchDocument], generation: UInt64) -> Bool {
+        guard !Task.isCancelled,
+              generation == latestFullBuildGeneration
+        else { return false }
+        replaceContents(with: documents)
+        return true
+    }
+
+    private func replaceContents(with documents: [SearchDocument]) {
         var newOrderedIDs: [String] = []
         newOrderedIDs.reserveCapacity(documents.count)
         var newDocumentsByID: [String: SearchDocument] = [:]

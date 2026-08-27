@@ -40,6 +40,13 @@ struct ResultsSearchPipelineMetrics: Equatable {
     let itemLookupBuildCount: Int
 }
 
+protocol ResultSearchSnapshotPublishing: Sendable {
+    func beginFullBuild(generation: UInt64) async
+    func replaceAll(_ documents: [SearchDocument], generation: UInt64) async -> Bool
+}
+
+extension ResultSearchIndex: ResultSearchSnapshotPublishing {}
+
 @Observable
 @MainActor
 final class ResultsViewModel {
@@ -78,6 +85,7 @@ final class ResultsViewModel {
     private let allItemsStorage: [CleanableItem]
     private let itemBySearchID: [String: CleanableItem]
     private let searchIndex: ResultSearchIndex
+    private let searchIndexPublisher: any ResultSearchSnapshotPublishing
     private let searchDocumentBuilder: any ResultSearchDocumentBuilding
     private var searchIndexBuildTask: Task<Void, Never>?
     private var searchIndexBuildGeneration: UInt64 = 0
@@ -112,6 +120,7 @@ final class ResultsViewModel {
         aiService: any AIAnalysisServing,
         subjectFactory: AIAssessmentSubjectFactory = AIAssessmentSubjectFactory(),
         searchIndex: ResultSearchIndex = ResultSearchIndex(),
+        searchIndexPublisher: (any ResultSearchSnapshotPublishing)? = nil,
         searchDocumentBuilder: any ResultSearchDocumentBuilding = DefaultResultSearchDocumentBuilder()
     ) {
         let items = results.flatMap(\.items)
@@ -121,6 +130,7 @@ final class ResultsViewModel {
         self.allItemsStorage = items
         self.itemBySearchID = Dictionary(items.map { ($0.id.uuidString, $0) }) { first, _ in first }
         self.searchIndex = searchIndex
+        self.searchIndexPublisher = searchIndexPublisher ?? searchIndex
         self.searchDocumentBuilder = searchDocumentBuilder
         self.itemLookupBuildCount = 1
         // 产品原则：所有扫描结果默认不选中，只有用户主动操作才改变选择状态。
@@ -215,9 +225,12 @@ final class ResultsViewModel {
     /// 用户点击单项“AI 分析”。缓存命中项不重复请求。
     func analyzeItem(_ item: CleanableItem) async {
         guard let subject = subject(for: item) else { return }
+        let generationAtStart = analysisGeneration
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         await refreshSearchIndex()
+        guard generationAtStart == analysisGeneration else { return }
         let states = await aiService.analyze([subject], forceRefresh: false)
+        guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
         }
@@ -227,9 +240,12 @@ final class ResultsViewModel {
     /// 用户点击“AI 重新检查”：强制联网，失败保留旧结果。
     func reanalyzeItem(_ item: CleanableItem) async {
         guard let subject = subject(for: item) else { return }
+        let generationAtStart = analysisGeneration
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         await refreshSearchIndex()
+        guard generationAtStart == analysisGeneration else { return }
         let states = await aiService.analyze([subject], forceRefresh: true)
+        guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
         }
@@ -260,6 +276,7 @@ final class ResultsViewModel {
             assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         }
         await refreshSearchIndex()
+        guard generationAtStart == analysisGeneration else { return }
 
         let states = await aiService.analyze(pairs.map(\.subject), forceRefresh: false)
         guard generationAtStart == analysisGeneration else { return }
@@ -401,8 +418,14 @@ final class ResultsViewModel {
         let items = allItemsStorage
         let assessmentSnapshot = assessmentStates
         let builder = searchDocumentBuilder
-        let index = searchIndex
+        let publisher = searchIndexPublisher
         let task = Task { @MainActor [weak self] in
+            await publisher.beginFullBuild(generation: generation)
+            guard let self,
+                  !Task.isCancelled,
+                  generation == self.searchIndexBuildGeneration
+            else { return }
+
             let detached = Task.detached(priority: .userInitiated) { () -> [SearchDocument]? in
                 do {
                     try Task.checkCancellation()
@@ -422,16 +445,20 @@ final class ResultsViewModel {
                 detached.cancel()
             }
 
-            guard let self,
-                  !Task.isCancelled,
-                  generation == self.searchIndexBuildGeneration,
-                  let documents
-            else { return }
+            guard generation == self.searchIndexBuildGeneration else { return }
+            guard !Task.isCancelled, let documents else {
+                self.isSearchIndexReady = false
+                self.visibleItems = self.allItemsStorage
+                return
+            }
 
-            await index.replaceAll(documents)
-            guard !Task.isCancelled,
-                  generation == self.searchIndexBuildGeneration
-            else { return }
+            let accepted = await publisher.replaceAll(documents, generation: generation)
+            guard generation == self.searchIndexBuildGeneration else { return }
+            guard !Task.isCancelled, accepted else {
+                self.isSearchIndexReady = false
+                self.visibleItems = self.allItemsStorage
+                return
+            }
 
             self.isSearchIndexReady = true
             await self.applyCurrentSearchQuery()

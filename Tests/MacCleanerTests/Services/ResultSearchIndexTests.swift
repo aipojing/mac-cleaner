@@ -27,6 +27,62 @@ struct ResultSearchIndexTests {
         #expect(metrics.queryCount == 2)
     }
 
+    @Test("versioned full build 在 actor 内只接受最新 generation")
+    func versionedReplaceIsAtomicallyLatestWins() async {
+        let index = ResultSearchIndex()
+        await index.beginFullBuild(generation: 1)
+        await index.beginFullBuild(generation: 2)
+
+        let acceptedNew = await index.replaceAll(
+            [.fixture(id: "new", basename: "new-snapshot")],
+            generation: 2
+        )
+        let rejectedOld = await index.replaceAll(
+            [.fixture(id: "old", basename: "old-snapshot")],
+            generation: 1
+        )
+        await index.beginFullBuild(generation: 3)
+        let rejectedAfterFailedNewerBuild = await index.replaceAll(
+            [.fixture(id: "new", basename: "generation-two-retry")],
+            generation: 2
+        )
+
+        let ids = await index.allIDs
+        let currentMatches = await index.searchIDs(.init(text: "new-snapshot"))
+        let staleMatches = await index.searchIDs(.init(text: "old-snapshot"))
+        let metrics = await index.metrics
+        #expect(acceptedNew)
+        #expect(!rejectedOld)
+        #expect(!rejectedAfterFailedNewerBuild)
+        #expect(ids == ["new"])
+        #expect(currentMatches == ["new"])
+        #expect(staleMatches.isEmpty)
+        #expect(metrics.fullBuildCount == 1)
+        #expect(metrics.documentNormalizationCount == 1)
+    }
+
+    @Test("已取消 build 即使 generation 尚为 latest 也不能提交")
+    func cancelledVersionedReplaceIsRejected() async {
+        let index = ResultSearchIndex()
+        await index.beginFullBuild(generation: 1)
+
+        let publish = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await index.replaceAll(
+                [.fixture(id: "cancelled", basename: "cancelled-snapshot")],
+                generation: 1
+            )
+        }
+        let accepted = await publish.value
+
+        let ids = await index.allIDs
+        let metrics = await index.metrics
+        #expect(!accepted)
+        #expect(ids.isEmpty)
+        #expect(metrics.fullBuildCount == 0)
+        #expect(metrics.documentNormalizationCount == 0)
+    }
+
     @Test("batch upsert 原位更新、首见顺序追加且末次内容生效")
     func batchUpsertPreservesStableOrder() async {
         let index = ResultSearchIndex()

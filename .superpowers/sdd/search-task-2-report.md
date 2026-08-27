@@ -15,14 +15,17 @@
   构建完成后自动提交当时最新 query。
 - `updateSearchResultsImmediatelyForTesting()` 已改为 async index 路径；受控失败保留全量列表
   与 not-ready 状态，`refreshSearchIndex()` 可重试。
-- assessment 驱动的中间阶段 full refresh 同样使用 detached 文档构建。旧构建会被取消，并由
-  build generation 在 actor replace 前后检查，不能把旧 assessment snapshot 发布为 ready。
+- assessment 驱动的中间阶段 full refresh 同样使用 detached 文档构建。Round 1 后，build
+  generation 的登记与 conditional replace 在 `ResultSearchIndex` actor 内线性化；取消状态也在
+  接受点检查，旧 assessment snapshot 不能覆盖新的 actor snapshot。
 
 ## Changed files
 
 - `Sources/MacCleanerCore/Services/SearchDocumentFactory.swift`
+- `Sources/MacCleanerCore/Services/ResultSearchIndex.swift`
 - `Sources/MacCleanerApp/Features/Results/ResultsViewModel.swift`
 - `Tests/MacCleanerTests/Services/SearchDocumentFactoryTests.swift`
+- `Tests/MacCleanerTests/Services/ResultSearchIndexTests.swift`
 - `Tests/MacCleanerAppTests/ResultsSearchResponsivenessTests.swift`
 - `MacCleaner.xcodeproj/project.pbxproj`（仅新增 App test source membership）
 - `.superpowers/sdd/search-task-2-report.md`
@@ -66,23 +69,49 @@ ViewModel 注入/async seam。测试文件已由 xcodeproj source membership 实
 5. refresh 取消旧构建，旧 snapshot 不覆盖 retry；
 6. 旧 assessment full build 不覆盖更新状态，缓存 AI 文本仍可搜索且无 AI 请求。
 
+### Round 1 race hardening
+
+审查指出的 3 个 Important 均先加入确定性测试并观察旧实现失败：
+
+1. **Actor publish acceptance**：Core wished-for API 首先以缺少 `beginFullBuild` 和 generation
+   overload 编译失败。随后 self-cancelled latest-generation publish 在旧实现中仍被接受，导致
+   `fullBuildCount == 1`。App 的 publish gate 把 generation 1 阻塞在 actor replace 前，让
+   generation 2 先成功或受控失败，再释放旧 publish。
+2. **Filtered subset failure**：初始 ready 并查询出 1 条后让第二次 build 抛错；旧实现实际仍为
+   1 条，期望 immutable 全量 2 条，测试确定性失败。
+3. **AI pre-network cancellation**：分别把 single analyze、reanalyze、batch analyze 阻塞在
+   loading snapshot refresh，完成 cancel 后再释放。旧实现三条均使 `analysisCallCount` 增为 1，
+   single/reanalyze 还把已恢复的旧状态覆盖为 fresh。
+
+GREEN 后：
+
+- actor 的 `beginFullBuild(generation:)` 单调登记最新 generation；
+  `replaceAll(_:generation:)` 在同一 actor 隔离域核对 generation 与 task cancellation，拒绝项不改
+  snapshot 或 metrics。新 generation 即使没有文档可发布也已使旧 generation 永久失效。
+- 只有当前 generation 的失败/取消能把 UI 恢复为 `allItemsStorage` + not-ready；被取代任务不能
+  回写 UI，成功 retry 自动重用当前 query。
+- single/reanalyze/batch 在 pre-network refresh 前捕获 `analysisGeneration`，refresh 返回后复核；
+  single/reanalyze 以及 batch 原有路径均在 service 返回后再次复核，取消后不请求、不回写，
+  assessment previous 与 selection 保持不变。
+
 ## 并发设计
 
 - `ResultsViewModel` 只在 MainActor 捕获 immutable、`Sendable` 的 item 数组、assessment dictionary、
   builder 和 index actor reference；文档 normalization 在 user-initiated detached task 中执行。
 - 默认 builder 每 256 项及返回前检查 cancellation，测试 builder 用 actor + continuation 提供无
   sleep 的确定性 gate。
-- 每次 build 递增 generation 并取消上一个 task；只有 generation 仍为最新的结果才允许调用
-  `replaceAll`，replace 返回后再次核对 generation 才能标记 ready 并发布 query 结果。
+- 每次 build 递增 generation 并取消上一个 task；index actor 先登记该 generation，再在同一 actor
+  隔离域条件接受 snapshot。MainActor 的后置 generation 检查只负责 UI 发布，不再承担修复已发生
+  actor mutation 的职责。
 - 查询只从 actor 获取 ID，再用初始化时的 immutable lookup 做 O(匹配数) 映射；搜索、筛选、
   排序不访问 AI，也不修改 selection。
 
 ## Fresh verification
 
 - `swift test --filter SearchDocumentFactoryTests`：3 tests / 1 suite，PASS。
-- `swift test --filter ResultSearchIndexTests`：7 tests / 1 suite，PASS。
+- `swift test --filter ResultSearchIndexTests`：9 tests / 1 suite，PASS。
 - App 定向 `xcodebuild`（responsiveness + existing search + existing AI）：
-  20 tests / 3 suites，PASS；其中新增 suite 为 6 tests，既有 suites 为 14 tests。
+  26 tests / 3 suites，PASS；其中 responsiveness 为 12 tests，既有 suites 为 14 tests。
 - `swift build`：PASS。
 - `git diff --check` 与 staged diff-check：提交前执行，见最终验证记录。
 
@@ -94,5 +123,6 @@ ViewModel 注入/async seam。测试文件已由 xcodeproj source membership 实
   并加入 build generation 所需的最小 stale-build 防护。
 - 未实现 Task 4 的 assessment incremental upsert；assessment 改变仍触发 detached full refresh。
 - 未接持久化、文件系统或 AI 到搜索管线，未修改搜索权重、删除、扫描或 API-key 存储。
-- 实现提交主题为 `App: build result search documents off the main actor`。Git commit 不能在自身
-  内容中记录最终自哈希；最终解析出的 SHA 与提交后 clean/dirty 状态记录在交接回复中。
+- 初始实现提交为 `6e9c232c627dbd72fe3883c1ca8279cc2a488248`，主题
+  `App: build result search documents off the main actor`。Round 1 修复主题为
+  `App: harden result search build races`；其最终自哈希与提交后状态记录在交接回复中。
