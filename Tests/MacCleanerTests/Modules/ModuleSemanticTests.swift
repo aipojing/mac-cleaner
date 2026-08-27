@@ -20,16 +20,10 @@ struct ModuleSemanticTests {
           }
         }
         """
-        let afterAAA = json.replacingOccurrences(
-            of: "{\"name\": \"iPhone 16\", \"udid\": \"AAA-111\", \"state\": \"Shutdown\", \"isAvailable\": true, \"dataPathSize\": 100, \"dataPath\": \"/tmp/CoreSimulator/Devices/AAA-111/data\"},",
-            with: ""
-        )
         let afterBoth = "{\"devices\":{}}"
         mock.setResponses(for: "xcrun simctl list devices -j", [
             ShellOutput(stdout: json, stderr: "", exitCode: 0),
             ShellOutput(stdout: json, stderr: "", exitCode: 0),
-            ShellOutput(stdout: afterAAA, stderr: "", exitCode: 0),
-            ShellOutput(stdout: afterAAA, stderr: "", exitCode: 0),
             ShellOutput(stdout: afterBoth, stderr: "", exitCode: 0),
         ])
         mock.setResponse(for: "xcrun simctl runtime list -j", stdout: "[]")
@@ -43,10 +37,7 @@ struct ModuleSemanticTests {
 
         // Verify subcategory contains ALL UDIDs
         let item = deviceItems.first!
-        let udids = item.subcategory!.replacingOccurrences(of: "devices:", with: "").split(separator: ",")
-        #expect(udids.count == 2)
-        #expect(udids.contains("AAA-111"))
-        #expect(udids.contains("BBB-222"))
+        #expect(item.subcategory == "devices:v2:AAA-111=100,BBB-222=200")
 
         // Clean should invoke simctl delete for each UDID
         let report = try await module.clean(items: deviceItems, dryRun: false)

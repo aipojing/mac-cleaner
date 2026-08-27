@@ -15,6 +15,19 @@ struct IOSSimulatorsModuleTests {
         return "{\"runtimes\":[\(runtimes)]}"
     }
 
+    private func unequalDeviceScanJSON() -> String {
+        """
+        {
+          "devices": {
+            "com.apple.CoreSimulator.SimRuntime.iOS-18-0": [
+              {"name":"A","udid":"AAA-111","dataPathSize":100,"dataPath":"/tmp/AAA-111/data"},
+              {"name":"B","udid":"BBB-222","dataPathSize":200,"dataPath":"/tmp/BBB-222/data"}
+            ]
+          }
+        }
+        """
+    }
+
     /// 注册空 runtime 响应（防止 runtime 扫描影响 device 测试）
     private func registerEmptyRuntimeResponses(_ mock: MockShellExecutor) {
         mock.setResponse(for: "xcrun simctl runtime list -j", stdout: "[]")
@@ -210,56 +223,176 @@ struct IOSSimulatorsModuleTests {
     func groupedDevicesVerifyEachUDIDWhenOnlyFirstDisappears() async throws {
         let mock = MockShellExecutor()
         mock.setResponses(for: "xcrun simctl list devices -j", [
+            ShellOutput(stdout: unequalDeviceScanJSON(), stderr: "", exitCode: 0),
             ShellOutput(stdout: deviceListJSON(["AAA-111", "BBB-222"]), stderr: "", exitCode: 0),
             ShellOutput(stdout: deviceListJSON(["BBB-222"]), stderr: "", exitCode: 0),
-            ShellOutput(stdout: deviceListJSON(["BBB-222"]), stderr: "", exitCode: 0),
-            ShellOutput(stdout: deviceListJSON(["BBB-222"]), stderr: "", exitCode: 0),
         ])
+        registerEmptyRuntimeResponses(mock)
         mock.setResponse(for: "xcrun simctl delete AAA-111")
         mock.setResponse(for: "xcrun simctl delete BBB-222")
-        let item = CleanableItem(
-            path: "simctl://devices",
-            displayName: "Devices",
-            size: 300,
-            category: .iosSimulators,
-            subcategory: "devices:AAA-111,BBB-222"
-        )
+        let module = IOSSimulatorsModule(shell: mock)
+        let scan = try await module.scan(context: ScanContext())
+        let item = try #require(scan.items.first { ($0.subcategory ?? "").hasPrefix("devices:") })
+        #expect(item.subcategory == "devices:v2:AAA-111=100,BBB-222=200")
+        let listCallsBeforeClean = mock.executedCommands.filter {
+            $0.arguments == ["simctl", "list", "devices", "-j"]
+        }.count
 
-        let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
+        let report = try await module.clean(items: [item], dryRun: false)
 
         #expect(report.successCount == 1)
         #expect(report.failureCount == 1)
-        #expect(report.expectedSize == 150)
-        #expect(report.actualFreed == 150)
+        #expect(report.expectedSize == 100)
+        #expect(report.actualFreed == 100)
         #expect(report.deletedItems.first?.path == "device:AAA-111")
+        let cleanupListCalls = mock.executedCommands.filter {
+            $0.arguments == ["simctl", "list", "devices", "-j"]
+        }.count - listCallsBeforeClean
+        #expect(cleanupListCalls == 2)
     }
 
     @Test("Grouped devices count only the second UDID when only it disappears")
     func groupedDevicesVerifyEachUDIDWhenOnlySecondDisappears() async throws {
         let mock = MockShellExecutor()
         mock.setResponses(for: "xcrun simctl list devices -j", [
-            ShellOutput(stdout: deviceListJSON(["AAA-111", "BBB-222"]), stderr: "", exitCode: 0),
-            ShellOutput(stdout: deviceListJSON(["AAA-111", "BBB-222"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: unequalDeviceScanJSON(), stderr: "", exitCode: 0),
             ShellOutput(stdout: deviceListJSON(["AAA-111", "BBB-222"]), stderr: "", exitCode: 0),
             ShellOutput(stdout: deviceListJSON(["AAA-111"]), stderr: "", exitCode: 0),
         ])
+        registerEmptyRuntimeResponses(mock)
         mock.setResponse(for: "xcrun simctl delete AAA-111")
         mock.setResponse(for: "xcrun simctl delete BBB-222")
-        let item = CleanableItem(
-            path: "simctl://devices",
-            displayName: "Devices",
-            size: 300,
-            category: .iosSimulators,
-            subcategory: "devices:AAA-111,BBB-222"
-        )
+        let module = IOSSimulatorsModule(shell: mock)
+        let scan = try await module.scan(context: ScanContext())
+        let item = try #require(scan.items.first { ($0.subcategory ?? "").hasPrefix("devices:") })
+        #expect(item.subcategory == "devices:v2:AAA-111=100,BBB-222=200")
+        let listCallsBeforeClean = mock.executedCommands.filter {
+            $0.arguments == ["simctl", "list", "devices", "-j"]
+        }.count
 
-        let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
+        let report = try await module.clean(items: [item], dryRun: false)
 
         #expect(report.successCount == 1)
         #expect(report.failureCount == 1)
-        #expect(report.expectedSize == 150)
-        #expect(report.actualFreed == 150)
+        #expect(report.expectedSize == 200)
+        #expect(report.actualFreed == 200)
         #expect(report.deletedItems.first?.path == "device:BBB-222")
+        let cleanupListCalls = mock.executedCommands.filter {
+            $0.arguments == ["simctl", "list", "devices", "-j"]
+        }.count - listCallsBeforeClean
+        #expect(cleanupListCalls == 2)
+    }
+
+    @Test("Multiple runtimes use one pre-list and one post-list")
+    func runtimeCleanupUsesBatchVerification() async throws {
+        let mock = MockShellExecutor()
+        let runtimeIDs = ["runtime-one", "runtime-two"]
+        mock.setResponses(for: "xcrun simctl list runtimes -j", [
+            ShellOutput(stdout: runtimeListJSON(runtimeIDs), stderr: "", exitCode: 0),
+            ShellOutput(stdout: runtimeListJSON([]), stderr: "", exitCode: 0),
+        ])
+        for identifier in runtimeIDs {
+            mock.setResponse(for: "xcrun simctl runtime delete \(identifier)")
+        }
+        let items = [
+            CleanableItem(
+                path: "runtime-one",
+                displayName: "One",
+                size: 1_000,
+                category: .iosSimulators,
+                subcategory: "runtime:runtime-one"
+            ),
+            CleanableItem(
+                path: "runtime-two",
+                displayName: "Two",
+                size: 2_000,
+                category: .iosSimulators,
+                subcategory: "runtime:runtime-two"
+            ),
+        ]
+
+        let report = try await IOSSimulatorsModule(shell: mock).clean(items: items, dryRun: false)
+
+        #expect(report.successCount == 2)
+        #expect(report.expectedSize == 3_000)
+        #expect(report.actualFreed == 3_000)
+        let listCalls = mock.executedCommands.filter {
+            $0.arguments == ["simctl", "list", "runtimes", "-j"]
+        }
+        #expect(listCalls.count == 2)
+    }
+
+    @Test("Malformed v2 device payloads fail without guessing bytes")
+    func malformedV2DevicePayloadsFailConservatively() async throws {
+        let malformed: [(payload: String, total: Int64)] = [
+            ("devices:v2:", 0),
+            ("devices:v2:AAA=1,AAA=2", 3),
+            ("devices:v2:AAA=-1", -1),
+            ("devices:v2:AAA=9223372036854775808", .max),
+            ("devices:v2:AAA=9223372036854775807,BBB=1", .max),
+            ("devices:v2:AAA=100,BBB=200", 999),
+            ("devices:v2:AAA=+1", 1),
+            ("devices:v2:AAA=01", 1),
+        ]
+
+        for entry in malformed {
+            let item = CleanableItem(
+                path: "simctl://devices",
+                displayName: "Malformed",
+                size: entry.total,
+                category: .iosSimulators,
+                subcategory: entry.payload
+            )
+            let report = try await IOSSimulatorsModule(shell: MockShellExecutor())
+                .clean(items: [item], dryRun: true)
+
+            #expect(report.successCount == 0, "payload: \(entry.payload)")
+            #expect(report.failureCount == 1, "payload: \(entry.payload)")
+            #expect(report.expectedSize == 0, "payload: \(entry.payload)")
+            #expect(report.actualFreed == 0, "payload: \(entry.payload)")
+        }
+    }
+
+    @Test("Legacy grouped devices only count bytes when the whole group verifies")
+    func legacyGroupedDevicesAreConservativeForPartialOutcomes() async throws {
+        let partial = MockShellExecutor()
+        partial.setResponses(for: "xcrun simctl list devices -j", [
+            ShellOutput(stdout: deviceListJSON(["AAA", "BBB"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: deviceListJSON(["BBB"]), stderr: "", exitCode: 0),
+        ])
+        partial.setResponse(for: "xcrun simctl delete AAA")
+        partial.setResponse(for: "xcrun simctl delete BBB")
+        let item = CleanableItem(
+            path: "simctl://devices",
+            displayName: "Legacy",
+            size: 300,
+            category: .iosSimulators,
+            subcategory: "devices:AAA,BBB"
+        )
+
+        let partialReport = try await IOSSimulatorsModule(shell: partial)
+            .clean(items: [item], dryRun: false)
+
+        #expect(partialReport.successCount == 0)
+        #expect(partialReport.failureCount > 0)
+        #expect(partialReport.expectedSize == 0)
+        #expect(partialReport.actualFreed == 0)
+
+        let complete = MockShellExecutor()
+        complete.setResponses(for: "xcrun simctl list devices -j", [
+            ShellOutput(stdout: deviceListJSON(["AAA", "BBB"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: deviceListJSON([]), stderr: "", exitCode: 0),
+        ])
+        complete.setResponse(for: "xcrun simctl delete AAA")
+        complete.setResponse(for: "xcrun simctl delete BBB")
+
+        let completeReport = try await IOSSimulatorsModule(shell: complete)
+            .clean(items: [item], dryRun: false)
+
+        #expect(completeReport.successCount == 1)
+        #expect(completeReport.failureCount == 0)
+        #expect(completeReport.expectedSize == 300)
+        #expect(completeReport.actualFreed == 300)
     }
 
     @Test("Successful simctl command without deletion verification frees no bytes")
@@ -336,6 +469,80 @@ struct IOSSimulatorsModuleTests {
         #expect(report.failureCount == 1)
         #expect(report.expectedSize == 0)
         #expect(report.actualFreed == 0)
+    }
+
+    @Test("Malformed device identity entries invalidate pre and post snapshots")
+    func malformedDeviceIdentityEntriesInvalidateSnapshots() async throws {
+        let malformedStates = [
+            "{\"devices\":{\"runtime\":[{\"name\":\"missing\"}]}}",
+            "{\"devices\":{\"runtime\":[{\"udid\":\"\"}]}}",
+            "{\"devices\":{\"runtime\":[{\"udid\":42}]}}",
+        ]
+        let item = CleanableItem(
+            path: "simctl://devices",
+            displayName: "Device",
+            size: 100,
+            category: .iosSimulators,
+            subcategory: "devices:AAA"
+        )
+
+        for malformed in malformedStates {
+            for malformedIsPostState in [false, true] {
+                let mock = MockShellExecutor()
+                let states = malformedIsPostState
+                    ? [deviceListJSON(["AAA"]), malformed]
+                    : [malformed]
+                mock.setResponses(
+                    for: "xcrun simctl list devices -j",
+                    states.map { ShellOutput(stdout: $0, stderr: "", exitCode: 0) }
+                )
+                mock.setResponse(for: "xcrun simctl delete AAA")
+
+                let report = try await IOSSimulatorsModule(shell: mock)
+                    .clean(items: [item], dryRun: false)
+
+                #expect(report.successCount == 0)
+                #expect(report.expectedSize == 0)
+                #expect(report.actualFreed == 0)
+            }
+        }
+    }
+
+    @Test("Malformed runtime identity entries invalidate pre and post snapshots")
+    func malformedRuntimeIdentityEntriesInvalidateSnapshots() async throws {
+        let malformedStates = [
+            "{\"runtimes\":[{\"name\":\"missing\"}]}",
+            "{\"runtimes\":[{\"identifier\":\"\"}]}",
+            "{\"runtimes\":[{\"identifier\":42}]}",
+        ]
+        let item = CleanableItem(
+            path: "runtime",
+            displayName: "Runtime",
+            size: 100,
+            category: .iosSimulators,
+            subcategory: "runtime:runtime"
+        )
+
+        for malformed in malformedStates {
+            for malformedIsPostState in [false, true] {
+                let mock = MockShellExecutor()
+                let states = malformedIsPostState
+                    ? [runtimeListJSON(["runtime"]), malformed]
+                    : [malformed]
+                mock.setResponses(
+                    for: "xcrun simctl list runtimes -j",
+                    states.map { ShellOutput(stdout: $0, stderr: "", exitCode: 0) }
+                )
+                mock.setResponse(for: "xcrun simctl runtime delete runtime")
+
+                let report = try await IOSSimulatorsModule(shell: mock)
+                    .clean(items: [item], dryRun: false)
+
+                #expect(report.successCount == 0)
+                #expect(report.expectedSize == 0)
+                #expect(report.actualFreed == 0)
+            }
+        }
     }
 
     @Test("Non-file-backed runtime identifiers cannot verify deletion")

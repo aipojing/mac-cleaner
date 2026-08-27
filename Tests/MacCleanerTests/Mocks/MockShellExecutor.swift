@@ -8,35 +8,71 @@ struct UnstubbedCommandError: Error, CustomStringConvertible {
 }
 
 final class MockShellExecutor: ShellExecutor, @unchecked Sendable {
-    var responses: [String: ShellOutput] = [:]
-    private var responseQueues: [String: [ShellOutput]] = [:]
-    var executedCommands: [(command: String, arguments: [String])] = []
+    private struct ResponseQueue {
+        let outputs: [ShellOutput]
+        var nextIndex = 0
+
+        mutating func next() -> ShellOutput? {
+            guard nextIndex < outputs.count else { return nil }
+            defer { nextIndex += 1 }
+            return outputs[nextIndex]
+        }
+    }
+
+    private struct State {
+        var responses: [String: ShellOutput] = [:]
+        var responseQueues: [String: ResponseQueue] = [:]
+        var executedCommands: [(command: String, arguments: [String])] = []
+        var unmatchedCommands: [String] = []
+    }
+
+    private let lock = NSLock()
+    private var state = State()
+
+    var executedCommands: [(command: String, arguments: [String])] {
+        withLock { $0.executedCommands }
+    }
+
     /// 未命中 responses 的调用（每次都会抛 UnstubbedCommandError）；
     /// 测试可断言“没有意外的 shell 调用”。
-    private(set) var unmatchedCommands: [String] = []
+    var unmatchedCommands: [String] {
+        withLock { $0.unmatchedCommands }
+    }
 
     func run(_ command: String, arguments: [String]) async throws -> ShellOutput {
-        executedCommands.append((command, arguments))
         let key = ([command] + arguments).joined(separator: " ")
-        if var queue = responseQueues[key], !queue.isEmpty {
-            let response = queue.removeFirst()
-            responseQueues[key] = queue
-            return response
+        let result: Result<ShellOutput, UnstubbedCommandError> = withLock { state in
+            state.executedCommands.append((command, arguments))
+            if var queue = state.responseQueues[key], let response = queue.next() {
+                state.responseQueues[key] = queue
+                return .success(response)
+            }
+            if let response = state.responses[key] {
+                return .success(response)
+            }
+            state.unmatchedCommands.append(key)
+            return .failure(UnstubbedCommandError(command: key))
         }
-        if let response = responses[key] {
-            return response
-        }
-        unmatchedCommands.append(key)
-        throw UnstubbedCommandError(command: key)
+        return try result.get()
     }
 
     func setResponse(for command: String, stdout: String = "", stderr: String = "", exitCode: Int32 = 0) {
-        responseQueues.removeValue(forKey: command)
-        responses[command] = ShellOutput(stdout: stdout, stderr: stderr, exitCode: exitCode)
+        withLock { state in
+            state.responseQueues.removeValue(forKey: command)
+            state.responses[command] = ShellOutput(stdout: stdout, stderr: stderr, exitCode: exitCode)
+        }
     }
 
     func setResponses(for command: String, _ outputs: [ShellOutput]) {
-        responses.removeValue(forKey: command)
-        responseQueues[command] = outputs
+        withLock { state in
+            state.responses.removeValue(forKey: command)
+            state.responseQueues[command] = ResponseQueue(outputs: outputs)
+        }
+    }
+
+    private func withLock<T>(_ body: (inout State) -> T) -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return body(&state)
     }
 }

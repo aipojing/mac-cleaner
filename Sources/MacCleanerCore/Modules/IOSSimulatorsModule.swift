@@ -73,37 +73,69 @@ public struct IOSSimulatorsModule: CleanerModule {
         var items: [CleanableItem] = []
         for group in runtimeGroups {
             var totalSize: Int64 = 0
-            var udids: [String] = []
+            var sizedDevices: [(udid: String, expectedSize: Int64)] = []
+            var seenUDIDs: Set<String> = []
             var dataPaths: [String] = []
+            var validGroup = true
 
             for device in group.devices {
-                let udid = device["udid"] as? String ?? ""
-                udids.append(udid)
+                guard let udid = device["udid"] as? String,
+                      Self.isValidPayloadIdentifier(udid),
+                      seenUDIDs.insert(udid).inserted
+                else {
+                    validGroup = false
+                    break
+                }
 
                 if let dp = device["dataPath"] as? String {
                     dataPaths.append(dp)
                 }
 
-                if let s = device["dataPathSize"] as? Int64 {
-                    totalSize += s
+                let expectedSize: Int64
+                if let rawSize = device["dataPathSize"] {
+                    guard let size = Self.int64Value(rawSize), size >= 0 else {
+                        validGroup = false
+                        break
+                    }
+                    expectedSize = size
                 } else if let dp = device["dataPath"] as? String {
-                    totalSize += try await context.directoryMeasurement(at: dp).allocatedBytes
+                    let size = try await context.directoryMeasurement(at: dp).allocatedBytes
+                    guard size >= 0 else {
+                        validGroup = false
+                        break
+                    }
+                    expectedSize = size
+                } else {
+                    expectedSize = 0
                 }
+
+                let (nextTotal, overflow) = totalSize.addingReportingOverflow(expectedSize)
+                guard !overflow else {
+                    validGroup = false
+                    break
+                }
+                totalSize = nextTotal
+                sizedDevices.append((udid, expectedSize))
             }
 
+            guard validGroup, !sizedDevices.isEmpty else { continue }
+            sizedDevices.sort { $0.udid < $1.udid }
+
             // path 使用 CoreSimulator/Devices 根目录，说明删除操作的真实范围
-            // 实际删除通过 subcategory 中的 UDID 列表执行 simctl delete
+            // 实际删除通过 v2 subcategory 中严格绑定的 UDID/size 执行。
             let devicesRoot = dataPaths.first
                 .map { ($0 as NSString).deletingLastPathComponent } ?? "simctl://devices"
+            let payload = sizedDevices
+                .map { "\($0.udid)=\($0.expectedSize)" }
+                .joined(separator: ",")
 
             items.append(CleanableItem(
                 path: devicesRoot,
                 displayName: "iOS \(group.version) 设备 (\(group.devices.count) 台)",
                 size: totalSize,
                 category: .iosSimulators,
-                // subcategory 格式: "devices:<udid1>,<udid2>,..."
-                // clean() 通过 simctl delete <udid> 逐个删除
-                subcategory: "devices:" + udids.joined(separator: ","),
+                // v2 格式: devices:v2:<udid>=<size>,...
+                subcategory: "devices:v2:" + payload,
                 evidenceTags: ["simulator", "developer-tool", "device-data"]
             ))
         }
@@ -173,151 +205,283 @@ public struct IOSSimulatorsModule: CleanerModule {
     // MARK: - 清理
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
-        var deleted: [CleanedItem] = []
-        var failed: [FailedItem] = []
-
         // 先删设备，再删 runtime（runtime 依赖设备先清除）
         let deviceItems = items.filter { ($0.subcategory ?? "").hasPrefix("devices:") }
         let runtimeItems = items.filter { ($0.subcategory ?? "").hasPrefix("runtime:") }
-
-        // 删设备实例
-        for item in deviceItems {
-            let udidStr = (item.subcategory ?? "").replacingOccurrences(of: "devices:", with: "")
-            let udids = udidStr.split(separator: ",").map(String.init)
-            let count = Int64(udids.count)
-            let baseSize = udids.isEmpty ? Int64(0) : item.size / count
-            let remainder = udids.isEmpty ? Int64(0) : item.size % count
-            var udidIndex = 0
-
-            for udid in udids {
-                // 整除会丢失余数，把余数均匀补偿到前几项，保证 sum == item.size
-                let sizePerDevice = udidIndex < Int(remainder) ? baseSize + 1 : baseSize
-                udidIndex += 1
-                if dryRun {
-                    deleted.append(.previewed(
-                        path: "device:\(udid)",
-                        expectedSize: sizePerDevice
-                    ))
-                    continue
-                }
-                guard let before = await listedDeviceUDIDs(), before.contains(udid) else {
-                    failed.append(FailedItem(
-                        path: "device:\(udid)",
-                        error: "无法确认删除前的模拟器设备状态",
-                        reason: .unknown,
-                        expectedSize: sizePerDevice
-                    ))
-                    continue
-                }
-
-                let result: ShellOutput
-                do {
-                    result = try await shell.run("xcrun", arguments: ["simctl", "delete", udid])
-                } catch {
-                    failed.append(FailedItem(
-                        path: "device:\(udid)",
-                        error: error.localizedDescription,
-                        reason: .unknown,
-                        expectedSize: sizePerDevice
-                    ))
-                    continue
-                }
-                guard result.isSuccess else {
-                    let reason: FailureReason = result.stderr.localizedCaseInsensitiveContains("permission")
-                        ? .permissionDenied : .unknown
-                    failed.append(FailedItem(
-                        path: "device:\(udid)",
-                        error: result.stderr,
-                        reason: reason,
-                        expectedSize: sizePerDevice
-                    ))
-                    continue
-                }
-                guard let after = await listedDeviceUDIDs(), !after.contains(udid) else {
-                    failed.append(FailedItem(
-                        path: "device:\(udid)",
-                        error: "命令返回成功，但无法确认模拟器设备已删除",
-                        reason: .unknown,
-                        expectedSize: sizePerDevice
-                    ))
-                    continue
-                }
-                deleted.append(.permanentlyRemoved(
-                    path: "device:\(udid)",
-                    expectedSize: sizePerDevice,
-                    verified: true
-                ))
-            }
-        }
-
-        // 删 runtime 镜像
-        for item in runtimeItems {
-            let identifier = (item.subcategory ?? "").replacingOccurrences(of: "runtime:", with: "")
-            if dryRun {
-                deleted.append(.previewed(
-                    path: "runtime:\(identifier)",
-                    expectedSize: item.size
-                ))
-                continue
-            }
-            guard let before = await listedRuntimeIdentifiers(), before.contains(identifier) else {
-                failed.append(FailedItem(
-                    path: "runtime:\(identifier)",
-                    error: "无法确认删除前的模拟器运行时状态",
-                    reason: .unknown,
-                    expectedSize: item.size
-                ))
-                continue
-            }
-
-            let result: ShellOutput
-            do {
-                result = try await shell.run(
-                    "xcrun",
-                    arguments: ["simctl", "runtime", "delete", identifier]
-                )
-            } catch {
-                failed.append(FailedItem(
-                    path: "runtime:\(identifier)",
-                    error: error.localizedDescription,
-                    reason: .unknown,
-                    expectedSize: item.size
-                ))
-                continue
-            }
-            guard result.isSuccess else {
-                let reason: FailureReason = result.stderr.localizedCaseInsensitiveContains("permission")
-                    ? .permissionDenied : .unknown
-                failed.append(FailedItem(
-                    path: "runtime:\(identifier)",
-                    error: result.stderr,
-                    reason: reason,
-                    expectedSize: item.size
-                ))
-                continue
-            }
-            guard let after = await listedRuntimeIdentifiers(), !after.contains(identifier) else {
-                failed.append(FailedItem(
-                    path: "runtime:\(identifier)",
-                    error: "命令返回成功，但无法确认模拟器运行时已删除",
-                    reason: .unknown,
-                    expectedSize: item.size
-                ))
-                continue
-            }
-            deleted.append(.permanentlyRemoved(
-                path: "runtime:\(identifier)",
-                expectedSize: item.size,
-                verified: true
-            ))
-        }
+        let deviceResult = await cleanDevices(items: deviceItems, dryRun: dryRun)
+        let runtimeResult = await cleanRuntimes(items: runtimeItems, dryRun: dryRun)
 
         return CleanupReport(
             module: .iosSimulators,
-            deletedItems: deleted,
-            failedItems: failed,
+            deletedItems: deviceResult.deleted + runtimeResult.deleted,
+            failedItems: deviceResult.failed + runtimeResult.failed,
             dryRun: dryRun
         )
+    }
+
+    private struct CleanupBatchResult {
+        var deleted: [CleanedItem] = []
+        var failed: [FailedItem] = []
+    }
+
+    private struct DeviceTarget {
+        let udid: String
+        let expectedSize: Int64?
+    }
+
+    private struct DeviceGroup {
+        let path: String
+        let totalExpectedSize: Int64
+        let targets: [DeviceTarget]
+
+        var hasExactSizes: Bool { targets.allSatisfy { $0.expectedSize != nil } }
+    }
+
+    private struct RuntimeTarget {
+        let identifier: String
+        let expectedSize: Int64
+    }
+
+    private struct DeleteAttempt {
+        let succeeded: Bool
+        let error: String
+        let reason: FailureReason
+    }
+
+    private func cleanDevices(items: [CleanableItem], dryRun: Bool) async -> CleanupBatchResult {
+        var result = CleanupBatchResult()
+        var parsedGroups: [DeviceGroup] = []
+
+        for item in items {
+            guard let group = Self.parseDeviceGroup(item) else {
+                result.failed.append(Self.invalidPayloadFailure(path: item.path))
+                continue
+            }
+            parsedGroups.append(group)
+        }
+
+        let occurrences = Dictionary(
+            grouping: parsedGroups.flatMap(\.targets).map(\.udid),
+            by: { $0 }
+        ).mapValues(\.count)
+        let validGroups = parsedGroups.filter { group in
+            let hasDuplicate = group.targets.contains { occurrences[$0.udid, default: 0] > 1 }
+            if hasDuplicate {
+                result.failed.append(Self.invalidPayloadFailure(path: group.path))
+            }
+            return !hasDuplicate
+        }
+
+        if dryRun {
+            for group in validGroups {
+                if group.hasExactSizes {
+                    for target in group.targets {
+                        result.deleted.append(.previewed(
+                            path: "device:\(target.udid)",
+                            expectedSize: target.expectedSize ?? 0
+                        ))
+                    }
+                } else {
+                    result.deleted.append(.previewed(
+                        path: group.path,
+                        expectedSize: group.totalExpectedSize
+                    ))
+                }
+            }
+            return result
+        }
+
+        let targets = validGroups.flatMap(\.targets)
+        guard !targets.isEmpty else { return result }
+        guard let before = await listedDeviceUDIDs() else {
+            for group in validGroups {
+                result.failed.append(Self.verificationFailure(
+                    path: group.path,
+                    message: "无法解析删除前的模拟器设备状态"
+                ))
+            }
+            return result
+        }
+
+        var attempts: [String: DeleteAttempt] = [:]
+        for target in targets {
+            guard before.contains(target.udid) else {
+                attempts[target.udid] = DeleteAttempt(
+                    succeeded: false,
+                    error: "删除前状态中不存在该模拟器设备",
+                    reason: .notFound
+                )
+                continue
+            }
+            attempts[target.udid] = await deleteDevice(target.udid)
+        }
+
+        guard let after = await listedDeviceUDIDs() else {
+            for group in validGroups {
+                result.failed.append(Self.verificationFailure(
+                    path: group.path,
+                    message: "无法解析删除后的模拟器设备状态"
+                ))
+            }
+            return result
+        }
+
+        for group in validGroups {
+            let verifiedUDIDs = Set(group.targets.compactMap { target in
+                attempts[target.udid]?.succeeded == true && !after.contains(target.udid)
+                    ? target.udid : nil
+            })
+
+            if group.hasExactSizes {
+                for target in group.targets {
+                    if verifiedUDIDs.contains(target.udid) {
+                        result.deleted.append(.permanentlyRemoved(
+                            path: "device:\(target.udid)",
+                            expectedSize: target.expectedSize ?? 0,
+                            verified: true
+                        ))
+                    } else {
+                        let attempt = attempts[target.udid]
+                        result.failed.append(FailedItem(
+                            path: "device:\(target.udid)",
+                            error: attempt?.error.isEmpty == false
+                                ? attempt!.error
+                                : "无法确认模拟器设备已删除",
+                            reason: attempt?.reason ?? .unknown,
+                            expectedSize: target.expectedSize ?? 0
+                        ))
+                    }
+                }
+            } else if verifiedUDIDs.count == group.targets.count {
+                result.deleted.append(.permanentlyRemoved(
+                    path: group.path,
+                    expectedSize: group.totalExpectedSize,
+                    verified: true
+                ))
+            } else {
+                let failedAttempt = group.targets.compactMap { attempts[$0.udid] }
+                    .first { !$0.succeeded }
+                result.failed.append(FailedItem(
+                    path: group.path,
+                    error: failedAttempt?.error.isEmpty == false
+                        ? failedAttempt!.error
+                        : "legacy 设备组未完整验证删除，无法保守归属字节",
+                    reason: failedAttempt?.reason ?? .unknown,
+                    expectedSize: group.totalExpectedSize
+                ))
+            }
+        }
+        return result
+    }
+
+    private func cleanRuntimes(items: [CleanableItem], dryRun: Bool) async -> CleanupBatchResult {
+        var result = CleanupBatchResult()
+        var targets: [RuntimeTarget] = []
+        var seen: Set<String> = []
+
+        for item in items {
+            let prefix = "runtime:"
+            guard item.size >= 0,
+                  let subcategory = item.subcategory,
+                  subcategory.hasPrefix(prefix)
+            else {
+                result.failed.append(Self.invalidPayloadFailure(path: item.path))
+                continue
+            }
+            let identifier = String(subcategory.dropFirst(prefix.count))
+            guard Self.isValidPayloadIdentifier(identifier), seen.insert(identifier).inserted else {
+                result.failed.append(Self.invalidPayloadFailure(path: item.path))
+                continue
+            }
+            targets.append(RuntimeTarget(identifier: identifier, expectedSize: item.size))
+        }
+
+        if dryRun {
+            result.deleted = targets.map {
+                .previewed(path: "runtime:\($0.identifier)", expectedSize: $0.expectedSize)
+            }
+            return result
+        }
+        guard !targets.isEmpty else { return result }
+        guard let before = await listedRuntimeIdentifiers() else {
+            result.failed.append(contentsOf: targets.map {
+                Self.verificationFailure(
+                    path: "runtime:\($0.identifier)",
+                    message: "无法解析删除前的模拟器运行时状态"
+                )
+            })
+            return result
+        }
+
+        var attempts: [String: DeleteAttempt] = [:]
+        for target in targets {
+            guard before.contains(target.identifier) else {
+                attempts[target.identifier] = DeleteAttempt(
+                    succeeded: false,
+                    error: "删除前状态中不存在该模拟器运行时",
+                    reason: .notFound
+                )
+                continue
+            }
+            attempts[target.identifier] = await deleteRuntime(target.identifier)
+        }
+
+        guard let after = await listedRuntimeIdentifiers() else {
+            result.failed.append(contentsOf: targets.map {
+                Self.verificationFailure(
+                    path: "runtime:\($0.identifier)",
+                    message: "无法解析删除后的模拟器运行时状态"
+                )
+            })
+            return result
+        }
+
+        for target in targets {
+            let attempt = attempts[target.identifier]
+            if attempt?.succeeded == true && !after.contains(target.identifier) {
+                result.deleted.append(.permanentlyRemoved(
+                    path: "runtime:\(target.identifier)",
+                    expectedSize: target.expectedSize,
+                    verified: true
+                ))
+            } else {
+                result.failed.append(FailedItem(
+                    path: "runtime:\(target.identifier)",
+                    error: attempt?.error.isEmpty == false
+                        ? attempt!.error
+                        : "无法确认模拟器运行时已删除",
+                    reason: attempt?.reason ?? .unknown,
+                    expectedSize: target.expectedSize
+                ))
+            }
+        }
+        return result
+    }
+
+    private func deleteDevice(_ udid: String) async -> DeleteAttempt {
+        await runDelete(arguments: ["simctl", "delete", udid])
+    }
+
+    private func deleteRuntime(_ identifier: String) async -> DeleteAttempt {
+        await runDelete(arguments: ["simctl", "runtime", "delete", identifier])
+    }
+
+    private func runDelete(arguments: [String]) async -> DeleteAttempt {
+        do {
+            let output = try await shell.run("xcrun", arguments: arguments)
+            guard output.isSuccess else {
+                let reason: FailureReason = output.stderr.localizedCaseInsensitiveContains("permission")
+                    ? .permissionDenied : .unknown
+                return DeleteAttempt(succeeded: false, error: output.stderr, reason: reason)
+            }
+            return DeleteAttempt(succeeded: true, error: "", reason: .unknown)
+        } catch {
+            return DeleteAttempt(
+                succeeded: false,
+                error: error.localizedDescription,
+                reason: .unknown
+            )
+        }
     }
 
     private func listedDeviceUDIDs() async -> Set<String>? {
@@ -326,11 +490,14 @@ public struct IOSSimulatorsModule: CleanerModule {
             arguments: ["simctl", "list", "devices", "-j"]
         ), output.isSuccess,
         let data = output.stdout.data(using: .utf8),
-        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        let devices = json["devices"] as? [String: [[String: Any]]]
+        let response = try? JSONDecoder().decode(DeviceListResponse.self, from: data)
         else { return nil }
 
-        return Set(devices.values.flatMap { $0 }.compactMap { $0["udid"] as? String })
+        let identifiers = response.devices.values.flatMap { $0 }.map(\.udid)
+        guard identifiers.allSatisfy(Self.isValidPayloadIdentifier),
+              Set(identifiers).count == identifiers.count
+        else { return nil }
+        return Set(identifiers)
     }
 
     private func listedRuntimeIdentifiers() async -> Set<String>? {
@@ -339,11 +506,98 @@ public struct IOSSimulatorsModule: CleanerModule {
             arguments: ["simctl", "list", "runtimes", "-j"]
         ), output.isSuccess,
         let data = output.stdout.data(using: .utf8),
-        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-        let runtimes = json["runtimes"] as? [[String: Any]]
+        let response = try? JSONDecoder().decode(RuntimeListResponse.self, from: data)
         else { return nil }
 
-        return Set(runtimes.compactMap { $0["identifier"] as? String })
+        let identifiers = response.runtimes.map(\.identifier)
+        guard identifiers.allSatisfy(Self.isValidPayloadIdentifier),
+              Set(identifiers).count == identifiers.count
+        else { return nil }
+        return Set(identifiers)
+    }
+
+    private struct DeviceListResponse: Decodable {
+        let devices: [String: [DeviceIdentity]]
+    }
+
+    private struct DeviceIdentity: Decodable {
+        let udid: String
+    }
+
+    private struct RuntimeListResponse: Decodable {
+        let runtimes: [RuntimeIdentity]
+    }
+
+    private struct RuntimeIdentity: Decodable {
+        let identifier: String
+    }
+
+    private static func parseDeviceGroup(_ item: CleanableItem) -> DeviceGroup? {
+        guard item.size >= 0, let subcategory = item.subcategory else { return nil }
+        let v2Prefix = "devices:v2:"
+        if subcategory.hasPrefix(v2Prefix) {
+            let payload = String(subcategory.dropFirst(v2Prefix.count))
+            let entries = payload.split(separator: ",", omittingEmptySubsequences: false)
+            guard !payload.isEmpty, !entries.isEmpty else { return nil }
+            var targets: [DeviceTarget] = []
+            var identifiers: Set<String> = []
+            var total: Int64 = 0
+            for entry in entries {
+                let fields = entry.split(separator: "=", omittingEmptySubsequences: false)
+                guard fields.count == 2 else { return nil }
+                let udid = String(fields[0])
+                let encodedSize = String(fields[1])
+                guard isValidPayloadIdentifier(udid), identifiers.insert(udid).inserted,
+                      let size = Int64(encodedSize), size >= 0,
+                      encodedSize == String(size)
+                else { return nil }
+                let (nextTotal, overflow) = total.addingReportingOverflow(size)
+                guard !overflow else { return nil }
+                total = nextTotal
+                targets.append(DeviceTarget(udid: udid, expectedSize: size))
+            }
+            guard total == item.size else { return nil }
+            return DeviceGroup(path: item.path, totalExpectedSize: item.size, targets: targets)
+        }
+
+        let legacyPrefix = "devices:"
+        guard subcategory.hasPrefix(legacyPrefix) else { return nil }
+        let payload = String(subcategory.dropFirst(legacyPrefix.count))
+        let identifiers = payload.split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+        guard !payload.isEmpty, !identifiers.isEmpty,
+              identifiers.allSatisfy(isValidPayloadIdentifier),
+              Set(identifiers).count == identifiers.count
+        else { return nil }
+        return DeviceGroup(
+            path: item.path,
+            totalExpectedSize: item.size,
+            targets: identifiers.map { DeviceTarget(udid: $0, expectedSize: nil) }
+        )
+    }
+
+    private static func isValidPayloadIdentifier(_ identifier: String) -> Bool {
+        !identifier.isEmpty
+            && identifier == identifier.trimmingCharacters(in: .whitespacesAndNewlines)
+            && !identifier.contains(",")
+            && !identifier.contains("=")
+    }
+
+    private static func int64Value(_ value: Any) -> Int64? {
+        if let value = value as? Int64 { return value }
+        if let value = value as? Int { return Int64(value) }
+        return nil
+    }
+
+    private static func invalidPayloadFailure(path: String) -> FailedItem {
+        FailedItem(
+            path: path,
+            error: "无效或不一致的模拟器清理负载",
+            reason: .unsafeTarget
+        )
+    }
+
+    private static func verificationFailure(path: String, message: String) -> FailedItem {
+        FailedItem(path: path, error: message, reason: .unknown)
     }
 
     private func parseVersionString(from runtime: String) -> String {
