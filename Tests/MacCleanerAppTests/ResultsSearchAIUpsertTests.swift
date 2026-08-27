@@ -35,10 +35,18 @@ private actor RecordingAIUpsertSearchIndex: ResultSearchIndexServing {
         return await backing.replaceAll(documents, generation: generation)
     }
 
-    func upsert(_ documents: [SearchDocument]) async {
-        upsertBatchesStorage.append(documents)
+    func beginIncrementalUpdate(
+        ids: [String]
+    ) async -> [String: ResultSearchIndex.IncrementalToken] {
+        await backing.beginIncrementalUpdate(ids: ids)
+    }
+
+    func upsertIfCurrent(
+        _ updates: [ResultSearchIndex.IncrementalUpdate]
+    ) async -> ResultSearchIndex.IncrementalUpsertResult {
+        upsertBatchesStorage.append(updates.map(\.document))
         await pauseIfRequested(for: .upsert)
-        await backing.upsert(documents)
+        return await backing.upsertIfCurrent(updates)
     }
 
     func searchIDs(_ query: ResultSearchQuery) async -> [String] {
@@ -312,6 +320,7 @@ struct ResultsSearchAIUpsertTests {
         let viewModel = makeViewModel(items: items, aiService: ai, index: index)
         await finishInitialBuild(viewModel, index: index)
         await viewModel.loadCachedAssessments()
+        let baselineMetrics = await index.metrics
         await index.resetRecordings()
 
         await viewModel.analyzeMissingItems()
@@ -323,7 +332,11 @@ struct ResultsSearchAIUpsertTests {
         #expect(batches.dropFirst().first?.allSatisfy { $0.assessmentStatus == .fresh } == true)
         #expect(await ai.analyzedSubjectIDs.first?.count == 10)
         #expect(metrics.fullBuildCount == 1)
-        #expect(metrics.batchUpsertCount == 3)
+        #expect(metrics.batchUpsertCount == baselineMetrics.batchUpsertCount + 2)
+        #expect(
+            metrics.documentNormalizationCount
+                == baselineMetrics.documentNormalizationCount + 20
+        )
         #expect(viewModel.searchPipelineMetricsForTesting.documentBuildCount == 1)
     }
 
@@ -360,6 +373,49 @@ struct ResultsSearchAIUpsertTests {
         let batches = await index.upsertBatches
         #expect(batches.count == 1)
         #expect(Set(batches.first?.map(\.id) ?? []) == Set(items.prefix(2).map { $0.id.uuidString }))
+    }
+
+    @Test("同 ID 旧 loading 在 backing 前阻塞，取消缓存先提交后旧更新被 actor 拒绝")
+    func cancelWinsAgainstOlderBlockedLoadingUpsert() async throws {
+        let items = makeItems(count: 2)
+        let previous = try AIAssessment.fixture(summary: "cancel-latest-token")
+        let subject = try AIAssessmentSubjectFactory().cleanupSubject(for: items[0])
+        let ai = RecordingAIService(states: [subject.subjectID: .cached(previous)])
+        let index = RecordingAIUpsertSearchIndex()
+        let viewModel = makeViewModel(items: items, aiService: ai, index: index)
+        await finishInitialBuild(viewModel, index: index)
+        await viewModel.loadCachedAssessments()
+        let baselineMetrics = await index.metrics
+        let baselineSearchGeneration = viewModel.searchGenerationForTesting
+        await index.resetRecordings()
+        await index.blockNextMutation()
+
+        let analysis = Task { @MainActor in await viewModel.analyzeItem(items[0]) }
+        #expect(await index.waitUntilMutationBlocked() == .upsert)
+
+        await viewModel.cancelAIAnalysis()
+        #expect(viewModel.assessmentStates[items[0].id] == .cached(previous))
+        #expect(viewModel.searchGenerationForTesting == baselineSearchGeneration + 1)
+        let metricsAfterCancel = await index.metrics
+        #expect(metricsAfterCancel.batchUpsertCount == baselineMetrics.batchUpsertCount + 1)
+        #expect(
+            metricsAfterCancel.documentNormalizationCount
+                == baselineMetrics.documentNormalizationCount + 1
+        )
+
+        await index.releaseBlockedMutation()
+        await analysis.value
+        let finalMetrics = await index.metrics
+        #expect(finalMetrics == metricsAfterCancel)
+        #expect(viewModel.searchGenerationForTesting == baselineSearchGeneration + 1)
+        #expect((await index.upsertBatches).map(\.first?.assessmentStatus) == [.loading, .cached])
+
+        viewModel.selectedAssessmentStatuses = [.loading]
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        #expect(viewModel.visibleItems.isEmpty)
+        viewModel.selectedAssessmentStatuses = [.cached]
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        #expect(viewModel.visibleItems.map(\.id) == [items[0].id])
     }
 
     @Test("in-flight AI 响应在取消后迟到也不产生 terminal upsert")

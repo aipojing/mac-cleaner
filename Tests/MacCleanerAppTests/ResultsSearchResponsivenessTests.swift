@@ -125,15 +125,24 @@ private actor ControlledResultSearchIndexPublisher: ResultSearchIndexServing {
         return accepted
     }
 
-    func upsert(_ documents: [SearchDocument]) async {
+    func beginIncrementalUpdate(
+        ids: [String]
+    ) async -> [String: ResultSearchIndex.IncrementalToken] {
+        await index.beginIncrementalUpdate(ids: ids)
+    }
+
+    func upsertIfCurrent(
+        _ updates: [ResultSearchIndex.IncrementalUpdate]
+    ) async -> ResultSearchIndex.IncrementalUpsertResult {
         upsertCallCount += 1
         let call = upsertCallCount
-        await index.upsert(documents)
+        let result = await index.upsertIfCurrent(updates)
         startedUpsertCalls.insert(call)
         resumeUpsertStartedWaiters()
         if blockedUpsertCalls.contains(call) {
             await withCheckedContinuation { upsertReleaseContinuations[call] = $0 }
         }
+        return result
     }
 
     func searchIDs(_ query: ResultSearchQuery) async -> [String] {

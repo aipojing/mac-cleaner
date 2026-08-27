@@ -128,6 +128,145 @@ struct ResultSearchIndexTests {
         #expect(allIDs == ["a"])
     }
 
+    @Test("同 ID 只接受最新登记的 incremental revision，旧提交严格 no-op")
+    func conditionalUpsertRejectsOlderRevisionForSameID() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll([.fixture(id: "a", aiText: "initial-token")])
+        let older = await index.beginIncrementalUpdate(ids: ["a"])["a"]!
+        let latest = await index.beginIncrementalUpdate(ids: ["a"])["a"]!
+
+        let accepted = await index.upsertIfCurrent([
+            .init(
+                document: .fixture(
+                    id: "a",
+                    aiText: "cached-latest-token",
+                    assessmentStatus: .cached
+                ),
+                token: latest
+            ),
+        ])
+        let metricsAfterLatest = await index.metrics
+        let rejected = await index.upsertIfCurrent([
+            .init(
+                document: .fixture(
+                    id: "a",
+                    aiText: "loading-stale-token",
+                    assessmentStatus: .loading
+                ),
+                token: older
+            ),
+        ])
+        let metricsAfterRejected = await index.metrics
+
+        #expect(accepted.acceptedIDs == ["a"])
+        #expect(accepted.acceptedDocumentCount == 1)
+        #expect(rejected.acceptedIDs.isEmpty)
+        #expect(rejected.acceptedDocumentCount == 0)
+        #expect(metricsAfterRejected == metricsAfterLatest)
+        #expect(await index.searchIDs(.init(text: "cached-latest-token")) == ["a"])
+        #expect(await index.searchIDs(.init(text: "loading-stale-token")).isEmpty)
+    }
+
+    @Test("不同 ID 的 incremental revision 相互独立")
+    func conditionalUpsertRevisionsAreIndependentPerID() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll([
+            .fixture(id: "a", aiText: "initial-a"),
+            .fixture(id: "b", aiText: "initial-b"),
+        ])
+        let first = await index.beginIncrementalUpdate(ids: ["a", "b"])
+        let latestA = await index.beginIncrementalUpdate(ids: ["a"])["a"]!
+
+        async let acceptedA = index.upsertIfCurrent([
+            .init(
+                document: .fixture(id: "a", aiText: "latest-a-token"),
+                token: latestA
+            ),
+        ])
+        async let acceptedB = index.upsertIfCurrent([
+            .init(
+                document: .fixture(id: "b", aiText: "still-current-b-token"),
+                token: first["b"]!
+            ),
+        ])
+        let concurrentResults = await [acceptedA, acceptedB]
+        let rejectedOldA = await index.upsertIfCurrent([
+            .init(
+                document: .fixture(id: "a", aiText: "stale-a-token"),
+                token: first["a"]!
+            ),
+        ])
+
+        #expect(Set(concurrentResults.flatMap(\.acceptedIDs)) == ["a", "b"])
+        #expect(concurrentResults.reduce(0) { $0 + $1.acceptedDocumentCount } == 2)
+        #expect(rejectedOldA.acceptedDocumentCount == 0)
+        #expect(await index.searchIDs(.init(text: "latest-a-token")) == ["a"])
+        #expect(await index.searchIDs(.init(text: "still-current-b-token")) == ["b"])
+        #expect(await index.searchIDs(.init(text: "stale-a-token")).isEmpty)
+    }
+
+    @Test("新 full build 开始即使尚未发布也会作废旧 incremental token")
+    func fullBuildStartInvalidatesOlderIncrementalToken() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll([.fixture(id: "a", aiText: "original-token")])
+        let token = await index.beginIncrementalUpdate(ids: ["a"])["a"]!
+
+        await index.beginFullBuild(generation: 1)
+        let beforeRejectedUpsert = await index.metrics
+        let rejected = await index.upsertIfCurrent([
+            .init(
+                document: .fixture(id: "a", aiText: "stale-after-build-token"),
+                token: token
+            ),
+        ])
+        let afterRejectedUpsert = await index.metrics
+
+        #expect(rejected.acceptedDocumentCount == 0)
+        #expect(afterRejectedUpsert == beforeRejectedUpsert)
+        #expect(await index.searchIDs(.init(text: "original-token")) == ["a"])
+        #expect(await index.searchIDs(.init(text: "stale-after-build-token")).isEmpty)
+    }
+
+    @Test("conditional batch 只统计实际接受文档并仅作一次原子 batch")
+    func conditionalBatchMetricsCountOnlyAcceptedDocuments() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll([
+            .fixture(id: "a", aiText: "initial-a"),
+            .fixture(id: "b", aiText: "initial-b"),
+        ])
+        let first = await index.beginIncrementalUpdate(ids: ["a", "b"])
+        _ = await index.beginIncrementalUpdate(ids: ["a"])
+        let before = await index.metrics
+
+        let partiallyAccepted = await index.upsertIfCurrent([
+            .init(
+                document: .fixture(id: "a", aiText: "rejected-a-token"),
+                token: first["a"]!
+            ),
+            .init(
+                document: .fixture(id: "b", aiText: "accepted-b-token"),
+                token: first["b"]!
+            ),
+        ])
+        let afterPartial = await index.metrics
+        let whollyRejected = await index.upsertIfCurrent([
+            .init(
+                document: .fixture(id: "a", aiText: "still-rejected-a-token"),
+                token: first["a"]!
+            ),
+        ])
+        let afterRejected = await index.metrics
+
+        #expect(partiallyAccepted.acceptedIDs == ["b"])
+        #expect(partiallyAccepted.acceptedDocumentCount == 1)
+        #expect(afterPartial.batchUpsertCount == before.batchUpsertCount + 1)
+        #expect(afterPartial.documentNormalizationCount == before.documentNormalizationCount + 1)
+        #expect(whollyRejected.acceptedDocumentCount == 0)
+        #expect(afterRejected == afterPartial)
+        #expect(await index.searchIDs(.init(text: "accepted-b-token")) == ["b"])
+        #expect(await index.searchIDs(.init(text: "rejected-a-token")).isEmpty)
+    }
+
     @Test("remove 不重排 survivor，未知或空 ID 是 no-op")
     func removePreservesSurvivorOrderAndNoOpSemantics() async {
         let index = ResultSearchIndex()

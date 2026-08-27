@@ -74,8 +74,16 @@ private actor ControlledResultSearchIndexService: ResultSearchIndexServing {
         await backing.replaceAll(documents, generation: generation)
     }
 
-    func upsert(_ documents: [SearchDocument]) async {
-        await backing.upsert(documents)
+    func beginIncrementalUpdate(
+        ids: [String]
+    ) async -> [String: ResultSearchIndex.IncrementalToken] {
+        await backing.beginIncrementalUpdate(ids: ids)
+    }
+
+    func upsertIfCurrent(
+        _ updates: [ResultSearchIndex.IncrementalUpdate]
+    ) async -> ResultSearchIndex.IncrementalUpsertResult {
+        await backing.upsertIfCurrent(updates)
     }
 
     func searchIDs(_ query: ResultSearchQuery) async -> [String] {

@@ -43,7 +43,12 @@ struct ResultsSearchPipelineMetrics: Equatable {
 protocol ResultSearchIndexServing: Sendable {
     func beginFullBuild(generation: UInt64) async
     func replaceAll(_ documents: [SearchDocument], generation: UInt64) async -> Bool
-    func upsert(_ documents: [SearchDocument]) async
+    func beginIncrementalUpdate(
+        ids: [String]
+    ) async -> [String: ResultSearchIndex.IncrementalToken]
+    func upsertIfCurrent(
+        _ updates: [ResultSearchIndex.IncrementalUpdate]
+    ) async -> ResultSearchIndex.IncrementalUpsertResult
     func searchIDs(_ query: ResultSearchQuery) async -> [String]
     var metrics: ResultSearchIndex.Metrics { get async }
 }
@@ -504,12 +509,20 @@ final class ResultsViewModel {
             analysisGeneration: expectedGeneration
         ) else { return }
         guard isCurrentAnalysisGeneration(expectedGeneration) else { return }
+        let id = item.id.uuidString
+        guard let token = await searchIndex.beginIncrementalUpdate(ids: [id])[id],
+              isCurrentAnalysisGeneration(expectedGeneration),
+              isSearchIndexReady
+        else { return }
         let document = SearchDocumentFactory().makeDocument(
             item: item,
             assessmentState: assessmentStates[item.id]
         )
         guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
-        await searchIndex.upsert([document])
+        let result = await searchIndex.upsertIfCurrent([
+            .init(document: document, token: token),
+        ])
+        guard result.acceptedDocumentCount > 0 else { return }
         guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
         let query = scheduleSearchUpdate(debounced: false)
         await query?.value
@@ -524,6 +537,11 @@ final class ResultsViewModel {
             analysisGeneration: expectedGeneration
         ) else { return }
         guard isCurrentAnalysisGeneration(expectedGeneration) else { return }
+
+        let tokens = await searchIndex.beginIncrementalUpdate(
+            ids: items.map { $0.id.uuidString }
+        )
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
 
         let assessmentSnapshot = assessmentStates
         let detached = Task.detached(priority: .utility) { () -> [SearchDocument]? in
@@ -557,7 +575,13 @@ final class ResultsViewModel {
               isSearchIndexReady
         else { return }
 
-        await searchIndex.upsert(documents)
+        let updates = documents.compactMap { document in
+            tokens[document.id].map {
+                ResultSearchIndex.IncrementalUpdate(document: document, token: $0)
+            }
+        }
+        let result = await searchIndex.upsertIfCurrent(updates)
+        guard result.acceptedDocumentCount > 0 else { return }
         guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
         let query = scheduleSearchUpdate(debounced: false)
         await query?.value

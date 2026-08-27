@@ -8,6 +8,34 @@ public actor ResultSearchIndex {
         public let queryCount: Int
     }
 
+    /// Actor-issued capability for one document ID in the current full-build
+    /// epoch. Callers cannot manufacture or advance revisions themselves.
+    public struct IncrementalToken: Sendable, Equatable {
+        public let id: String
+        fileprivate let fullBuildEpoch: UInt64
+        fileprivate let revision: UInt64
+    }
+
+    public struct IncrementalUpdate: Sendable {
+        public let document: SearchDocument
+        public let token: IncrementalToken
+
+        public init(document: SearchDocument, token: IncrementalToken) {
+            self.document = document
+            self.token = token
+        }
+    }
+
+    public struct IncrementalUpsertResult: Sendable, Equatable {
+        public let acceptedIDs: Set<String>
+        public let acceptedDocumentCount: Int
+
+        fileprivate init(acceptedIDs: Set<String>, acceptedDocumentCount: Int) {
+            self.acceptedIDs = acceptedIDs
+            self.acceptedDocumentCount = acceptedDocumentCount
+        }
+    }
+
     private var orderedIDs: [String] = []
     private var documentsByID: [String: SearchDocument] = [:]
     private var engine = ResultSearchEngine(documents: [])
@@ -17,12 +45,15 @@ public actor ResultSearchIndex {
     private var documentNormalizationCount = 0
     private var queryCount = 0
     private var latestFullBuildGeneration: UInt64?
+    private var fullBuildEpoch: UInt64 = 0
+    private var incrementalRevisionByID: [String: UInt64] = [:]
 
     public init() {}
 
     /// Replaces the complete snapshot. The first occurrence owns the stable
     /// position while the last occurrence supplies the document content.
     public func replaceAll(_ documents: [SearchDocument]) {
+        invalidateAllIncrementalUpdates()
         replaceContents(with: documents)
     }
 
@@ -31,6 +62,7 @@ public actor ResultSearchIndex {
     public func beginFullBuild(generation: UInt64) {
         guard latestFullBuildGeneration.map({ generation > $0 }) ?? true else { return }
         latestFullBuildGeneration = generation
+        invalidateAllIncrementalUpdates()
     }
 
     /// Atomically accepts and replaces only the snapshot belonging to the
@@ -40,8 +72,29 @@ public actor ResultSearchIndex {
         guard !Task.isCancelled,
               generation == latestFullBuildGeneration
         else { return false }
+        invalidateAllIncrementalUpdates()
         replaceContents(with: documents)
         return true
+    }
+
+    /// Registers a new revision independently for every unique target ID.
+    /// Registration happens before callers build documents, so a later
+    /// registration for the same ID can make that work stale while unrelated
+    /// IDs remain valid.
+    public func beginIncrementalUpdate(ids: [String]) -> [String: IncrementalToken] {
+        guard !ids.isEmpty else { return [:] }
+        var tokens: [String: IncrementalToken] = [:]
+        tokens.reserveCapacity(ids.count)
+        for id in ids where tokens[id] == nil {
+            let revision = incrementalRevisionByID[id, default: 0] &+ 1
+            incrementalRevisionByID[id] = revision
+            tokens[id] = IncrementalToken(
+                id: id,
+                fullBuildEpoch: fullBuildEpoch,
+                revision: revision
+            )
+        }
+        return tokens
     }
 
     private func replaceContents(with documents: [SearchDocument]) {
@@ -69,6 +122,39 @@ public actor ResultSearchIndex {
     public func upsert(_ documents: [SearchDocument]) {
         guard !documents.isEmpty else { return }
 
+        invalidateIncrementalUpdates(ids: Set(documents.map(\.id)))
+
+        applyUpsert(documents)
+    }
+
+    /// Atomically applies only documents whose per-ID revision and full-build
+    /// epoch are still current. An empty or wholly rejected batch is a strict
+    /// no-op: it neither rebuilds the engine nor changes metrics.
+    @discardableResult
+    public func upsertIfCurrent(_ updates: [IncrementalUpdate]) -> IncrementalUpsertResult {
+        guard !updates.isEmpty else {
+            return IncrementalUpsertResult(acceptedIDs: [], acceptedDocumentCount: 0)
+        }
+
+        let accepted = updates.filter { update in
+            update.document.id == update.token.id
+                && update.token.fullBuildEpoch == fullBuildEpoch
+                && incrementalRevisionByID[update.token.id] == update.token.revision
+        }
+        guard !accepted.isEmpty else {
+            return IncrementalUpsertResult(acceptedIDs: [], acceptedDocumentCount: 0)
+        }
+
+        let acceptedIDs = Set(accepted.map(\.document.id))
+        invalidateIncrementalUpdates(ids: acceptedIDs)
+        applyUpsert(accepted.map(\.document))
+        return IncrementalUpsertResult(
+            acceptedIDs: acceptedIDs,
+            acceptedDocumentCount: accepted.count
+        )
+    }
+
+    private func applyUpsert(_ documents: [SearchDocument]) {
         for document in documents {
             if documentsByID[document.id] == nil {
                 orderedIDs.append(document.id)
@@ -88,6 +174,8 @@ public actor ResultSearchIndex {
               ids.contains(where: { documentsByID[$0] != nil })
         else { return }
 
+        let removedIDs = ids.filter { documentsByID[$0] != nil }
+        invalidateIncrementalUpdates(ids: Set(removedIDs))
         for id in ids {
             documentsByID.removeValue(forKey: id)
         }
@@ -115,5 +203,16 @@ public actor ResultSearchIndex {
 
     private func rebuildEngine() {
         engine = ResultSearchEngine(documents: orderedIDs.compactMap { documentsByID[$0] })
+    }
+
+    private func invalidateAllIncrementalUpdates() {
+        fullBuildEpoch &+= 1
+        incrementalRevisionByID.removeAll(keepingCapacity: true)
+    }
+
+    private func invalidateIncrementalUpdates(ids: Set<String>) {
+        for id in ids {
+            incrementalRevisionByID[id, default: 0] &+= 1
+        }
     }
 }
