@@ -276,6 +276,44 @@ struct DeleterTests {
         #expect(report.successCount == 0)
         #expect(report.failureCount == 1)
     }
+
+    @Test("Deleter 拒绝危险最终组件且不触碰目标")
+    func invalidFinalComponentFailsBeforeTargetOperations() throws {
+        let dir = createTempDir()
+        defer { cleanupPath(dir) }
+        let filePath = createTempFile(in: dir, name: "preserved.txt")
+        let identity = try identityProvider.identity(at: filePath)
+        let provider = RecordingFileIdentityProvider(wrapping: identityProvider)
+        let item = CleanableItem(
+            path: filePath + "/",
+            displayName: "Invalid final component",
+            size: 1024,
+            category: .developerCaches,
+            fileIdentity: identity
+        )
+        let deleter = Deleter(
+            policyCatalog: TestDeletionPolicyCatalog(allowedRoots: [dir]),
+            identityProvider: provider
+        )
+
+        let report = deleter.delete(
+            items: [item],
+            module: .developerCaches,
+            dryRun: false,
+            useTrash: false
+        )
+
+        #expect(report.successCount == 0)
+        #expect(report.failureCount == 1)
+        #expect(report.deletedItems.isEmpty)
+        let failure = try #require(report.failedItems.first)
+        #expect(failure.reason == .unsafeTarget)
+        #expect(failure.error == "目标路径的最终组件不安全")
+        #expect(provider.existsCallCount == 0)
+        #expect(provider.canonicalParentCallCount == 0)
+        #expect(provider.identityCallCount == 0)
+        #expect(FileManager.default.fileExists(atPath: filePath))
+    }
 }
 
 /// 线程安全的进度记录盒。
