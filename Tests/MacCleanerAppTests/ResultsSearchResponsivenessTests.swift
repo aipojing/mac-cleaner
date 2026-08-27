@@ -154,6 +154,55 @@ private actor ControlledResultSearchIndexPublisher: ResultSearchSnapshotPublishi
     }
 }
 
+private actor ControlledInFlightAIService: AIAnalysisServing {
+    private let result: AIAssessment
+    private var requestStarted = false
+    private var requestStartedWaiters: [CheckedContinuation<Void, Never>] = []
+    private var responseContinuation: CheckedContinuation<Void, Never>?
+    private(set) var analysisCallCount = 0
+    private(set) var cancelCallCount = 0
+
+    init(result: AIAssessment) {
+        self.result = result
+    }
+
+    func state(for subject: AIAssessmentSubject) -> AIAssessmentState {
+        .notAnalyzed
+    }
+
+    func states(for subjects: [AIAssessmentSubject]) -> [String: AIAssessmentState] {
+        Dictionary(uniqueKeysWithValues: subjects.map { ($0.subjectID, .notAnalyzed) })
+    }
+
+    func analyze(
+        _ subjects: [AIAssessmentSubject],
+        forceRefresh: Bool
+    ) async -> [String: AIAssessmentState] {
+        analysisCallCount += 1
+        requestStarted = true
+        for waiter in requestStartedWaiters {
+            waiter.resume()
+        }
+        requestStartedWaiters.removeAll()
+        await withCheckedContinuation { responseContinuation = $0 }
+        return Dictionary(uniqueKeysWithValues: subjects.map { ($0.subjectID, .fresh(result)) })
+    }
+
+    func cancelCurrentAnalysis() {
+        cancelCallCount += 1
+    }
+
+    func waitUntilRequestStarted() async {
+        guard !requestStarted else { return }
+        await withCheckedContinuation { requestStartedWaiters.append($0) }
+    }
+
+    func releaseResponse() {
+        responseContinuation?.resume()
+        responseContinuation = nil
+    }
+}
+
 @MainActor
 @Suite("Results search responsiveness")
 struct ResultsSearchResponsivenessTests {
@@ -419,6 +468,88 @@ struct ResultsSearchResponsivenessTests {
         #expect(viewModel.selectedItemIDs == selection)
     }
 
+    @Test("cancel 自身搜索 build 被阻塞时 service cancel 已立即送达")
+    func cancellationReachesServiceBeforeSearchRefreshCompletes() async throws {
+        let builder = ControlledResultSearchDocumentBuilder(blockedCalls: [2, 3])
+        let old = try AIAssessment.fixture(summary: "cancel-stable-token")
+        let ai = RecordingAIService(result: try AIAssessment.fixture(summary: "cancel-late-token"))
+        let viewModel = makeViewModel(builder: builder, aiService: ai)
+        await viewModel.waitForSearchIndexBuildForTesting()
+        let item = try #require(viewModel.allItems.first)
+        viewModel.assessmentStates[item.id] = .cached(old)
+        viewModel.toggleItem(item)
+        let selection = viewModel.selectedItemIDs
+
+        let analysis = Task { @MainActor in await viewModel.analyzeItem(item) }
+        await builder.waitUntilStarted(2)
+        let cancellation = Task { @MainActor in await viewModel.cancelAIAnalysis() }
+        await builder.waitUntilStarted(3)
+
+        #expect(await ai.cancelCallCount == 1)
+        #expect(viewModel.assessmentStates[item.id] == .cached(old))
+        #expect(viewModel.selectedItemIDs == selection)
+
+        await builder.release(call: 3)
+        await cancellation.value
+        #expect(viewModel.isSearchIndexReady)
+        viewModel.searchText = "cancel-stable-token"
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        #expect(viewModel.visibleItems.map(\.id) == [item.id])
+
+        await builder.release(call: 2)
+        await analysis.value
+        await builder.waitUntilFinished(2)
+        #expect(await ai.analysisCallCount == 0)
+        #expect(viewModel.assessmentStates[item.id] == .cached(old))
+        #expect(viewModel.selectedItemIDs == selection)
+    }
+
+    @Test("in-flight AI 迟到响应不覆盖取消后的 assessment、搜索或选择")
+    func lateInFlightResponseCannotOverwriteCancelledState() async throws {
+        let old = try AIAssessment.fixture(summary: "inflight-stable-token")
+        let ai = ControlledInFlightAIService(
+            result: try AIAssessment.fixture(summary: "inflight-late-token")
+        )
+        let viewModel = makeViewModel(
+            builder: ControlledResultSearchDocumentBuilder(),
+            aiService: ai
+        )
+        await viewModel.waitForSearchIndexBuildForTesting()
+        let item = try #require(viewModel.allItems.first)
+        viewModel.assessmentStates[item.id] = .cached(old)
+        await viewModel.refreshSearchIndex()
+        viewModel.toggleItem(item)
+        let selection = viewModel.selectedItemIDs
+        viewModel.searchText = "inflight-stable-token"
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        #expect(viewModel.visibleItems.map(\.id) == [item.id])
+
+        let analysis = Task { @MainActor in await viewModel.analyzeItem(item) }
+        await ai.waitUntilRequestStarted()
+        #expect(await ai.analysisCallCount == 1)
+
+        await viewModel.cancelAIAnalysis()
+        let metricsBeforeLateResponse = await viewModel.searchIndexMetricsForTesting()
+        #expect(await ai.cancelCallCount == 1)
+        #expect(viewModel.assessmentStates[item.id] == .cached(old))
+        #expect(viewModel.visibleItems.map(\.id) == [item.id])
+        #expect(viewModel.selectedItemIDs == selection)
+
+        await ai.releaseResponse()
+        await analysis.value
+
+        let metricsAfterLateResponse = await viewModel.searchIndexMetricsForTesting()
+        #expect(viewModel.assessmentStates[item.id] == .cached(old))
+        #expect(metricsAfterLateResponse.fullBuildCount == metricsBeforeLateResponse.fullBuildCount)
+        viewModel.searchText = "inflight-late-token"
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        #expect(viewModel.visibleItems.isEmpty)
+        viewModel.searchText = "inflight-stable-token"
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        #expect(viewModel.visibleItems.map(\.id) == [item.id])
+        #expect(viewModel.selectedItemIDs == selection)
+    }
+
     @Test("reanalyze 阻塞在 pre-network refresh 时取消后不请求或回写")
     func cancelledReanalyzeDoesNotResumeAfterRefresh() async throws {
         let builder = ControlledResultSearchDocumentBuilder(blockedCalls: [2])
@@ -481,7 +612,7 @@ struct ResultsSearchResponsivenessTests {
     private func makeViewModel(
         items: [CleanableItem]? = nil,
         builder: any ResultSearchDocumentBuilding,
-        aiService: RecordingAIService = RecordingAIService(),
+        aiService: any AIAnalysisServing = RecordingAIService(),
         searchIndex: ResultSearchIndex = ResultSearchIndex(),
         searchIndexPublisher: (any ResultSearchSnapshotPublishing)? = nil
     ) -> ResultsViewModel {

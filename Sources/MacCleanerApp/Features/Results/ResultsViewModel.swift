@@ -302,8 +302,8 @@ final class ResultsViewModel {
                 assessmentStates[id] = previous.map { .cached($0) } ?? .notAnalyzed
             }
         }
-        await refreshSearchIndex()
         await aiService.cancelCurrentAnalysis()
+        await refreshSearchIndex()
     }
 
     // MARK: - 本地可执行性（仅用于展示，执行时 guard 仍是最终裁决）
@@ -324,8 +324,9 @@ final class ResultsViewModel {
         await applyCurrentSearchQuery()
     }
 
-    /// Rebuilds the current assessment snapshot off MainActor. Failure or
-    /// cancellation keeps the current visible list and leaves the index unready.
+    /// Rebuilds the current assessment snapshot off MainActor. A current build
+    /// failure restores the full cached list and leaves the index unready;
+    /// a superseded build never writes UI state.
     func refreshSearchIndex() async {
         let task = startSearchIndexBuild()
         await task.value

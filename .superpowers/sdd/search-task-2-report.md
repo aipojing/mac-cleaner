@@ -94,6 +94,31 @@ GREEN 后：
   single/reanalyze 以及 batch 原有路径均在 service 返回后再次复核，取消后不请求、不回写，
   assessment previous 与 selection 保持不变。
 
+### Round 2 cancellation delivery
+
+Round 2 确认 ViewModel generation guards 能保护页面状态，但 service cancellation 仍排在一次完整
+search refresh 之后。先新增 gate：single analyze 的 build 2 与 cancel 自己触发的 build 3 同时阻塞，
+在不释放 build 3 时检查 service。旧顺序确定性得到 `cancelCallCount == 0`，而契约要求 1。
+
+修复后 `cancelAIAnalysis()` 的顺序为：
+
+1. 递增 `analysisGeneration`，回退 loading assessment 与 batch UI 状态；
+2. 立即 `await aiService.cancelCurrentAnalysis()`，使 coordinator generation/network cancel 不依赖
+   搜索文档构建时延；
+3. 再 `await refreshSearchIndex()` 同步回退后的 assessment snapshot。
+
+同一测试在 build 3 仍被 continuation 阻塞时已观察到 service cancel，随后逐一释放 build 3/2，
+验证 index ready、旧 assessment 可搜索、旧 analyze 不发新请求且 selection 不变。
+
+另新增真正的 `ControlledInFlightAIService`：`analyze` 已开始并停在 response continuation 后才执行
+cancel，随后仍返回模拟的迟到 fresh assessment。ViewModel post-service generation guard 拒绝该响应；
+旧 assessment 与对应搜索 token 保留，迟到 token 无结果，selection 不变，index full-build count
+在迟到响应前后相同。该覆盖直接锁定了 single 路径，并与 Round 1 的 single/reanalyze/batch
+pre-network tests 共同约束共享取消语义。
+
+同时把 `refreshSearchIndex()` 注释改为当前事实：current build failure 恢复完整 cached list 且
+not-ready；superseded build 不写 UI。
+
 ## 并发设计
 
 - `ResultsViewModel` 只在 MainActor 捕获 immutable、`Sendable` 的 item 数组、assessment dictionary、
@@ -111,7 +136,7 @@ GREEN 后：
 - `swift test --filter SearchDocumentFactoryTests`：3 tests / 1 suite，PASS。
 - `swift test --filter ResultSearchIndexTests`：9 tests / 1 suite，PASS。
 - App 定向 `xcodebuild`（responsiveness + existing search + existing AI）：
-  26 tests / 3 suites，PASS；其中 responsiveness 为 12 tests，既有 suites 为 14 tests。
+  28 tests / 3 suites，PASS；其中 responsiveness 为 14 tests，既有 suites 为 14 tests。
 - `swift build`：PASS。
 - `git diff --check` 与 staged diff-check：提交前执行，见最终验证记录。
 
@@ -125,4 +150,6 @@ GREEN 后：
 - 未接持久化、文件系统或 AI 到搜索管线，未修改搜索权重、删除、扫描或 API-key 存储。
 - 初始实现提交为 `6e9c232c627dbd72fe3883c1ca8279cc2a488248`，主题
   `App: build result search documents off the main actor`。Round 1 修复主题为
-  `App: harden result search build races`；其最终自哈希与提交后状态记录在交接回复中。
+  `App: harden result search build races`，提交为
+  `ae1b047c8086f390c597caaece57f69db3b0ed45`。Round 2 修复主题为
+  `App: prioritize AI cancellation over search refresh`；其最终自哈希与提交后状态记录在交接回复中。
