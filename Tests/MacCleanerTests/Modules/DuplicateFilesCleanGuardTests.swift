@@ -7,8 +7,10 @@ import Testing
 @Suite("Duplicate files clean guard")
 struct DuplicateFilesCleanGuardTests {
     private func makeDuplicateFixture() throws -> (root: String, a: String, b: String) {
-        let root = NSTemporaryDirectory().appending("dup-guard-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        let rawRoot = NSTemporaryDirectory().appending("dup-guard-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: rawRoot, withIntermediateDirectories: true)
+        let root = (try POSIXFileIdentityProvider().canonicalParent(of: rawRoot) as NSString)
+            .appendingPathComponent((rawRoot as NSString).lastPathComponent)
         let a = (root as NSString).appendingPathComponent("a.bin")
         let b = (root as NSString).appendingPathComponent("b.bin")
         let data = Data(repeating: 0x55, count: 8 * 1024)
@@ -19,10 +21,30 @@ struct DuplicateFilesCleanGuardTests {
 
     /// 删除策略默认把允许根限定在真实 home；测试改用临时目录作为 home。
     private func makeModule(scanRoot: String) -> DuplicateFilesModule {
-        DuplicateFilesModule(
+        let provider = POSIXFileIdentityProvider()
+        let canonicalParent = (try? provider.canonicalParent(of: scanRoot))
+            ?? (scanRoot as NSString).deletingLastPathComponent
+        let canonicalRoot = (canonicalParent as NSString)
+            .appendingPathComponent((scanRoot as NSString).lastPathComponent)
+        let executor = RecordingSecureDeletionExecutor(onExecute: { invocation in
+            let path = invocation.target.canonicalPath
+            guard path.hasPrefix(canonicalRoot + "/") else {
+                Issue.record("fake executor 拒绝删除临时 fixture 根外路径: \(path)")
+                return
+            }
+            do {
+                try FileManager.default.removeItem(atPath: path)
+            } catch {
+                Issue.record("fake executor 无法删除临时 fixture: \(error)")
+            }
+        })
+        return DuplicateFilesModule(
             scanRoot: scanRoot,
             minSize: 1,
-            deleter: Deleter(policyCatalog: DeletionPolicyCatalog(home: scanRoot))
+            deleter: Deleter(
+                policyCatalog: DeletionPolicyCatalog(home: scanRoot),
+                executor: executor
+            )
         )
     }
 
@@ -157,9 +179,10 @@ struct DuplicateFilesCleanGuardTests {
         let first = try #require(result.items.first { $0.path == a })
         let second = try #require(result.items.first { $0.path == b })
 
-        // 真删除第一份（useTrash 移到废纸篓，路径即消失）
+        // fake executor 只删除唯一临时 fixture 内的第一份，不调用真实 Trash。
         let firstReport = try await module.clean(items: [first], dryRun: false)
         #expect(firstReport.successCount == 1)
+        #expect(!FileManager.default.fileExists(atPath: a))
 
         // 组内只剩 b：再删违反“至少保留一份”
         let secondReport = try await module.clean(items: [second], dryRun: false)

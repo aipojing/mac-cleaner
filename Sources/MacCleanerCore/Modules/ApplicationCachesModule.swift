@@ -8,11 +8,26 @@ public struct ApplicationCachesModule: CleanerModule {
     private let home: String
     private let catalogStore: ApplicationCatalogStore
     private let identityProvider: any FileIdentityProviding
+    private let deleter: Deleter
 
     public init(
         catalogStore: ApplicationCatalogStore? = nil,
         homeDirectory: URL? = nil,
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+    ) {
+        self.init(
+            catalogStore: catalogStore,
+            homeDirectory: homeDirectory,
+            identityProvider: identityProvider,
+            deleter: Deleter()
+        )
+    }
+
+    init(
+        catalogStore: ApplicationCatalogStore? = nil,
+        homeDirectory: URL? = nil,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        deleter: Deleter
     ) {
         self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         if let catalogStore {
@@ -25,6 +40,7 @@ public struct ApplicationCachesModule: CleanerModule {
             self.catalogStore = ApplicationCatalogStore(homeDirectory: self.home)
         }
         self.identityProvider = identityProvider
+        self.deleter = deleter
     }
 
     public var directorySizeRoots: [String] {
@@ -117,7 +133,7 @@ public struct ApplicationCachesModule: CleanerModule {
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
         // 应用缓存可能含用户数据（如第三方通讯应用的缓存），
         // 一律走废纸篓保证可恢复，不做永久删除。
-        Deleter().delete(items: items, module: .applicationCaches, dryRun: dryRun, useTrash: true)
+        deleter.delete(items: items, module: .applicationCaches, dryRun: dryRun, useTrash: true)
     }
 
     private struct CachePresentation {

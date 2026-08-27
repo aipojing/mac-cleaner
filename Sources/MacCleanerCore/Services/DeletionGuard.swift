@@ -72,8 +72,8 @@ public struct DeletionGuard: Sendable {
     /// 执行删除必须使用返回的 canonicalPath：校验与删除若各自对
     /// 原始路径做一次解析，窗口内可经 rename + symlink 交换把删除
     /// 重定向到别处；复用同一次解析结果能缩小该 TOCTOU 窗口。
-    /// 注意这只能缩小而非消除——lstat 与 removeItem 之间目标仍可能
-    /// 被替换；彻底消除需要基于目录 fd 的 openat/unlinkat 方案（未实现）。
+    /// 单独使用 guard 只能缩小而非消除替换窗口；生产删除继续把该绑定目标
+    /// 交给 SecureDeletionExecutor，以目录 fd、排他 rename 和 unlinkat 隔离执行。
     public func validatedTarget(
         path: String,
         expectedIdentity: FileIdentity?
