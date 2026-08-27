@@ -84,12 +84,13 @@ struct SecureDeletionExecutorTests {
                 atPath: child.path,
                 contents: Data("original".utf8)
             ))
-            let snapshot = try snapshot(of: tree)
+            let targetSnapshot = try snapshot(of: tree)
             let posix = POSIXSecureDeletionFileSystem()
             let rootFD = try posix.openDirectory(path: root.path)
             defer { posix.close(rootFD) }
             let heldTreeFD = try posix.openDirectory(path: tree.path)
             defer { posix.close(heldTreeFD) }
+            let replacementIdentity = LockedBox<FileIdentity?>(nil)
             let tracking = TrackingSecureDeletionFileSystem()
             let hooks = SecureDeletionHooks(afterChildIdentityBeforeIsolation: { name in
                 guard name == "victim" else { return }
@@ -105,15 +106,20 @@ struct SecureDeletionExecutorTests {
                         name: "victim",
                         contents: Data("replacement".utf8)
                     )
+                    let identity = try posix.identity(
+                        parentFD: heldTreeFD,
+                        name: "victim"
+                    )
+                    replacementIdentity.withLock { $0 = identity }
                 } catch {
                     Issue.record("could not arrange child swap: \(error)")
                 }
             })
 
             let result = SecureDeletionExecutor(fileSystem: tracking, hooks: hooks).execute(
-                target: snapshot.target,
+                target: targetSnapshot.target,
                 expectedSize: 8,
-                expectedFingerprint: snapshot.fingerprint,
+                expectedFingerprint: targetSnapshot.fingerprint,
                 mode: .permanent
             )
 
@@ -121,10 +127,21 @@ struct SecureDeletionExecutorTests {
                 Issue.record("child swap must fail closed")
                 return
             }
-            #expect(failure.reason == .identityChanged)
+            #expect(failure.reason == .recoveryRequired)
+            #expect(failure.recoveryPath == nil)
             #expect(try Data(contentsOf: escaped) == Data("original".utf8))
-            #expect(try Data(contentsOf: child) == Data("replacement".utf8))
-            #expect(stageNames(in: root).isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: tree.path))
+            let bundle = try #require(quarantineBundle(in: root))
+            let bundleEntries = try FileManager.default.contentsOfDirectory(
+                at: bundle,
+                includingPropertiesForKeys: nil
+            )
+            let expectedReplacementIdentity = try #require(replacementIdentity.value)
+            let replacement = try #require(bundleEntries.first {
+                try snapshot(of: $0).target.identity == expectedReplacementIdentity
+            })
+            #expect(try Data(contentsOf: replacement) == Data("replacement".utf8))
+            #expect(stageNames(in: root).count == 1)
             #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
             #expect(tracking.openedFDs.count == tracking.closedFDs.count)
         }
@@ -276,6 +293,131 @@ struct SecureDeletionExecutorTests {
             #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
             #expect(tracking.openedFDs.count == tracking.closedFDs.count)
             #expect(tracking.openedFDs.count == 6)
+        }
+    }
+
+    @Test("post-isolation identity error and restore conflict preserve nested recovery bundle")
+    func postIsolationVerificationFailurePublishesNestedBundle() throws {
+        try withFixture { root in
+            let tree = root.appendingPathComponent("tree")
+            let ancestor = tree.appendingPathComponent("ancestor")
+            let victim = ancestor.appendingPathComponent("victim")
+            try FileManager.default.createDirectory(at: ancestor, withIntermediateDirectories: true)
+            #expect(FileManager.default.createFile(
+                atPath: victim.path,
+                contents: Data("original".utf8)
+            ))
+            let rootSnapshot = try snapshot(of: tree)
+            let ancestorIdentity = try snapshot(of: ancestor).target.identity
+            let victimIdentity = try snapshot(of: victim).target.identity
+            let posix = POSIXSecureDeletionFileSystem()
+            let heldAncestorFD = try posix.openDirectory(path: ancestor.path)
+            defer { posix.close(heldAncestorFD) }
+            let replacementIdentity = LockedBox<FileIdentity?>(nil)
+            let tracking = TrackingSecureDeletionFileSystem(
+                failingPostIsolationIdentityFor: "victim",
+                afterFailingIsolationRename: {
+                    do {
+                        try createRelativeFile(
+                            parentFD: heldAncestorFD,
+                            name: "victim",
+                            contents: Data("replacement".utf8)
+                        )
+                        let identity = try posix.identity(
+                            parentFD: heldAncestorFD,
+                            name: "victim"
+                        )
+                        replacementIdentity.withLock { $0 = identity }
+                    } catch {
+                        Issue.record("could not arrange post-isolation restore conflict: \(error)")
+                    }
+                }
+            )
+
+            let result = SecureDeletionExecutor(fileSystem: tracking).execute(
+                target: rootSnapshot.target,
+                expectedSize: 8,
+                expectedFingerprint: rootSnapshot.fingerprint,
+                mode: .permanent
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("post-isolation verification failure must require recovery")
+                return
+            }
+            #expect(tracking.didInjectPostIsolationIdentityFailure)
+            #expect(failure.reason == .recoveryRequired)
+            guard let recoveryPath = failure.recoveryPath else {
+                Issue.record("exact stranded entries must publish a live recovery bundle")
+                return
+            }
+            let recoveryBundle = URL(fileURLWithPath: recoveryPath)
+            #expect(recoveryBundle.lastPathComponent.hasPrefix(".mac-cleaner-delete-"))
+            #expect(recoveryBundle.deletingLastPathComponent().lastPathComponent
+                .hasPrefix(".mac-cleaner-stage-"))
+            let bundleEntries = try FileManager.default.contentsOfDirectory(
+                at: recoveryBundle,
+                includingPropertiesForKeys: nil
+            )
+            #expect(bundleEntries.count == 3)
+            _ = try #require(bundleEntries.first {
+                try snapshot(of: $0).target.identity == rootSnapshot.target.identity
+            })
+            let recoveredAncestor = try #require(bundleEntries.first {
+                try snapshot(of: $0).target.identity == ancestorIdentity
+            })
+            let recoveredVictim = try #require(bundleEntries.first {
+                try snapshot(of: $0).target.identity == victimIdentity
+            })
+            #expect(try Data(contentsOf: recoveredVictim) == Data("original".utf8))
+
+            let replacement = recoveredAncestor.appendingPathComponent("victim")
+            let expectedReplacementIdentity = try #require(replacementIdentity.value)
+            #expect(try snapshot(of: replacement).target.identity == expectedReplacementIdentity)
+            #expect(try Data(contentsOf: replacement) == Data("replacement".utf8))
+            #expect(!FileManager.default.fileExists(atPath: tree.path))
+            #expect(stageNames(in: root).count == 1)
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+            #expect(tracking.openedFDs.count == 6)
+        }
+    }
+
+    @Test("post-isolation identity error rethrows only after exact restore")
+    func postIsolationVerificationFailureRestoresExactEntry() throws {
+        try withFixture { root in
+            let tree = root.appendingPathComponent("tree")
+            try FileManager.default.createDirectory(at: tree, withIntermediateDirectories: false)
+            let victim = tree.appendingPathComponent("victim")
+            #expect(FileManager.default.createFile(
+                atPath: victim.path,
+                contents: Data("original".utf8)
+            ))
+            let targetSnapshot = try snapshot(of: tree)
+            let victimIdentity = try snapshot(of: victim).target.identity
+            let tracking = TrackingSecureDeletionFileSystem(
+                failingPostIsolationIdentityFor: "victim"
+            )
+
+            let result = SecureDeletionExecutor(fileSystem: tracking).execute(
+                target: targetSnapshot.target,
+                expectedSize: 8,
+                expectedFingerprint: targetSnapshot.fingerprint,
+                mode: .permanent
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("post-isolation metadata error must fail")
+                return
+            }
+            #expect(tracking.didInjectPostIsolationIdentityFailure)
+            #expect(failure.reason == .unknown)
+            #expect(failure.recoveryPath == nil)
+            #expect(try snapshot(of: victim).target.identity == victimIdentity)
+            #expect(try Data(contentsOf: victim) == Data("original".utf8))
+            #expect(stageNames(in: root).isEmpty)
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == 4)
         }
     }
 
@@ -1480,13 +1622,17 @@ private func stageNames(in root: URL) -> [String] {
 }
 
 private func quarantineEntry(in root: URL, name: String) -> URL? {
+    quarantineBundle(in: root)?.appendingPathComponent(name)
+}
+
+private func quarantineBundle(in root: URL) -> URL? {
     guard let stageName = stageNames(in: root).only else { return nil }
     let stage = root.appendingPathComponent(stageName)
     guard let quarantineName = (try? FileManager.default.contentsOfDirectory(atPath: stage.path))?
         .first(where: { $0.hasPrefix(".mac-cleaner-delete-") }) else {
         return nil
     }
-    return stage.appendingPathComponent(quarantineName).appendingPathComponent(name)
+    return stage.appendingPathComponent(quarantineName)
 }
 
 private func overwritePreservingInode(_ url: URL, contents: Data) throws {
@@ -1852,18 +1998,31 @@ private extension Array {
 private final class TrackingSecureDeletionFileSystem: SecureDeletionFileSystem, @unchecked Sendable {
     private let base = POSIXSecureDeletionFileSystem()
     private let relativeOpenFailurePrefix: String?
+    private let failingPostIsolationIdentityFor: String?
+    private let afterFailingIsolationRename: (() -> Void)?
     private let lock = NSLock()
     private var _absoluteOpenPaths: [String] = []
     private var _openedFDs: [Int32] = []
     private var _closedFDs: [Int32] = []
+    private var postIsolationIdentityFailureName: String?
+    private var _didInjectPostIsolationIdentityFailure = false
 
-    init(relativeOpenFailurePrefix: String? = nil) {
+    init(
+        relativeOpenFailurePrefix: String? = nil,
+        failingPostIsolationIdentityFor: String? = nil,
+        afterFailingIsolationRename: (() -> Void)? = nil
+    ) {
         self.relativeOpenFailurePrefix = relativeOpenFailurePrefix
+        self.failingPostIsolationIdentityFor = failingPostIsolationIdentityFor
+        self.afterFailingIsolationRename = afterFailingIsolationRename
     }
 
     var absoluteOpenPaths: [String] { locked { _absoluteOpenPaths } }
     var openedFDs: [Int32] { locked { _openedFDs } }
     var closedFDs: [Int32] { locked { _closedFDs } }
+    var didInjectPostIsolationIdentityFailure: Bool {
+        locked { _didInjectPostIsolationIdentityFailure }
+    }
 
     func openDirectory(path: String) throws -> Int32 {
         let fd = try base.openDirectory(path: path)
@@ -1880,7 +2039,20 @@ private final class TrackingSecureDeletionFileSystem: SecureDeletionFileSystem, 
     }
 
     func identity(parentFD: Int32, name: String) throws -> FileIdentity {
-        try base.identity(parentFD: parentFD, name: name)
+        let shouldFail = locked {
+            guard name == postIsolationIdentityFailureName,
+                  !_didInjectPostIsolationIdentityFailure else { return false }
+            _didInjectPostIsolationIdentityFailure = true
+            return true
+        }
+        if shouldFail {
+            throw SecureDeletionFileSystemError(
+                operation: "fstatat",
+                path: name,
+                code: EIO
+            )
+        }
+        return try base.identity(parentFD: parentFD, name: name)
     }
 
     func identity(directoryFD: Int32) throws -> FileIdentity {
@@ -1926,6 +2098,10 @@ private final class TrackingSecureDeletionFileSystem: SecureDeletionFileSystem, 
             toParentFD: toParentFD,
             toName: toName
         )
+        if fromName == failingPostIsolationIdentityFor {
+            locked { postIsolationIdentityFailureName = toName }
+            afterFailingIsolationRename?()
+        }
     }
 
     func unlink(parentFD: Int32, name: String, removeDirectory: Bool) throws {

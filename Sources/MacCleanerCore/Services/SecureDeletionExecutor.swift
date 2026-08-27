@@ -531,13 +531,26 @@ public struct SecureDeletionExecutor: Sendable {
                 }
                 return quarantineName
             } catch {
-                try? fileSystem.rename(
-                    fromParentFD: quarantineFD,
-                    fromName: quarantineName,
-                    toParentFD: parentFD,
-                    toName: name
+                let restoreError: Error?
+                do {
+                    try restoreIsolatedEntry(
+                        quarantineFD: quarantineFD,
+                        quarantineName: quarantineName,
+                        parentFD: parentFD,
+                        originalName: name,
+                        expectedIdentity: expectedIdentity
+                    )
+                    restoreError = nil
+                } catch let error {
+                    restoreError = error
+                }
+                guard let restoreError else { throw error }
+                throw RecoveryBundleRequired(
+                    cause: error,
+                    restoreError: restoreError,
+                    entries: [RecoveryEntry(name: quarantineName, identity: expectedIdentity)],
+                    quarantine: nil
                 )
-                throw error
             }
         }
         throw lastCollision ?? SecureDeletionFileSystemError(
