@@ -188,6 +188,97 @@ struct SecureDeletionExecutorTests {
         }
     }
 
+    @Test("child restore conflict returns a live quarantine recovery bundle")
+    func childRestoreConflictPublishesQuarantineBundle() throws {
+        try withFixture { root in
+            let tree = root.appendingPathComponent("tree")
+            let child = tree.appendingPathComponent("victim-directory")
+            try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+            let targetSnapshot = try snapshot(of: tree)
+            let childIdentity = try snapshot(of: child).target.identity
+            let posix = POSIXSecureDeletionFileSystem()
+            let heldRootFD = try posix.openDirectory(path: tree.path)
+            defer { posix.close(heldRootFD) }
+            let heldChildFD = try posix.openDirectory(path: child.path)
+            defer { posix.close(heldChildFD) }
+            let replacementIdentity = LockedBox<FileIdentity?>(nil)
+            let didArrangeRace = LockedBox(false)
+            let tracking = TrackingSecureDeletionFileSystem()
+            let hooks = SecureDeletionHooks(
+                afterChildDirectoryIdentityBeforeRemoval: { name in
+                    guard name == "victim-directory", !didArrangeRace.value else { return }
+                    didArrangeRace.withLock { $0 = true }
+                    do {
+                        try posix.createDirectory(
+                            parentFD: heldRootFD,
+                            name: "victim-directory",
+                            mode: 0o700
+                        )
+                        try createRelativeFile(
+                            parentFD: heldRootFD,
+                            name: "victim-directory/replacement-marker",
+                            contents: Data("replacement".utf8)
+                        )
+                        let identity = try posix.identity(
+                            parentFD: heldRootFD,
+                            name: "victim-directory"
+                        )
+                        replacementIdentity.withLock { $0 = identity }
+                        try createRelativeFile(
+                            parentFD: heldChildFD,
+                            name: "late-entry",
+                            contents: Data("original-late".utf8)
+                        )
+                    } catch {
+                        Issue.record("could not arrange child restore conflict: \(error)")
+                    }
+                }
+            )
+
+            let result = SecureDeletionExecutor(
+                fileSystem: tracking,
+                hooks: hooks
+            ).execute(
+                target: targetSnapshot.target,
+                expectedSize: 0,
+                expectedFingerprint: targetSnapshot.fingerprint,
+                mode: .permanent
+            )
+
+            guard case let .failed(failure) = result else {
+                Issue.record("child restore conflict must require recovery")
+                return
+            }
+            #expect(failure.reason == .recoveryRequired)
+            let recoveryPath = try #require(failure.recoveryPath)
+            let recoveryBundle = URL(fileURLWithPath: recoveryPath)
+            let bundleEntries = try FileManager.default.contentsOfDirectory(
+                at: recoveryBundle,
+                includingPropertiesForKeys: nil
+            )
+            let recoveredRoot = try #require(bundleEntries.first {
+                try snapshot(of: $0).target.identity == targetSnapshot.target.identity
+            })
+            let recoveredChild = try #require(bundleEntries.first {
+                try snapshot(of: $0).target.identity == childIdentity
+            })
+
+            let replacement = recoveredRoot.appendingPathComponent("victim-directory")
+            let expectedReplacementIdentity = try #require(replacementIdentity.value)
+            #expect(try snapshot(of: replacement).target.identity == expectedReplacementIdentity)
+            #expect(try Data(contentsOf: replacement.appendingPathComponent("replacement-marker"))
+                == Data("replacement".utf8))
+            #expect(try snapshot(of: recoveredChild).target.identity == childIdentity)
+            #expect(try Data(contentsOf: recoveredChild.appendingPathComponent("late-entry"))
+                == Data("original-late".utf8))
+            #expect(!FileManager.default.fileExists(atPath: tree.path))
+            #expect(stageNames(in: root).count == 1)
+            #expect(tracking.openedFDs.sorted() == tracking.closedFDs.sorted())
+            #expect(tracking.openedFDs.count == tracking.closedFDs.count)
+            #expect(tracking.openedFDs.count == 6)
+        }
+    }
+
     @Test("enumerated quarantine file swap fails closed without deleting replacement")
     func rejectsQuarantinedRootFileSwapBeforeRemoval() throws {
         try withFixture { root in

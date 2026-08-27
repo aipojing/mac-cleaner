@@ -229,6 +229,14 @@ public struct SecureDeletionExecutor: Sendable {
                     name: target.finalComponent,
                     expectedIdentity: target.identity
                 )
+            } catch let recovery as RecoveryBundleRequired {
+                return publishRecoveryBundle(
+                    recovery,
+                    target: target,
+                    expectedSize: expectedSize,
+                    parentFD: parentFD,
+                    stage: stage
+                )
             } catch {
                 return rollback(
                     target: target,
@@ -383,16 +391,45 @@ public struct SecureDeletionExecutor: Sendable {
             isolatedRootName = nil
             try removeBoundDirectory(parentFD: stageFD, directory: quarantine)
         } catch {
-            if let isolatedRootName {
-                try? restoreIsolatedEntry(
-                    quarantineFD: quarantine.fd,
-                    quarantineName: isolatedRootName,
-                    parentFD: stageFD,
-                    originalName: name,
-                    expectedIdentity: expectedIdentity
+            if var recovery = error as? RecoveryBundleRequired {
+                if let isolatedRootName {
+                    recovery.entries.append(RecoveryEntry(
+                        name: isolatedRootName,
+                        identity: expectedIdentity
+                    ))
+                }
+                recovery.quarantine = CreatedDirectory(
+                    name: quarantine.name,
+                    identity: quarantine.identity
                 )
+                throw recovery
             }
-            try? removeBoundDirectory(parentFD: stageFD, directory: quarantine)
+
+            if let isolatedRootName {
+                do {
+                    try restoreIsolatedEntry(
+                        quarantineFD: quarantine.fd,
+                        quarantineName: isolatedRootName,
+                        parentFD: stageFD,
+                        originalName: name,
+                        expectedIdentity: expectedIdentity
+                    )
+                } catch let restoreError {
+                    throw RecoveryBundleRequired(
+                        cause: error,
+                        restoreError: restoreError,
+                        entries: [RecoveryEntry(
+                            name: isolatedRootName,
+                            identity: expectedIdentity
+                        )],
+                        quarantine: CreatedDirectory(
+                            name: quarantine.name,
+                            identity: quarantine.identity
+                        )
+                    )
+                }
+            }
+            try removeBoundDirectory(parentFD: stageFD, directory: quarantine)
             throw error
         }
     }
@@ -423,14 +460,35 @@ public struct SecureDeletionExecutor: Sendable {
                     isRoot: false
                 )
             } catch {
-                try? restoreIsolatedEntry(
-                    quarantineFD: quarantineFD,
-                    quarantineName: quarantineName,
-                    parentFD: directoryFD,
-                    originalName: childName,
-                    expectedIdentity: childIdentity
+                if var recovery = error as? RecoveryBundleRequired {
+                    recovery.entries.append(RecoveryEntry(
+                        name: quarantineName,
+                        identity: childIdentity
+                    ))
+                    throw recovery
+                }
+
+                let originalRestoreError: Error?
+                do {
+                    try restoreIsolatedEntry(
+                        quarantineFD: quarantineFD,
+                        quarantineName: quarantineName,
+                        parentFD: directoryFD,
+                        originalName: childName,
+                        expectedIdentity: childIdentity
+                    )
+                    originalRestoreError = nil
+                } catch let restoreError {
+                    originalRestoreError = restoreError
+                }
+
+                guard let restoreError = originalRestoreError else { throw error }
+                throw RecoveryBundleRequired(
+                    cause: error,
+                    restoreError: restoreError,
+                    entries: [RecoveryEntry(name: quarantineName, identity: childIdentity)],
+                    quarantine: nil
                 )
-                throw error
             }
         }
     }
@@ -617,6 +675,10 @@ public struct SecureDeletionExecutor: Sendable {
             toParentFD: parentFD,
             toName: originalName
         )
+        guard try fileSystem.identity(parentFD: parentFD, name: originalName)
+                == expectedIdentity else {
+            throw SecureDeletionStateError.identityChanged
+        }
     }
 
     private func createBoundDirectory(
@@ -654,6 +716,66 @@ public struct SecureDeletionExecutor: Sendable {
             throw SecureDeletionStateError.identityChanged
         }
         try fileSystem.unlink(parentFD: parentFD, name: directory.name, removeDirectory: true)
+    }
+
+    private func publishRecoveryBundle(
+        _ recovery: RecoveryBundleRequired,
+        target: DeletionGuard.ValidatedTarget,
+        expectedSize: Int64,
+        parentFD: Int32,
+        stage: BoundDirectory
+    ) -> SecureDeletionResult {
+        guard let quarantine = recovery.quarantine else {
+            return failed(
+                target: target,
+                expectedSize: expectedSize,
+                message: "恢复 quarantine 缺少绑定信息：\(Self.describe(recovery.restoreError))",
+                reason: .recoveryRequired
+            )
+        }
+
+        let recoveryPath = (target.canonicalParentPath as NSString)
+            .appendingPathComponent(stage.name)
+            .appending("/\(quarantine.name)")
+        do {
+            try verifyBoundDirectory(parentFD: parentFD, directory: stage)
+            let quarantineFD = try openBoundDirectory(
+                parentFD: stage.fd,
+                directory: quarantine
+            )
+            defer { fileSystem.close(quarantineFD) }
+            for entry in recovery.entries {
+                guard try fileSystem.identity(parentFD: quarantineFD, name: entry.name)
+                        == entry.identity else {
+                    throw SecureDeletionStateError.identityChanged
+                }
+            }
+            try verifyBoundDirectory(
+                parentFD: stage.fd,
+                directory: BoundDirectory(
+                    name: quarantine.name,
+                    identity: quarantine.identity,
+                    fd: quarantineFD
+                )
+            )
+            try verifyBoundDirectory(parentFD: parentFD, directory: stage)
+        } catch {
+            return failed(
+                target: target,
+                expectedSize: expectedSize,
+                message: "quarantine recovery bundle 无法精确验证：\(Self.describe(error))",
+                reason: .recoveryRequired
+            )
+        }
+
+        let entries = recovery.entries.map(\.name).joined(separator: ", ")
+        return failed(
+            target: target,
+            expectedSize: expectedSize,
+            message: "\(Self.describe(recovery.cause))；对象无法恢复到可见 parent：\(Self.describe(recovery.restoreError))；恢复 bundle 项：\(entries)",
+            reason: .recoveryRequired,
+            recoveryPath: recoveryPath
+        )
     }
 
     private func rollback(
@@ -854,4 +976,16 @@ private struct BoundDirectory {
 private struct CreatedDirectory {
     let name: String
     let identity: FileIdentity
+}
+
+private struct RecoveryEntry {
+    let name: String
+    let identity: FileIdentity
+}
+
+private struct RecoveryBundleRequired: Error {
+    let cause: Error
+    let restoreError: Error
+    var entries: [RecoveryEntry]
+    var quarantine: CreatedDirectory?
 }
