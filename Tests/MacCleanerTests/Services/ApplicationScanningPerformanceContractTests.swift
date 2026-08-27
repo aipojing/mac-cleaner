@@ -72,15 +72,58 @@ struct ApplicationScanningPerformanceContractTests {
         #expect(first.snapshot.enumerationMetrics.rootEnumerationCounts.count == 14)
         #expect(first.snapshot.enumerationMetrics.rootEnumerationCounts.values.reduce(0, +) == 14)
         #expect(first.snapshot.enumerationMetrics.launchPlistParseCount == 250)
+        #expect(enumerationsAfterScan == 14)
+        #expect(plistReadsAfterScan == 250)
         #expect(first.fileSystem.totalEnumerationCount == enumerationsAfterScan)
         #expect(first.fileSystem.totalDataReadCount == plistReadsAfterScan)
         #expect(first.executor.diagnostics.totalStartedJobs == ftsEntriesAfterScan)
         #expect(ftsEntriesAfterScan == 37)
+        #expect(measurementsAreComplete(first, expectedPaths: fixture.expectedMeasuredDirectoryPaths))
+        #expect(first.executor.diagnostics.activeJobs == 0)
+        #expect(first.executor.diagnostics.pendingJobs == 0)
         #expect(switchedPaths.count == 200)
 
         let second = try await scanApplicationPerformanceFixture(fixture)
+        #expect(second.fileSystem.totalEnumerationCount == 14)
+        #expect(second.fileSystem.totalDataReadCount == 250)
+        #expect(second.snapshot.enumerationMetrics.rootEnumerationCounts.count == 14)
+        #expect(second.snapshot.enumerationMetrics.rootEnumerationCounts.values.reduce(0, +) == 14)
+        #expect(second.snapshot.enumerationMetrics.launchPlistParseCount == 250)
+        #expect(second.executor.diagnostics.totalStartedJobs == 37)
+        #expect(measurementsAreComplete(second, expectedPaths: fixture.expectedMeasuredDirectoryPaths))
+        #expect(second.executor.diagnostics.activeJobs == 0)
+        #expect(second.executor.diagnostics.pendingJobs == 0)
         #expect(stableApplicationSignature(first) == stableApplicationSignature(second))
     }
+
+    @Test("第二轮测量失败即使路径和归属不变也不得视为稳定")
+    func measurementFailureMakesObservableResultUnstable() async throws {
+        let fixture = try ApplicationPerformanceFixture.make(seed: 0xA11C_A710)
+        defer { fixture.remove() }
+
+        let healthy = try await scanApplicationPerformanceFixture(fixture)
+        let incomplete = try await scanApplicationPerformanceFixture(
+            fixture,
+            measurementMode: .markFirstDirectoryIncomplete
+        )
+
+        let healthyPathOwnership = stablePathOwnershipSignature(healthy)
+        let changedPath = try #require(fixture.expectedMeasuredDirectoryPaths.sorted().first)
+        let healthyItem = try #require(residualItem(at: changedPath, in: healthy))
+        let incompleteItem = try #require(residualItem(at: changedPath, in: incomplete))
+        #expect(healthyPathOwnership == stablePathOwnershipSignature(incomplete))
+        #expect(healthyItem.size > 0)
+        #expect(incompleteItem.size == 0)
+        #expect(incomplete.snapshot.diagnostics.contains {
+            $0.path == changedPath && $0.reason == .measurementUnavailable
+        })
+        #expect(stableApplicationSignature(healthy) != stableApplicationSignature(incomplete))
+    }
+}
+
+private enum ApplicationPerformanceMeasurementMode: Equatable {
+    case complete
+    case markFirstDirectoryIncomplete
 }
 
 private struct ApplicationPerformanceScanResult {
@@ -91,7 +134,8 @@ private struct ApplicationPerformanceScanResult {
 }
 
 private func scanApplicationPerformanceFixture(
-    _ fixture: ApplicationPerformanceFixture
+    _ fixture: ApplicationPerformanceFixture,
+    measurementMode: ApplicationPerformanceMeasurementMode = .complete
 ) async throws -> ApplicationPerformanceScanResult {
     let catalog = try await ApplicationCatalogStore(
         roots: [fixture.applicationsRoot.path],
@@ -106,7 +150,10 @@ private func scanApplicationPerformanceFixture(
             data: Data(#"{"version":1,"applications":[]}"#.utf8),
             rootURLs: fixture.residualRoots
         ),
-        measurementProvider: ApplicationPerformanceMeasurementProvider(executor: executor),
+        measurementProvider: ApplicationPerformanceMeasurementProvider(
+            executor: executor,
+            mode: measurementMode
+        ),
         now: { Date(timeIntervalSince1970: 1_700_000_000) }
     )
     let snapshot = try await builder.build(catalog: catalog)
@@ -118,23 +165,195 @@ private func scanApplicationPerformanceFixture(
     )
 }
 
-private func stableApplicationSignature(
+private func stablePathOwnershipSignature(
     _ result: ApplicationPerformanceScanResult
 ) -> [String] {
-    let applications = result.catalog.applications.map {
-        "app|\($0.catalogKey.bundleIdentifier)|\($0.catalogKey.canonicalPath)|\($0.bundleSize)"
-    }
-    let facts = result.snapshot.candidateFacts.map {
-        "fact|\($0.root.rawValue)|\($0.path)|\($0.depth.rawValue)|\($0.launchPlistState.rawValue)"
-    }
-    let residuals = result.catalog.applications.flatMap { application in
+    result.catalog.applications.flatMap { application in
         result.snapshot.residuals(for: application).groups.flatMap { group in
             group.items.map {
                 "residual|\(application.catalogKey.bundleIdentifier)|\(group.id)|\($0.path)|\($0.ownership.rawValue)"
             }
         }
     }
-    return applications + facts + residuals
+}
+
+private func stableApplicationSignature(
+    _ result: ApplicationPerformanceScanResult
+) -> [String] {
+    // Keep this field list structurally aligned with stableApplicationsSignature in the benchmark.
+    let applications = result.catalog.applications.map { app in
+        signatureLine("app", [
+            app.catalogKey.bundleIdentifier,
+            app.catalogKey.canonicalPath,
+            app.name,
+            app.executableName,
+            app.bundleID,
+            app.version,
+            app.path,
+            String(app.bundleSize),
+            app.iconPath,
+            app.vendorToken,
+            app.productToken,
+            identitySignature(app.fileIdentity),
+        ])
+    }
+    let catalogDiagnostics = result.catalog.diagnostics.map {
+        signatureLine("catalog-diagnostic", [$0.path, $0.reason.rawValue, $0.detail])
+    }.sorted()
+    let rootSignatures = result.snapshot.rootSignatures.map { root, signature in
+        signatureLine("root-signature", [
+            root.rawValue,
+            signature.path,
+            String(signature.exists),
+            String(signature.modificationNanoseconds),
+            signature.device.map(String.init),
+            signature.inode.map(String.init),
+        ])
+    }.sorted()
+    let vendorSignatures = result.snapshot.vendorSignatures.map { signature in
+        signatureLine("vendor-signature", [
+            signature.path,
+            String(signature.exists),
+            String(signature.modificationNanoseconds),
+            signature.device.map(String.init),
+            signature.inode.map(String.init),
+        ])
+    }.sorted()
+    let metrics = result.snapshot.enumerationMetrics
+    let metricValues = signatureLine("metrics", [
+        signatureList(ApplicationAssociationRoot.allCases.map {
+            signatureLine($0.rawValue, [String(metrics.rootEnumerationCounts[$0] ?? 0)])
+        }),
+        signatureList(ApplicationAssociationRoot.allCases.map {
+            signatureLine($0.rawValue, [String(metrics.vendorEnumerationCounts[$0] ?? 0)])
+        }),
+        String(metrics.launchPlistParseCount),
+        String(metrics.launchAppPathLookupCount),
+        String(metrics.candidateAssociationCount),
+        String(metrics.plannedTraversalRootCount),
+        String(metrics.rulePathProbeCount),
+        String(metrics.physicalObjectAggregationCount),
+        String(metrics.bootstrapSummaryItemScanCount),
+        String(metrics.publicationItemAggregationCount),
+    ])
+    let facts = result.snapshot.candidateFacts.map { fact in
+        let launchMetadata = fact.launchMetadata.map {
+            signatureLine("launch", [
+                $0.label,
+                $0.program,
+                signatureList($0.programArguments),
+            ])
+        }
+        return signatureLine("fact", [
+            fact.root.rawValue,
+            fact.path,
+            fact.name,
+            String(fact.isDirectory),
+            fact.depth.rawValue,
+            fact.launchPlistState.rawValue,
+            launchMetadata,
+        ])
+    }
+    let residuals = result.catalog.applications.flatMap { application in
+        let appResiduals = result.snapshot.residuals(for: application)
+        let appSummary = signatureLine("app-residuals", [
+            keySignature(application.catalogKey),
+            String(appResiduals.totalSize),
+            String(appResiduals.reclaimableSize),
+            String(appResiduals.totalItemCount),
+        ])
+        let groups = appResiduals.groups.flatMap { group -> [String] in
+            let groupSummary = signatureLine("group", [
+                keySignature(application.catalogKey),
+                group.id,
+                group.label,
+                String(group.totalSize),
+                String(group.reclaimableSize),
+                String(group.items.count),
+            ])
+            let items = group.items.map { item in
+                signatureLine("item", [
+                    keySignature(application.catalogKey),
+                    group.id,
+                    item.path,
+                    item.name,
+                    String(item.size),
+                    identitySignature(item.fileIdentity),
+                    item.ownership.rawValue,
+                    signatureList(item.associatedApplicationKeys.map(keySignature).sorted()),
+                    signatureList(item.evidence.map {
+                        signatureLine("evidence", [$0.code, $0.detail])
+                    }),
+                ])
+            }
+            return [groupSummary] + items
+        }
+        return [appSummary] + groups
+    }
+    let diagnostics = result.snapshot.diagnostics.map {
+        signatureLine("diagnostic", [$0.path, $0.reason.rawValue, $0.detail])
+    }.sorted()
+    return applications
+        + catalogDiagnostics
+        + rootSignatures
+        + vendorSignatures
+        + [metricValues]
+        + facts
+        + residuals
+        + diagnostics
+}
+
+private func measurementsAreComplete(
+    _ result: ApplicationPerformanceScanResult,
+    expectedPaths: Set<String>
+) -> Bool {
+    let measuredItems = result.catalog.applications.flatMap {
+        result.snapshot.residuals(for: $0).groups.flatMap(\.items)
+    }.filter { expectedPaths.contains($0.path) }
+    return measuredItems.count == expectedPaths.count
+        && Set(measuredItems.map(\.path)) == expectedPaths
+        && measuredItems.allSatisfy {
+            $0.size > 0
+                && $0.fileIdentity != nil
+                && !$0.evidence.contains { $0.code == "measurement.unavailable" }
+        }
+        && !result.snapshot.diagnostics.contains { $0.reason == .measurementUnavailable }
+}
+
+private func residualItem(
+    at path: String,
+    in result: ApplicationPerformanceScanResult
+) -> ResidualItem? {
+    result.catalog.applications.lazy
+        .flatMap { result.snapshot.residuals(for: $0).groups }
+        .flatMap(\.items)
+        .first { $0.path == path }
+}
+
+private func signatureLine(_ kind: String, _ values: [String?]) -> String {
+    ([signatureField(kind)] + values.map(signatureOptionalField)).joined(separator: "|")
+}
+
+private func signatureList(_ values: [String]) -> String {
+    values.map(signatureField).joined()
+}
+
+private func signatureField(_ value: String) -> String {
+    "s\(value.utf8.count):\(value)"
+}
+
+private func signatureOptionalField(_ value: String?) -> String {
+    value.map(signatureField) ?? "n"
+}
+
+private func keySignature(_ key: ApplicationCatalogKey) -> String {
+    signatureLine("key", [key.bundleIdentifier, key.canonicalPath])
+}
+
+private func identitySignature(_ identity: FileIdentity?) -> String? {
+    identity.map {
+        signatureLine("identity", [String($0.device), String($0.inode), $0.kind.rawValue])
+    }
 }
 
 private struct FixedApplicationPerformanceSizeProvider: ApplicationBundleSizeProviding {
@@ -145,6 +364,7 @@ private struct FixedApplicationPerformanceSizeProvider: ApplicationBundleSizePro
 
 private struct ApplicationPerformanceMeasurementProvider: ResidualPathMeasurementProviding {
     let executor: FileTraversalExecutor
+    let mode: ApplicationPerformanceMeasurementMode
 
     func measurements(
         for facts: [ResidualCandidateFact],
@@ -168,6 +388,16 @@ private struct ApplicationPerformanceMeasurementProvider: ResidualPathMeasuremen
                     completed: true
                 )
             }
+        }
+        if mode == .markFirstDirectoryIncomplete,
+           let path = facts.filter(\.isDirectory).map(\.path).sorted().first,
+           let measurement = measurements[path] {
+            measurements[path] = ResidualPathMeasurement(
+                allocatedBytes: measurement.allocatedBytes,
+                fileIdentity: measurement.fileIdentity,
+                completed: false,
+                physicalAccountingComplete: measurement.physicalAccountingComplete
+            )
         }
         return ResidualMeasurementBatch(measurements: measurements)
     }
@@ -236,6 +466,7 @@ private struct ApplicationPerformanceFixture {
     let residualRoots: [ApplicationAssociationRoot: URL]
     let expectedResidualPaths: Set<String>
     let expectedUnknownPaths: Set<String>
+    let expectedMeasuredDirectoryPaths: Set<String>
 
     static func make(seed: UInt64) throws -> Self {
         let root = FileManager.default.temporaryDirectory
@@ -261,6 +492,7 @@ private struct ApplicationPerformanceFixture {
 
         var expectedPaths: Set<String> = []
         var unknownPaths: Set<String> = []
+        var measuredDirectoryPaths: Set<String> = []
         for index in 0..<37 {
             let url = residualRoots[.containers]!
                 .appendingPathComponent(bundleIdentifier(index), isDirectory: true)
@@ -269,6 +501,7 @@ private struct ApplicationPerformanceFixture {
                 to: url.appendingPathComponent("payload.bin")
             )
             expectedPaths.insert(url.path)
+            measuredDirectoryPaths.insert(url.path)
         }
 
         for index in 0..<250 {
@@ -310,7 +543,8 @@ private struct ApplicationPerformanceFixture {
             applicationsRoot: applicationsRoot,
             residualRoots: residualRoots,
             expectedResidualPaths: expectedPaths,
-            expectedUnknownPaths: unknownPaths
+            expectedUnknownPaths: unknownPaths,
+            expectedMeasuredDirectoryPaths: measuredDirectoryPaths
         )
     }
 

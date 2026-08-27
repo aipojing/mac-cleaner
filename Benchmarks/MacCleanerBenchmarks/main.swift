@@ -307,6 +307,7 @@ private struct ApplicationsFixture {
     let plistData: [String: Data]
     let expectedResidualPaths: Set<String>
     let expectedUnknownPaths: Set<String>
+    let expectedMeasuredDirectoryPaths: Set<String>
 
     static func make(seed: UInt64) throws -> Self {
         let root = FileManager.default.temporaryDirectory
@@ -329,6 +330,7 @@ private struct ApplicationsFixture {
 
         var expectedPaths: Set<String> = []
         var unknownPaths: Set<String> = []
+        var measuredDirectoryPaths: Set<String> = []
         var residualEntries = Dictionary(
             uniqueKeysWithValues: residualRoots.values.map { ($0.path, [ResidualDirectoryEntry]()) }
         )
@@ -344,6 +346,7 @@ private struct ApplicationsFixture {
                 ResidualDirectoryEntry(path: url.path, name: url.lastPathComponent, isDirectory: true)
             )
             expectedPaths.insert(url.path)
+            measuredDirectoryPaths.insert(url.path)
         }
 
         for index in 0..<250 {
@@ -393,7 +396,8 @@ private struct ApplicationsFixture {
             residualEntries: residualEntries,
             plistData: plistData,
             expectedResidualPaths: expectedPaths,
-            expectedUnknownPaths: unknownPaths
+            expectedUnknownPaths: unknownPaths,
+            expectedMeasuredDirectoryPaths: measuredDirectoryPaths
         )
     }
 
@@ -569,20 +573,210 @@ private func scanApplicationsFixture(_ fixture: ApplicationsFixture) async throw
 }
 
 private func stableApplicationsSignature(_ run: ApplicationsScanRun) -> [String] {
-    let applications = run.catalog.applications.map {
-        "app|\($0.catalogKey.bundleIdentifier)|\($0.catalogKey.canonicalPath)|\($0.bundleSize)"
+    // Keep this field list structurally aligned with stableApplicationSignature in the Core contract.
+    let applications = run.catalog.applications.map { app in
+        applicationsSignatureLine("app", [
+            app.catalogKey.bundleIdentifier,
+            app.catalogKey.canonicalPath,
+            app.name,
+            app.executableName,
+            app.bundleID,
+            app.version,
+            app.path,
+            String(app.bundleSize),
+            app.iconPath,
+            app.vendorToken,
+            app.productToken,
+            applicationsIdentitySignature(app.fileIdentity),
+        ])
     }
-    let facts = run.residuals.candidateFacts.map {
-        "fact|\($0.root.rawValue)|\($0.path)|\($0.depth.rawValue)|\($0.launchPlistState.rawValue)"
+    let catalogDiagnostics = run.catalog.diagnostics.map {
+        applicationsSignatureLine("catalog-diagnostic", [$0.path, $0.reason.rawValue, $0.detail])
+    }.sorted()
+    let rootSignatures = run.residuals.rootSignatures.map { root, signature in
+        applicationsSignatureLine("root-signature", [
+            root.rawValue,
+            signature.path,
+            String(signature.exists),
+            String(signature.modificationNanoseconds),
+            signature.device.map(String.init),
+            signature.inode.map(String.init),
+        ])
+    }.sorted()
+    let vendorSignatures = run.residuals.vendorSignatures.map { signature in
+        applicationsSignatureLine("vendor-signature", [
+            signature.path,
+            String(signature.exists),
+            String(signature.modificationNanoseconds),
+            signature.device.map(String.init),
+            signature.inode.map(String.init),
+        ])
+    }.sorted()
+    let metrics = run.residuals.enumerationMetrics
+    let metricValues = applicationsSignatureLine("metrics", [
+        applicationsSignatureList(ApplicationAssociationRoot.allCases.map {
+            applicationsSignatureLine(
+                $0.rawValue,
+                [String(metrics.rootEnumerationCounts[$0] ?? 0)]
+            )
+        }),
+        applicationsSignatureList(ApplicationAssociationRoot.allCases.map {
+            applicationsSignatureLine(
+                $0.rawValue,
+                [String(metrics.vendorEnumerationCounts[$0] ?? 0)]
+            )
+        }),
+        String(metrics.launchPlistParseCount),
+        String(metrics.launchAppPathLookupCount),
+        String(metrics.candidateAssociationCount),
+        String(metrics.plannedTraversalRootCount),
+        String(metrics.rulePathProbeCount),
+        String(metrics.physicalObjectAggregationCount),
+        String(metrics.bootstrapSummaryItemScanCount),
+        String(metrics.publicationItemAggregationCount),
+    ])
+    let facts = run.residuals.candidateFacts.map { fact in
+        let launchMetadata = fact.launchMetadata.map {
+            applicationsSignatureLine("launch", [
+                $0.label,
+                $0.program,
+                applicationsSignatureList($0.programArguments),
+            ])
+        }
+        return applicationsSignatureLine("fact", [
+            fact.root.rawValue,
+            fact.path,
+            fact.name,
+            String(fact.isDirectory),
+            fact.depth.rawValue,
+            fact.launchPlistState.rawValue,
+            launchMetadata,
+        ])
     }
     let residuals = run.catalog.applications.flatMap { application in
-        run.residuals.residuals(for: application).groups.flatMap { group in
-            group.items.map {
-                "residual|\(application.catalogKey.bundleIdentifier)|\(group.id)|\($0.path)|\($0.ownership.rawValue)"
+        let appResiduals = run.residuals.residuals(for: application)
+        let appSummary = applicationsSignatureLine("app-residuals", [
+            applicationsKeySignature(application.catalogKey),
+            String(appResiduals.totalSize),
+            String(appResiduals.reclaimableSize),
+            String(appResiduals.totalItemCount),
+        ])
+        let groups = appResiduals.groups.flatMap { group -> [String] in
+            let groupSummary = applicationsSignatureLine("group", [
+                applicationsKeySignature(application.catalogKey),
+                group.id,
+                group.label,
+                String(group.totalSize),
+                String(group.reclaimableSize),
+                String(group.items.count),
+            ])
+            let items = group.items.map { item in
+                applicationsSignatureLine("item", [
+                    applicationsKeySignature(application.catalogKey),
+                    group.id,
+                    item.path,
+                    item.name,
+                    String(item.size),
+                    applicationsIdentitySignature(item.fileIdentity),
+                    item.ownership.rawValue,
+                    applicationsSignatureList(
+                        item.associatedApplicationKeys.map(applicationsKeySignature).sorted()
+                    ),
+                    applicationsSignatureList(item.evidence.map {
+                        applicationsSignatureLine("evidence", [$0.code, $0.detail])
+                    }),
+                ])
             }
+            return [groupSummary] + items
         }
+        return [appSummary] + groups
     }
-    return applications + facts + residuals
+    let diagnostics = run.residuals.diagnostics.map {
+        applicationsSignatureLine("diagnostic", [$0.path, $0.reason.rawValue, $0.detail])
+    }.sorted()
+    return applications
+        + catalogDiagnostics
+        + rootSignatures
+        + vendorSignatures
+        + [metricValues]
+        + facts
+        + residuals
+        + diagnostics
+}
+
+private func applicationsMeasurementsAreComplete(
+    _ run: ApplicationsScanRun,
+    expectedPaths: Set<String>
+) -> Bool {
+    let measuredItems = run.catalog.applications.flatMap {
+        run.residuals.residuals(for: $0).groups.flatMap(\.items)
+    }.filter { expectedPaths.contains($0.path) }
+    return measuredItems.count == expectedPaths.count
+        && Set(measuredItems.map(\.path)) == expectedPaths
+        && measuredItems.allSatisfy {
+            $0.size > 0
+                && $0.fileIdentity != nil
+                && !$0.evidence.contains { $0.code == "measurement.unavailable" }
+        }
+        && !run.residuals.diagnostics.contains { $0.reason == .measurementUnavailable }
+}
+
+private func applicationsWorkCountsAreExact(
+    _ run: ApplicationsScanRun,
+    fixture: ApplicationsFixture
+) -> Bool {
+    let executorDiagnostics = run.executor.diagnostics
+    let candidatePaths = Set(run.residuals.candidateFacts.map(\.path))
+    return run.catalog.applications.count == 200
+        && run.residuals.residualsByApplicationKey.count == 200
+        && run.residuals.candidateFacts.count == 5_000
+        && candidatePaths == fixture.expectedResidualPaths
+        && fixture.expectedUnknownPaths.isSubset(of: candidatePaths)
+        && run.fileSystem.totalEnumerationCount == ApplicationAssociationRoot.allCases.count
+        && run.residuals.enumerationMetrics.rootEnumerationCounts.count
+            == ApplicationAssociationRoot.allCases.count
+        && run.residuals.enumerationMetrics.rootEnumerationCounts.values.allSatisfy { $0 == 1 }
+        && run.fileSystem.totalDataReadCount == 250
+        && run.residuals.enumerationMetrics.launchPlistParseCount == 250
+        && executorDiagnostics.totalStartedJobs
+            == run.residuals.enumerationMetrics.plannedTraversalRootCount
+        && executorDiagnostics.totalStartedJobs == 37
+        && executorDiagnostics.activeJobs == 0
+        && executorDiagnostics.pendingJobs == 0
+        && applicationsMeasurementsAreComplete(
+            run,
+            expectedPaths: fixture.expectedMeasuredDirectoryPaths
+        )
+}
+
+private func applicationsSignatureLine(_ kind: String, _ values: [String?]) -> String {
+    ([applicationsSignatureField(kind)] + values.map(applicationsSignatureOptionalField))
+        .joined(separator: "|")
+}
+
+private func applicationsSignatureList(_ values: [String]) -> String {
+    values.map(applicationsSignatureField).joined()
+}
+
+private func applicationsSignatureField(_ value: String) -> String {
+    "s\(value.utf8.count):\(value)"
+}
+
+private func applicationsSignatureOptionalField(_ value: String?) -> String {
+    value.map(applicationsSignatureField) ?? "n"
+}
+
+private func applicationsKeySignature(_ key: ApplicationCatalogKey) -> String {
+    applicationsSignatureLine("key", [key.bundleIdentifier, key.canonicalPath])
+}
+
+private func applicationsIdentitySignature(_ identity: FileIdentity?) -> String? {
+    identity.map {
+        applicationsSignatureLine(
+            "identity",
+            [String($0.device), String($0.inode), $0.kind.rawValue]
+        )
+    }
 }
 
 private func runApplicationsBenchmark() async -> Int32 {
@@ -593,7 +787,6 @@ private func runApplicationsBenchmark() async -> Int32 {
         let first = try await scanApplicationsFixture(fixture)
         let rootEnumerations = first.fileSystem.totalEnumerationCount
         let launchPlistReads = first.fileSystem.totalDataReadCount
-        let candidatePaths = Set(first.residuals.candidateFacts.map(\.path))
         let rootEnumerationsBeforeSwitches = first.fileSystem.totalEnumerationCount
         let plistReadsBeforeSwitches = first.fileSystem.totalDataReadCount
         let ftsBeforeSwitches = first.executor.diagnostics.totalStartedJobs
@@ -644,16 +837,8 @@ private func runApplicationsBenchmark() async -> Int32 {
             || (first.firstApplicationMilliseconds <= 200
                 && first.completeMilliseconds <= 2_000
                 && switchP95 <= 16)
-        let countsPassed = first.catalog.applications.count == 200
-            && first.residuals.residualsByApplicationKey.count == 200
-            && first.residuals.candidateFacts.count == 5_000
-            && candidatePaths == fixture.expectedResidualPaths
-            && fixture.expectedUnknownPaths.isSubset(of: candidatePaths)
-            && rootEnumerations == ApplicationAssociationRoot.allCases.count
-            && first.residuals.enumerationMetrics.rootEnumerationCounts.values.allSatisfy { $0 == 1 }
-            && launchPlistReads == 250
-            && first.ftsEntries == first.residuals.enumerationMetrics.plannedTraversalRootCount
-            && first.ftsEntries == 37
+        let countsPassed = applicationsWorkCountsAreExact(first, fixture: fixture)
+            && applicationsWorkCountsAreExact(second, fixture: fixture)
             && rootEnumerationsAfterSwitches == rootEnumerationsBeforeSwitches
             && plistReadsAfterSwitches == plistReadsBeforeSwitches
             && ftsAfterSwitches == ftsBeforeSwitches
