@@ -236,7 +236,7 @@ final class ResultsViewModel {
                 assessmentStates[item.id] = .notAnalyzed
             }
         }
-        await refreshSearchIndex()
+        await synchronizeSearchDocuments(for: pairs.map(\.item))
     }
 
     /// 用户点击单项“AI 分析”。缓存命中项不重复请求。
@@ -244,14 +244,17 @@ final class ResultsViewModel {
         guard let subject = subject(for: item) else { return }
         let generationAtStart = analysisGeneration
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
-        await refreshSearchIndex()
+        await synchronizeSearchDocument(for: item, analysisGeneration: generationAtStart)
         guard generationAtStart == analysisGeneration else { return }
         let states = await aiService.analyze([subject], forceRefresh: false)
         guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
+            // The post-service generation check is the commit point. Once the
+            // terminal UI state is written, finish its matching index/query
+            // publication even if a later cancel arrives during that sync.
+            await synchronizeSearchDocument(for: item)
         }
-        await refreshSearchIndex()
     }
 
     /// 用户点击“AI 重新检查”：强制联网，失败保留旧结果。
@@ -259,14 +262,14 @@ final class ResultsViewModel {
         guard let subject = subject(for: item) else { return }
         let generationAtStart = analysisGeneration
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
-        await refreshSearchIndex()
+        await synchronizeSearchDocument(for: item, analysisGeneration: generationAtStart)
         guard generationAtStart == analysisGeneration else { return }
         let states = await aiService.analyze([subject], forceRefresh: true)
         guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
+            await synchronizeSearchDocument(for: item)
         }
-        await refreshSearchIndex()
     }
 
     /// 用户点击批量按钮：每次最多分析下一批 10 个未判断项，
@@ -292,7 +295,10 @@ final class ResultsViewModel {
         for (item, _) in pairs {
             assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         }
-        await refreshSearchIndex()
+        await synchronizeSearchDocuments(
+            for: pairs.map(\.item),
+            analysisGeneration: generationAtStart
+        )
         guard generationAtStart == analysisGeneration else { return }
 
         let states = await aiService.analyze(pairs.map(\.subject), forceRefresh: false)
@@ -306,12 +312,16 @@ final class ResultsViewModel {
         }
         isBatchAnalyzing = false
         batchAnalyzingItemIDs.removeAll()
-        await refreshSearchIndex()
+        await synchronizeSearchDocuments(for: pairs.map(\.item))
     }
 
     /// 用户取消批量分析：停止后续批次。
     func cancelAIAnalysis() async {
         analysisGeneration &+= 1
+        let loadingIDs = Set(assessmentStates.compactMap { id, state in
+            if case .loading = state { return id }
+            return nil
+        })
         isBatchAnalyzing = false
         batchAnalyzingItemIDs.removeAll()
         for (id, state) in assessmentStates {
@@ -320,7 +330,9 @@ final class ResultsViewModel {
             }
         }
         await aiService.cancelCurrentAnalysis()
-        await refreshSearchIndex()
+        await synchronizeSearchDocuments(
+            for: allItemsStorage.filter { loadingIDs.contains($0.id) }
+        )
     }
 
     // MARK: - 本地可执行性（仅用于展示，执行时 guard 仍是最终裁决）
@@ -456,6 +468,103 @@ final class ResultsViewModel {
         for waiter in waiters {
             waiter.resume()
         }
+    }
+
+    private enum IncrementalSearchPreparation {
+        case ready
+        case rebuilt
+        case unavailable
+    }
+
+    /// Waits for the shared build without owning or canceling it. If the
+    /// current build failed, retry the existing detached full-build path with
+    /// the latest assessment snapshot instead of building on MainActor.
+    private func prepareSearchIndexForIncrementalUpdate(
+        analysisGeneration expectedGeneration: UInt64?
+    ) async -> IncrementalSearchPreparation {
+        guard isCurrentAnalysisGeneration(expectedGeneration) else { return .unavailable }
+        if isSearchIndexReady { return .ready }
+        if await waitUntilSearchIndexReady() {
+            return isCurrentAnalysisGeneration(expectedGeneration) ? .ready : .unavailable
+        }
+        guard isCurrentAnalysisGeneration(expectedGeneration) else { return .unavailable }
+        let recovery = startSearchIndexBuild()
+        await recovery.value
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else {
+            return .unavailable
+        }
+        return .rebuilt
+    }
+
+    private func synchronizeSearchDocument(
+        for item: CleanableItem,
+        analysisGeneration expectedGeneration: UInt64? = nil
+    ) async {
+        guard case .ready = await prepareSearchIndexForIncrementalUpdate(
+            analysisGeneration: expectedGeneration
+        ) else { return }
+        guard isCurrentAnalysisGeneration(expectedGeneration) else { return }
+        let document = SearchDocumentFactory().makeDocument(
+            item: item,
+            assessmentState: assessmentStates[item.id]
+        )
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
+        await searchIndex.upsert([document])
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
+        let query = scheduleSearchUpdate(debounced: false)
+        await query?.value
+    }
+
+    private func synchronizeSearchDocuments(
+        for items: [CleanableItem],
+        analysisGeneration expectedGeneration: UInt64? = nil
+    ) async {
+        guard !items.isEmpty else { return }
+        guard case .ready = await prepareSearchIndexForIncrementalUpdate(
+            analysisGeneration: expectedGeneration
+        ) else { return }
+        guard isCurrentAnalysisGeneration(expectedGeneration) else { return }
+
+        let assessmentSnapshot = assessmentStates
+        let detached = Task.detached(priority: .utility) { () -> [SearchDocument]? in
+            do {
+                let factory = SearchDocumentFactory()
+                var documents: [SearchDocument] = []
+                documents.reserveCapacity(items.count)
+                for (offset, item) in items.enumerated() {
+                    if offset.isMultiple(of: 256) {
+                        try Task.checkCancellation()
+                    }
+                    documents.append(factory.makeDocument(
+                        item: item,
+                        assessmentState: assessmentSnapshot[item.id]
+                    ))
+                }
+                try Task.checkCancellation()
+                return documents
+            } catch {
+                return nil
+            }
+        }
+        let documents = await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+        guard let documents,
+              !Task.isCancelled,
+              isCurrentAnalysisGeneration(expectedGeneration),
+              isSearchIndexReady
+        else { return }
+
+        await searchIndex.upsert(documents)
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
+        let query = scheduleSearchUpdate(debounced: false)
+        await query?.value
+    }
+
+    private func isCurrentAnalysisGeneration(_ expectedGeneration: UInt64?) -> Bool {
+        expectedGeneration.map { $0 == analysisGeneration } ?? true
     }
 
     @discardableResult

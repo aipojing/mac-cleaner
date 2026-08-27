@@ -88,15 +88,25 @@ private actor ControlledResultSearchDocumentBuilder: ResultSearchDocumentBuildin
 private actor ControlledResultSearchIndexPublisher: ResultSearchIndexServing {
     private let index: ResultSearchIndex
     private let blockedGenerations: Set<UInt64>
+    private let blockedUpsertCalls: Set<Int>
     private var startedGenerations: Set<UInt64> = []
     private var finishedGenerations: Set<UInt64> = []
     private var startedWaiters: [(UInt64, CheckedContinuation<Void, Never>)] = []
     private var finishedWaiters: [(UInt64, CheckedContinuation<Void, Never>)] = []
     private var releaseContinuations: [UInt64: CheckedContinuation<Void, Never>] = [:]
+    private var upsertCallCount = 0
+    private var startedUpsertCalls: Set<Int> = []
+    private var upsertStartedWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var upsertReleaseContinuations: [Int: CheckedContinuation<Void, Never>] = [:]
 
-    init(index: ResultSearchIndex, blockedGenerations: Set<UInt64>) {
+    init(
+        index: ResultSearchIndex = ResultSearchIndex(),
+        blockedGenerations: Set<UInt64> = [],
+        blockedUpsertCalls: Set<Int> = []
+    ) {
         self.index = index
         self.blockedGenerations = blockedGenerations
+        self.blockedUpsertCalls = blockedUpsertCalls
     }
 
     func beginFullBuild(generation: UInt64) async {
@@ -116,7 +126,14 @@ private actor ControlledResultSearchIndexPublisher: ResultSearchIndexServing {
     }
 
     func upsert(_ documents: [SearchDocument]) async {
+        upsertCallCount += 1
+        let call = upsertCallCount
         await index.upsert(documents)
+        startedUpsertCalls.insert(call)
+        resumeUpsertStartedWaiters()
+        if blockedUpsertCalls.contains(call) {
+            await withCheckedContinuation { upsertReleaseContinuations[call] = $0 }
+        }
     }
 
     func searchIDs(_ query: ResultSearchQuery) async -> [String] {
@@ -141,6 +158,15 @@ private actor ControlledResultSearchIndexPublisher: ResultSearchIndexServing {
         releaseContinuations.removeValue(forKey: generation)?.resume()
     }
 
+    func waitUntilUpsertStarted(call: Int) async {
+        guard !startedUpsertCalls.contains(call) else { return }
+        await withCheckedContinuation { upsertStartedWaiters.append((call, $0)) }
+    }
+
+    func releaseUpsert(call: Int) {
+        upsertReleaseContinuations.removeValue(forKey: call)?.resume()
+    }
+
     private func resumeStartedWaiters() {
         var pending: [(UInt64, CheckedContinuation<Void, Never>)] = []
         for waiter in startedWaiters {
@@ -163,6 +189,18 @@ private actor ControlledResultSearchIndexPublisher: ResultSearchIndexServing {
             }
         }
         finishedWaiters = pending
+    }
+
+    private func resumeUpsertStartedWaiters() {
+        var pending: [(Int, CheckedContinuation<Void, Never>)] = []
+        for waiter in upsertStartedWaiters {
+            if startedUpsertCalls.contains(waiter.0) {
+                waiter.1.resume()
+            } else {
+                pending.append(waiter)
+            }
+        }
+        upsertStartedWaiters = pending
     }
 }
 
@@ -359,19 +397,16 @@ struct ResultsSearchResponsivenessTests {
             blockedGenerations: [1]
         )
         let builder = ControlledResultSearchDocumentBuilder()
-        let ai = RecordingAIService()
         let viewModel = makeViewModel(
             builder: builder,
-            aiService: ai,
             searchIndex: publisher
         )
         await publisher.waitUntilPublishStarted(generation: 1)
         let item = try #require(viewModel.allItems.first)
-        let subject = try AIAssessmentSubjectFactory().cleanupSubject(for: item)
         let latest = try AIAssessment.fixture(summary: "latest-published-token")
-        await ai.setState(.cached(latest), for: subject.subjectID)
+        viewModel.assessmentStates[item.id] = .cached(latest)
 
-        await viewModel.loadCachedAssessments()
+        await viewModel.refreshSearchIndex()
         #expect(viewModel.isSearchIndexReady)
         viewModel.searchText = "latest-published-token"
         await viewModel.updateSearchResultsImmediatelyForTesting()
@@ -418,7 +453,7 @@ struct ResultsSearchResponsivenessTests {
         #expect(metrics.documentNormalizationCount == 0)
     }
 
-    @Test("旧 assessment full build 不覆盖更新状态且缓存文本仍可搜索")
+    @Test("进行中的 assessment full build 完成后增量状态仍最终生效")
     func staleAssessmentBuildCannotOverwriteNewerState() async throws {
         let builder = ControlledResultSearchDocumentBuilder(blockedCalls: [2])
         let ai = RecordingAIService()
@@ -428,15 +463,16 @@ struct ResultsSearchResponsivenessTests {
         let subject = try AIAssessmentSubjectFactory().cleanupSubject(for: item)
         let old = try AIAssessment.fixture(summary: "old-assessment-token")
         let new = try AIAssessment.fixture(summary: "new-assessment-token")
-        await ai.setState(.cached(old), for: subject.subjectID)
+        viewModel.assessmentStates[item.id] = .cached(old)
 
-        let oldRefresh = Task { @MainActor in await viewModel.loadCachedAssessments() }
+        let oldRefresh = Task { @MainActor in await viewModel.refreshSearchIndex() }
         await builder.waitUntilStarted(2)
         await ai.setState(.cached(new), for: subject.subjectID)
-        await viewModel.loadCachedAssessments()
+        let newSync = Task { @MainActor in await viewModel.loadCachedAssessments() }
 
         await builder.release(call: 2)
         await oldRefresh.value
+        await newSync.value
         await builder.waitUntilFinished(2)
 
         viewModel.searchText = "new-assessment-token"
@@ -448,14 +484,16 @@ struct ResultsSearchResponsivenessTests {
         #expect(await ai.analysisCallCount == 0)
         let indexMetrics = await viewModel.searchIndexMetricsForTesting()
         #expect(indexMetrics.fullBuildCount == 2)
+        #expect(indexMetrics.batchUpsertCount == 1)
     }
 
-    @Test("single analyze 阻塞在 pre-network refresh 时取消后不请求或回写")
+    @Test("single analyze 阻塞在 pre-network upsert 后取消则不请求或回写")
     func cancelledSingleAnalyzeDoesNotResumeAfterRefresh() async throws {
-        let builder = ControlledResultSearchDocumentBuilder(blockedCalls: [2])
+        let publisher = ControlledResultSearchIndexPublisher(blockedUpsertCalls: [1])
+        let builder = ControlledResultSearchDocumentBuilder()
         let old = try AIAssessment.fixture(summary: "single-old")
         let ai = RecordingAIService(result: try AIAssessment.fixture(summary: "single-new"))
-        let viewModel = makeViewModel(builder: builder, aiService: ai)
+        let viewModel = makeViewModel(builder: builder, aiService: ai, searchIndex: publisher)
         await viewModel.waitForSearchIndexBuildForTesting()
         let item = try #require(viewModel.allItems.first)
         viewModel.assessmentStates[item.id] = .cached(old)
@@ -463,14 +501,11 @@ struct ResultsSearchResponsivenessTests {
         let selection = viewModel.selectedItemIDs
 
         let analysis = Task { @MainActor in await viewModel.analyzeItem(item) }
-        await builder.waitUntilStarted(2)
-        let cancellation = Task { @MainActor in await viewModel.cancelAIAnalysis() }
-        await builder.waitUntilStarted(3)
-        await cancellation.value
+        await publisher.waitUntilUpsertStarted(call: 1)
+        await viewModel.cancelAIAnalysis()
 
-        await builder.release(call: 2)
+        await publisher.releaseUpsert(call: 1)
         await analysis.value
-        await builder.waitUntilFinished(2)
 
         #expect(await ai.analysisCallCount == 0)
         #expect(await ai.cancelCallCount == 1)
@@ -478,37 +513,34 @@ struct ResultsSearchResponsivenessTests {
         #expect(viewModel.selectedItemIDs == selection)
     }
 
-    @Test("cancel 自身搜索 build 被阻塞时 service cancel 已立即送达")
+    @Test("cancel 自身增量同步被阻塞时 service cancel 已立即送达")
     func cancellationReachesServiceBeforeSearchRefreshCompletes() async throws {
-        let builder = ControlledResultSearchDocumentBuilder(blockedCalls: [2, 3])
+        let publisher = ControlledResultSearchIndexPublisher(blockedUpsertCalls: [1])
+        let builder = ControlledResultSearchDocumentBuilder()
         let old = try AIAssessment.fixture(summary: "cancel-stable-token")
         let ai = RecordingAIService(result: try AIAssessment.fixture(summary: "cancel-late-token"))
-        let viewModel = makeViewModel(builder: builder, aiService: ai)
+        let viewModel = makeViewModel(builder: builder, aiService: ai, searchIndex: publisher)
         await viewModel.waitForSearchIndexBuildForTesting()
         let item = try #require(viewModel.allItems.first)
         viewModel.assessmentStates[item.id] = .cached(old)
         viewModel.toggleItem(item)
         let selection = viewModel.selectedItemIDs
 
-        let analysis = Task { @MainActor in await viewModel.analyzeItem(item) }
-        await builder.waitUntilStarted(2)
+        viewModel.assessmentStates[item.id] = .loading(previous: old)
         let cancellation = Task { @MainActor in await viewModel.cancelAIAnalysis() }
-        await builder.waitUntilStarted(3)
+        await publisher.waitUntilUpsertStarted(call: 1)
 
         #expect(await ai.cancelCallCount == 1)
         #expect(viewModel.assessmentStates[item.id] == .cached(old))
         #expect(viewModel.selectedItemIDs == selection)
 
-        await builder.release(call: 3)
+        await publisher.releaseUpsert(call: 1)
         await cancellation.value
         #expect(viewModel.isSearchIndexReady)
         viewModel.searchText = "cancel-stable-token"
         await viewModel.updateSearchResultsImmediatelyForTesting()
         #expect(viewModel.visibleItems.map(\.id) == [item.id])
 
-        await builder.release(call: 2)
-        await analysis.value
-        await builder.waitUntilFinished(2)
         #expect(await ai.analysisCallCount == 0)
         #expect(viewModel.assessmentStates[item.id] == .cached(old))
         #expect(viewModel.selectedItemIDs == selection)
@@ -560,12 +592,13 @@ struct ResultsSearchResponsivenessTests {
         #expect(viewModel.selectedItemIDs == selection)
     }
 
-    @Test("reanalyze 阻塞在 pre-network refresh 时取消后不请求或回写")
+    @Test("reanalyze 阻塞在 pre-network upsert 后取消则不请求或回写")
     func cancelledReanalyzeDoesNotResumeAfterRefresh() async throws {
-        let builder = ControlledResultSearchDocumentBuilder(blockedCalls: [2])
+        let publisher = ControlledResultSearchIndexPublisher(blockedUpsertCalls: [1])
+        let builder = ControlledResultSearchDocumentBuilder()
         let old = try AIAssessment.fixture(summary: "reanalyze-old")
         let ai = RecordingAIService(result: try AIAssessment.fixture(summary: "reanalyze-new"))
-        let viewModel = makeViewModel(builder: builder, aiService: ai)
+        let viewModel = makeViewModel(builder: builder, aiService: ai, searchIndex: publisher)
         await viewModel.waitForSearchIndexBuildForTesting()
         let item = try #require(viewModel.allItems.first)
         viewModel.assessmentStates[item.id] = .cached(old)
@@ -573,14 +606,11 @@ struct ResultsSearchResponsivenessTests {
         let selection = viewModel.selectedItemIDs
 
         let analysis = Task { @MainActor in await viewModel.reanalyzeItem(item) }
-        await builder.waitUntilStarted(2)
-        let cancellation = Task { @MainActor in await viewModel.cancelAIAnalysis() }
-        await builder.waitUntilStarted(3)
-        await cancellation.value
+        await publisher.waitUntilUpsertStarted(call: 1)
+        await viewModel.cancelAIAnalysis()
 
-        await builder.release(call: 2)
+        await publisher.releaseUpsert(call: 1)
         await analysis.value
-        await builder.waitUntilFinished(2)
 
         #expect(await ai.analysisCallCount == 0)
         #expect(await ai.cancelCallCount == 1)
@@ -588,11 +618,12 @@ struct ResultsSearchResponsivenessTests {
         #expect(viewModel.selectedItemIDs == selection)
     }
 
-    @Test("batch analyze 阻塞在 pre-network refresh 时取消后不请求或回写")
+    @Test("batch analyze 阻塞在 pre-network upsert 后取消则不请求或回写")
     func cancelledBatchAnalyzeDoesNotResumeAfterRefresh() async throws {
-        let builder = ControlledResultSearchDocumentBuilder(blockedCalls: [2])
+        let publisher = ControlledResultSearchIndexPublisher(blockedUpsertCalls: [1])
+        let builder = ControlledResultSearchDocumentBuilder()
         let ai = RecordingAIService(result: try AIAssessment.fixture(summary: "batch-new"))
-        let viewModel = makeViewModel(builder: builder, aiService: ai)
+        let viewModel = makeViewModel(builder: builder, aiService: ai, searchIndex: publisher)
         await viewModel.waitForSearchIndexBuildForTesting()
         for item in viewModel.allItems {
             viewModel.assessmentStates[item.id] = .notAnalyzed
@@ -602,14 +633,11 @@ struct ResultsSearchResponsivenessTests {
         let selection = viewModel.selectedItemIDs
 
         let analysis = Task { @MainActor in await viewModel.analyzeMissingItems() }
-        await builder.waitUntilStarted(2)
-        let cancellation = Task { @MainActor in await viewModel.cancelAIAnalysis() }
-        await builder.waitUntilStarted(3)
-        await cancellation.value
+        await publisher.waitUntilUpsertStarted(call: 1)
+        await viewModel.cancelAIAnalysis()
 
-        await builder.release(call: 2)
+        await publisher.releaseUpsert(call: 1)
         await analysis.value
-        await builder.waitUntilFinished(2)
 
         #expect(await ai.analysisCallCount == 0)
         #expect(await ai.cancelCallCount == 1)
