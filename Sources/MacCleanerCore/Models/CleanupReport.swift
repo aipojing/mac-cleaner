@@ -5,9 +5,9 @@ public struct CleanupReport: Sendable {
     public let deletedItems: [CleanedItem]
     public let failedItems: [FailedItem]
     public let dryRun: Bool
-    /// 扫描时预估的可回收大小
+    /// 已通过执行前验证、已预览或成功处理条目的预计大小；失败项不计入。
     public let expectedSize: Int64
-    /// 删除后实际确认释放的大小
+    /// 已验证永久删除后实际确认释放的大小。
     public let actualFreed: Int64
 
     public init(
@@ -15,27 +15,29 @@ public struct CleanupReport: Sendable {
         deletedItems: [CleanedItem] = [],
         failedItems: [FailedItem] = [],
         dryRun: Bool = false,
-        expectedSize: Int64 = 0,
-        actualFreed: Int64 = 0
+        expectedSize: Int64? = nil,
+        actualFreed: Int64? = nil
     ) {
         self.module = module
         self.deletedItems = deletedItems
         self.failedItems = failedItems
         self.dryRun = dryRun
-        self.expectedSize = expectedSize > 0 ? expectedSize : deletedItems.reduce(0) { $0 + $1.expectedSize }
-        self.actualFreed = actualFreed > 0 ? actualFreed : deletedItems.reduce(0) { $0 + $1.actualFreed }
+        self.expectedSize = expectedSize ?? deletedItems.reduce(0) { $0 + $1.expectedSize }
+        self.actualFreed = actualFreed ?? deletedItems.reduce(0) { $0 + $1.actualFreed }
     }
 
+    @available(*, deprecated, message: "Use actualFreed instead")
     public var totalFreed: Int64 {
-        actualFreed > 0 ? actualFreed : deletedItems.reduce(0) { $0 + $1.expectedSize }
+        actualFreed
     }
 
     public var successCount: Int { deletedItems.count }
     public var failureCount: Int { failedItems.count }
 
-    /// 移到废纸篓的大小（未真正释放磁盘空间）
+    /// 已确认移到废纸篓的大小（未真正释放磁盘空间）。
     public var trashedSize: Int64 {
-        deletedItems.filter(\.movedToTrash).reduce(0) { $0 + $1.expectedSize }
+        deletedItems.filter { $0.movedToTrash && $0.verified }
+            .reduce(0) { $0 + $1.expectedSize }
     }
 
     /// 预计与实际的差异（正值=少于预期，负值=多于预期）
@@ -53,7 +55,7 @@ public struct CleanupReport: Sendable {
 
 public struct CleanedItem: Sendable {
     public let path: String
-    /// 扫描时预估大小
+    /// 执行前记录的预计大小。
     public let expectedSize: Int64
     /// 删除后实际释放大小（永久删除才算真正释放）
     public let actualFreed: Int64
@@ -62,15 +64,51 @@ public struct CleanedItem: Sendable {
     /// 是否移到了废纸篓（磁盘空间未真正释放，需清空废纸篓）
     public let movedToTrash: Bool
 
-    public init(path: String, size: Int64) {
-        self.path = path
-        self.expectedSize = size
-        self.actualFreed = size
-        self.verified = false
-        self.movedToTrash = false
+    public static func previewed(path: String, expectedSize: Int64) -> Self {
+        .init(
+            path: path,
+            expectedSize: expectedSize,
+            actualFreed: 0,
+            verified: false,
+            movedToTrash: false
+        )
     }
 
-    public init(path: String, expectedSize: Int64, actualFreed: Int64, verified: Bool, movedToTrash: Bool = false) {
+    public static func permanentlyRemoved(
+        path: String,
+        expectedSize: Int64,
+        verified: Bool
+    ) -> Self {
+        .init(
+            path: path,
+            expectedSize: expectedSize,
+            actualFreed: verified ? expectedSize : 0,
+            verified: verified,
+            movedToTrash: false
+        )
+    }
+
+    public static func movedToTrash(
+        path: String,
+        expectedSize: Int64,
+        verified: Bool
+    ) -> Self {
+        .init(
+            path: path,
+            expectedSize: expectedSize,
+            actualFreed: 0,
+            verified: verified,
+            movedToTrash: true
+        )
+    }
+
+    private init(
+        path: String,
+        expectedSize: Int64,
+        actualFreed: Int64,
+        verified: Bool,
+        movedToTrash: Bool
+    ) {
         self.path = path
         self.expectedSize = expectedSize
         self.actualFreed = actualFreed

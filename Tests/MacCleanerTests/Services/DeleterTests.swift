@@ -106,6 +106,11 @@ struct DeleterTests {
         )
 
         #expect(report.successCount == 1)
+        #expect(report.expectedSize == 1024)
+        #expect(report.actualFreed == 0)
+        #expect(report.totalFreed == 0)
+        #expect(report.deletedItems.first?.verified == false)
+        #expect(report.deletedItems.first?.movedToTrash == false)
         #expect(FileManager.default.fileExists(atPath: path))
     }
 
@@ -126,8 +131,8 @@ struct DeleterTests {
         #expect(report.discrepancy == 0)
     }
 
-    @Test("Report has discrepancy when some items fail")
-    func discrepancyOnPartialFailure() {
+    @Test("Failed items do not enter report expected size")
+    func failedItemsDoNotEnterExpectedSize() {
         let dir = createTempDir()
         defer { cleanupPath(dir) }
         let path = createTempFile(in: dir, size: 1024)
@@ -143,9 +148,9 @@ struct DeleterTests {
             dryRun: false, useTrash: false
         )
 
-        #expect(report.expectedSize == 3072)
+        #expect(report.expectedSize == 1024)
         #expect(report.actualFreed == 1024)
-        #expect(report.discrepancy == 2048)
+        #expect(report.discrepancy == 0)
     }
 
     @Test("Progress callback is called for each item")
@@ -341,12 +346,88 @@ struct CleanupReportTests {
         let report = CleanupReport(
             module: .developerCaches,
             deletedItems: [
-                CleanedItem(path: "/a", expectedSize: 100, actualFreed: 100, verified: true),
-                CleanedItem(path: "/b", expectedSize: 200, actualFreed: 200, verified: true),
+                .permanentlyRemoved(path: "/a", expectedSize: 100, verified: true),
+                .permanentlyRemoved(path: "/b", expectedSize: 200, verified: true),
             ]
         )
         #expect(report.totalFreed == 300)
         #expect(report.expectedSize == 300)
+    }
+
+    @Test("Explicit zero actual freed is preserved")
+    func explicitZeroActualFreedIsPreserved() {
+        let report = CleanupReport(
+            module: .applicationCaches,
+            deletedItems: [.movedToTrash(path: "/a", expectedSize: 100, verified: true)],
+            expectedSize: 100,
+            actualFreed: 0
+        )
+
+        #expect(report.expectedSize == 100)
+        #expect(report.actualFreed == 0)
+        #expect(report.trashedSize == 100)
+        #expect(report.totalFreed == 0)
+    }
+
+    @Test("Preview does not pretend bytes were freed")
+    func previewDoesNotPretendBytesWereFreed() {
+        let item = CleanedItem.previewed(path: "/a", expectedSize: 100)
+
+        #expect(item.expectedSize == 100)
+        #expect(item.actualFreed == 0)
+        #expect(item.movedToTrash == false)
+        #expect(item.verified == false)
+    }
+
+    @Test("Permanent removal counts bytes only when verified")
+    func permanentRemovalRequiresVerification() {
+        let verified = CleanedItem.permanentlyRemoved(
+            path: "/verified", expectedSize: 100, verified: true
+        )
+        let unverified = CleanedItem.permanentlyRemoved(
+            path: "/unverified", expectedSize: 200, verified: false
+        )
+
+        #expect(verified.actualFreed == 100)
+        #expect(verified.movedToTrash == false)
+        #expect(unverified.actualFreed == 0)
+        #expect(unverified.movedToTrash == false)
+    }
+
+    @Test("Moving to trash never counts bytes as actually freed")
+    func movingToTrashNeverCountsActualFreed() {
+        let verified = CleanedItem.movedToTrash(
+            path: "/verified", expectedSize: 100, verified: true
+        )
+        let unverified = CleanedItem.movedToTrash(
+            path: "/unverified", expectedSize: 200, verified: false
+        )
+        let report = CleanupReport(module: .applicationCaches, deletedItems: [verified, unverified])
+
+        #expect(verified.actualFreed == 0)
+        #expect(verified.movedToTrash)
+        #expect(unverified.actualFreed == 0)
+        #expect(report.trashedSize == 100)
+    }
+
+    @Test("Nil overrides derive expected and actual from successful items")
+    func nilOverridesDeriveFromItems() {
+        let report = CleanupReport(
+            module: .applicationCaches,
+            deletedItems: [
+                .previewed(path: "/preview", expectedSize: 100),
+                .permanentlyRemoved(path: "/removed", expectedSize: 200, verified: true),
+                .movedToTrash(path: "/trash", expectedSize: 300, verified: true),
+            ],
+            failedItems: [
+                FailedItem(path: "/failed", error: "failed", reason: .unknown, expectedSize: 400),
+            ]
+        )
+
+        #expect(report.expectedSize == 600)
+        #expect(report.actualFreed == 200)
+        #expect(report.trashedSize == 300)
+        #expect(report.discrepancy == 100)
     }
 
     @Test("hasPermissionFailures detects permission errors")

@@ -96,6 +96,8 @@ struct ModuleSemanticTests {
         let report = try await module.clean(items: [item], dryRun: false)
 
         #expect(report.failureCount == 1)
+        #expect(report.expectedSize == 0)
+        #expect(report.actualFreed == 0)
         #expect(report.failedItems.first?.reason == .permissionDenied)
         #expect(report.failedItems.first?.expectedSize == 100)
     }
@@ -272,6 +274,7 @@ struct ModuleSemanticTests {
                 )
             }
             #expect(report.successCount >= 0)
+            #expect(report.actualFreed == 0)
         }
     }
 

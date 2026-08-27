@@ -49,7 +49,7 @@ public struct Deleter: Sendable {
             }
 
             if dryRun {
-                deleted.append(CleanedItem(path: item.path, size: item.size))
+                deleted.append(.previewed(path: item.path, expectedSize: item.size))
                 continue
             }
 
@@ -77,15 +77,19 @@ public struct Deleter: Sendable {
 
                 // 删除后验证：确认目标已不存在
                 let verified = !fm.fileExists(atPath: executionPath)
-                // 移到废纸篓的文件还占用磁盘空间，直到用户清空废纸篓
-                let freed = useTrash ? Int64(0) : (verified ? item.size : 0)
-                deleted.append(CleanedItem(
-                    path: item.path,
-                    expectedSize: item.size,
-                    actualFreed: freed,
-                    verified: verified,
-                    movedToTrash: useTrash
-                ))
+                if useTrash {
+                    deleted.append(.movedToTrash(
+                        path: item.path,
+                        expectedSize: item.size,
+                        verified: verified
+                    ))
+                } else {
+                    deleted.append(.permanentlyRemoved(
+                        path: item.path,
+                        expectedSize: item.size,
+                        verified: verified
+                    ))
+                }
             } catch {
                 let reason = classifyDeletionError(error)
                 failed.append(FailedItem(
@@ -97,16 +101,11 @@ public struct Deleter: Sendable {
             }
         }
 
-        let expectedSize = items.reduce(Int64(0)) { $0 + $1.size }
-        let actualFreed = deleted.reduce(Int64(0)) { $0 + $1.actualFreed }
-
         return CleanupReport(
             module: module,
             deletedItems: deleted,
             failedItems: failed,
-            dryRun: dryRun,
-            expectedSize: expectedSize,
-            actualFreed: actualFreed
+            dryRun: dryRun
         )
     }
 

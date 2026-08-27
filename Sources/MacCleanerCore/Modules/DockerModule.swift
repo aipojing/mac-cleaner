@@ -145,8 +145,6 @@ public struct DockerModule: CleanerModule {
 
         var allDeleted: [CleanedItem] = []
         var allFailed: [FailedItem] = []
-        var expectedTotal: Int64 = 0
-        var actualTotal: Int64 = 0
 
         // 常规文件删除
         if !regularItems.isEmpty {
@@ -156,16 +154,12 @@ public struct DockerModule: CleanerModule {
             )
             allDeleted.append(contentsOf: report.deletedItems)
             allFailed.append(contentsOf: report.failedItems)
-            expectedTotal += report.expectedSize
-            actualTotal += report.actualFreed
         }
 
         // 虚拟磁盘通过提示用户在 Docker Desktop 中处理
         for item in diskImages {
-            expectedTotal += item.size
             if dryRun {
-                allDeleted.append(CleanedItem(path: item.path, size: item.size))
-                actualTotal += item.size
+                allDeleted.append(.previewed(path: item.path, expectedSize: item.size))
             } else {
                 allFailed.append(FailedItem(
                     path: item.path,
@@ -180,9 +174,7 @@ public struct DockerModule: CleanerModule {
             module: .docker,
             deletedItems: allDeleted,
             failedItems: allFailed,
-            dryRun: dryRun,
-            expectedSize: expectedTotal,
-            actualFreed: actualTotal
+            dryRun: dryRun
         )
     }
 }

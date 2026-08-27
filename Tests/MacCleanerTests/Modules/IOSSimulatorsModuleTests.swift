@@ -1,4 +1,5 @@
 import Testing
+import Foundation
 @testable import MacCleanerCore
 
 @Suite("IOSSimulatorsModule Tests")
@@ -125,7 +126,9 @@ struct IOSSimulatorsModuleTests {
         let deviceItems = scanResult.items.filter { ($0.subcategory ?? "").hasPrefix("devices:") }
         let report = try await module.clean(items: deviceItems, dryRun: true)
 
-        #expect(report.totalFreed > 0)
+        #expect(report.expectedSize == 200_000_000)
+        #expect(report.actualFreed == 0)
+        #expect(report.totalFreed == 0)
     }
 
     @Test("Semantic version: 18.10 > 18.9")
@@ -185,6 +188,46 @@ struct IOSSimulatorsModuleTests {
         // 确认调用了 simctl runtime delete
         let commands = mock.executedCommands.map { ([$0.command] + $0.arguments).joined(separator: " ") }
         #expect(commands.contains("xcrun simctl runtime delete com.apple.CoreSimulator.SimRuntime.iOS-17-5"))
+    }
+
+    @Test("Successful simctl command without deletion verification frees no bytes")
+    func successfulCommandRequiresDeletionVerification() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("simulator-verification-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let item = CleanableItem(
+            path: root.path,
+            displayName: "Runtime",
+            size: 4_096,
+            category: .iosSimulators,
+            subcategory: "runtime:verification-test"
+        )
+        let mock = MockShellExecutor()
+        mock.setResponse(for: "xcrun simctl runtime delete verification-test")
+
+        let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
+
+        #expect(FileManager.default.fileExists(atPath: root.path))
+        #expect(report.actualFreed == 0)
+    }
+
+    @Test("Non-file-backed runtime identifiers cannot verify deletion")
+    func nonFileBackedRuntimeCannotVerifyDeletion() async throws {
+        let item = CleanableItem(
+            path: "com.apple.CoreSimulator.SimRuntime.iOS-verification",
+            displayName: "Runtime",
+            size: 8_192,
+            category: .iosSimulators,
+            subcategory: "runtime:non-file-backed"
+        )
+        let mock = MockShellExecutor()
+        mock.setResponse(for: "xcrun simctl runtime delete non-file-backed")
+
+        let report = try await IOSSimulatorsModule(shell: mock).clean(items: [item], dryRun: false)
+
+        #expect(report.actualFreed == 0)
     }
 
     @Test("Module is available when xcrun exists")

@@ -175,7 +175,6 @@ public struct IOSSimulatorsModule: CleanerModule {
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
         var deleted: [CleanedItem] = []
         var failed: [FailedItem] = []
-        var expectedTotal: Int64 = 0
 
         // 先删设备，再删 runtime（runtime 依赖设备先清除）
         let deviceItems = items.filter { ($0.subcategory ?? "").hasPrefix("devices:") }
@@ -183,7 +182,6 @@ public struct IOSSimulatorsModule: CleanerModule {
 
         // 删设备实例
         for item in deviceItems {
-            expectedTotal += item.size
             let udidStr = (item.subcategory ?? "").replacingOccurrences(of: "devices:", with: "")
             let udids = udidStr.split(separator: ",").map(String.init)
             let count = Int64(udids.count)
@@ -196,24 +194,28 @@ public struct IOSSimulatorsModule: CleanerModule {
                 let sizePerDevice = udidIndex < Int(remainder) ? baseSize + 1 : baseSize
                 udidIndex += 1
                 if dryRun {
-                    deleted.append(CleanedItem(path: "device:\(udid)", size: sizePerDevice))
+                    deleted.append(.previewed(
+                        path: "device:\(udid)",
+                        expectedSize: sizePerDevice
+                    ))
                     continue
                 }
                 let result = try await shell.run("xcrun", arguments: ["simctl", "delete", udid])
-                if result.isSuccess {
-                    // 验证：检查设备 data 目录是否已被清除
-                    deleted.append(CleanedItem(
+                let verified = result.isSuccess
+                    && item.path.hasPrefix("/")
+                    && !identityProvider.exists(at: item.path)
+                if verified {
+                    deleted.append(.permanentlyRemoved(
                         path: "device:\(udid)",
                         expectedSize: sizePerDevice,
-                        actualFreed: sizePerDevice,
                         verified: true
                     ))
                 } else {
-                    let reason: FailureReason = result.stderr.contains("permission")
+                    let reason: FailureReason = result.stderr.localizedCaseInsensitiveContains("permission")
                         ? .permissionDenied : .unknown
                     failed.append(FailedItem(
                         path: "device:\(udid)",
-                        error: result.stderr,
+                        error: result.isSuccess ? "命令返回成功，但无法确认目标已删除" : result.stderr,
                         reason: reason,
                         expectedSize: sizePerDevice
                     ))
@@ -223,40 +225,41 @@ public struct IOSSimulatorsModule: CleanerModule {
 
         // 删 runtime 镜像
         for item in runtimeItems {
-            expectedTotal += item.size
             let identifier = (item.subcategory ?? "").replacingOccurrences(of: "runtime:", with: "")
             if dryRun {
-                deleted.append(CleanedItem(path: "runtime:\(identifier)", size: item.size))
+                deleted.append(.previewed(
+                    path: "runtime:\(identifier)",
+                    expectedSize: item.size
+                ))
                 continue
             }
             let result = try await shell.run("xcrun", arguments: ["simctl", "runtime", "delete", identifier])
-            if result.isSuccess {
-                deleted.append(CleanedItem(
+            let verified = result.isSuccess
+                && item.path.hasPrefix("/")
+                && !identityProvider.exists(at: item.path)
+            if verified {
+                deleted.append(.permanentlyRemoved(
                     path: "runtime:\(identifier)",
                     expectedSize: item.size,
-                    actualFreed: item.size,
                     verified: true
                 ))
             } else {
-                let reason: FailureReason = result.stderr.contains("permission")
+                let reason: FailureReason = result.stderr.localizedCaseInsensitiveContains("permission")
                     ? .permissionDenied : .unknown
                 failed.append(FailedItem(
                     path: "runtime:\(identifier)",
-                    error: result.stderr,
+                    error: result.isSuccess ? "命令返回成功，但无法确认目标已删除" : result.stderr,
                     reason: reason,
                     expectedSize: item.size
                 ))
             }
         }
 
-        let actualFreed = deleted.reduce(Int64(0)) { $0 + $1.actualFreed }
         return CleanupReport(
             module: .iosSimulators,
             deletedItems: deleted,
             failedItems: failed,
-            dryRun: dryRun,
-            expectedSize: expectedTotal,
-            actualFreed: actualFreed
+            dryRun: dryRun
         )
     }
 
