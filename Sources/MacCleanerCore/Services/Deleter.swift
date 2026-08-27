@@ -175,7 +175,7 @@ public struct Deleter: Sendable {
         switch error {
         case .targetMissing:
             return .notFound
-        case .outsideAllowedRoots, .protectedRoot, .protectedSubtree, .symbolicLink:
+        case .invalidFinalComponent, .outsideAllowedRoots, .protectedRoot, .protectedSubtree, .symbolicLink:
             return .unsafeTarget
         case .identityChanged:
             return .identityChanged
@@ -186,6 +186,8 @@ public struct Deleter: Sendable {
 
     private static func describe(_ error: DeletionGuardError) -> String {
         switch error {
+        case .invalidFinalComponent:
+            return "目标路径的最终组件不安全"
         case .targetMissing:
             return "目标不存在或无法访问"
         case .outsideAllowedRoots:

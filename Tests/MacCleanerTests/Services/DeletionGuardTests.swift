@@ -151,8 +151,9 @@ struct DeletionGuardTests {
     @Test("validatedTarget 返回解析符号链接父目录后的规范化路径")
     func validatedTargetReturnsCanonicalPath() throws {
         let fm = FileManager.default
-        let base = (NSTemporaryDirectory() as NSString)
+        let base = fm.temporaryDirectory
             .appendingPathComponent("guard-canonical-\(UUID().uuidString)")
+            .path
         let real = (base as NSString).appendingPathComponent("real")
         try fm.createDirectory(atPath: real, withIntermediateDirectories: true)
         defer { try? fm.removeItem(atPath: base) }
@@ -175,8 +176,48 @@ struct DeletionGuardTests {
             expectedIdentity: identity
         )
         #expect(target.identity == identity)
-        // canonicalPath 必须指向解析符号链接后的真实位置
-        #expect(target.canonicalPath == provider.resolvedPath(file))
+        let canonicalParent = provider.resolvedPath(real)
+        #expect(target.canonicalParentPath == canonicalParent)
+        #expect(target.finalComponent == "cache.bin")
+        // canonicalPath 只能由解析后的父目录与未跟随的最终组件构造。
+        #expect(target.canonicalPath == (canonicalParent as NSString).appendingPathComponent("cache.bin"))
         #expect(!target.canonicalPath.contains("/alias/"))
+    }
+
+    @Test("validatedTarget 拒绝不适合 descriptor 操作的最终语法组件", arguments: [
+        "",
+        "/",
+        "/tmp/mac-cleaner-tests/",
+        "/tmp/mac-cleaner-tests/./",
+        "/tmp/mac-cleaner-tests/../",
+        "/tmp/mac-cleaner-tests/.",
+        "/tmp/mac-cleaner-tests/..",
+        "/tmp/mac-cleaner-tests/bad\0name",
+    ])
+    func rejectsInvalidFinalComponent(path: String) throws {
+        let identity = FileIdentity(device: 1, inode: 10, kind: .regularFile)
+        let guardrail = makeGuard(
+            allowedRoots: ["/tmp/mac-cleaner-tests"],
+            identity: identity
+        )
+
+        #expect(throws: DeletionGuardError.invalidFinalComponent) {
+            try guardrail.validatedTarget(path: path, expectedIdentity: identity)
+        }
+    }
+
+    @Test("删除内容指纹可构造并按值比较")
+    func deletionContentFingerprintIsValueType() {
+        let fingerprint = DeletionContentFingerprint(
+            modificationNanoseconds: 123,
+            logicalSize: 456
+        )
+
+        #expect(fingerprint == DeletionContentFingerprint(
+            modificationNanoseconds: 123,
+            logicalSize: 456
+        ))
+        #expect(fingerprint.modificationNanoseconds == 123)
+        #expect(fingerprint.logicalSize == 456)
     }
 }
