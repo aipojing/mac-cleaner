@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 
 public struct IOSSimulatorsModule: CleanerModule {
     public let identifier = ModuleIdentifier.iosSimulators
@@ -171,10 +172,9 @@ public struct IOSSimulatorsModule: CleanerModule {
             else { continue }
 
             let sizeBytes: Int64
-            if let s = rt["sizeBytes"] as? Int64 {
-                sizeBytes = s
-            } else if let s = rt["sizeBytes"] as? Int {
-                sizeBytes = Int64(s)
+            if let rawSize = rt["sizeBytes"] {
+                guard let size = Self.int64Value(rawSize) else { continue }
+                sizeBytes = size
             } else {
                 // 从 runtimeBundlePath 或 cryptexDiskImage 计算
                 if let bundlePath = rt["runtimeBundlePath"] as? String {
@@ -240,6 +240,7 @@ public struct IOSSimulatorsModule: CleanerModule {
     private struct RuntimeTarget {
         let identifier: String
         let expectedSize: Int64
+        let sourcePath: String
     }
 
     private struct DeleteAttempt {
@@ -295,8 +296,8 @@ public struct IOSSimulatorsModule: CleanerModule {
         guard !targets.isEmpty else { return result }
         guard let before = await listedDeviceUDIDs() else {
             for group in validGroups {
-                result.failed.append(Self.verificationFailure(
-                    path: group.path,
+                result.failed.append(contentsOf: Self.deviceVerificationFailures(
+                    group: group,
                     message: "无法解析删除前的模拟器设备状态"
                 ))
             }
@@ -318,8 +319,8 @@ public struct IOSSimulatorsModule: CleanerModule {
 
         guard let after = await listedDeviceUDIDs() else {
             for group in validGroups {
-                result.failed.append(Self.verificationFailure(
-                    path: group.path,
+                result.failed.append(contentsOf: Self.deviceVerificationFailures(
+                    group: group,
                     message: "无法解析删除后的模拟器设备状态"
                 ))
             }
@@ -376,8 +377,7 @@ public struct IOSSimulatorsModule: CleanerModule {
 
     private func cleanRuntimes(items: [CleanableItem], dryRun: Bool) async -> CleanupBatchResult {
         var result = CleanupBatchResult()
-        var targets: [RuntimeTarget] = []
-        var seen: Set<String> = []
+        var parsedTargets: [RuntimeTarget] = []
 
         for item in items {
             let prefix = "runtime:"
@@ -389,11 +389,30 @@ public struct IOSSimulatorsModule: CleanerModule {
                 continue
             }
             let identifier = String(subcategory.dropFirst(prefix.count))
-            guard Self.isValidPayloadIdentifier(identifier), seen.insert(identifier).inserted else {
+            guard Self.isValidPayloadIdentifier(identifier) else {
                 result.failed.append(Self.invalidPayloadFailure(path: item.path))
                 continue
             }
-            targets.append(RuntimeTarget(identifier: identifier, expectedSize: item.size))
+            parsedTargets.append(RuntimeTarget(
+                identifier: identifier,
+                expectedSize: item.size,
+                sourcePath: item.path
+            ))
+        }
+
+        let occurrences = Dictionary(grouping: parsedTargets, by: \.identifier)
+        let duplicateTargets = parsedTargets
+            .filter { occurrences[$0.identifier, default: []].count > 1 }
+            .sorted {
+                if $0.identifier != $1.identifier { return $0.identifier < $1.identifier }
+                if $0.expectedSize != $1.expectedSize { return $0.expectedSize < $1.expectedSize }
+                return $0.sourcePath < $1.sourcePath
+            }
+        result.failed.append(contentsOf: duplicateTargets.map {
+            Self.invalidPayloadFailure(path: $0.sourcePath, expectedSize: $0.expectedSize)
+        })
+        let targets = parsedTargets.filter {
+            occurrences[$0.identifier, default: []].count == 1
         }
 
         if dryRun {
@@ -407,7 +426,8 @@ public struct IOSSimulatorsModule: CleanerModule {
             result.failed.append(contentsOf: targets.map {
                 Self.verificationFailure(
                     path: "runtime:\($0.identifier)",
-                    message: "无法解析删除前的模拟器运行时状态"
+                    message: "无法解析删除前的模拟器运行时状态",
+                    expectedSize: $0.expectedSize
                 )
             })
             return result
@@ -430,7 +450,8 @@ public struct IOSSimulatorsModule: CleanerModule {
             result.failed.append(contentsOf: targets.map {
                 Self.verificationFailure(
                     path: "runtime:\($0.identifier)",
-                    message: "无法解析删除后的模拟器运行时状态"
+                    message: "无法解析删除后的模拟器运行时状态",
+                    expectedSize: $0.expectedSize
                 )
             })
             return result
@@ -583,21 +604,55 @@ public struct IOSSimulatorsModule: CleanerModule {
     }
 
     private static func int64Value(_ value: Any) -> Int64? {
+        if let number = value as? NSNumber,
+           CFGetTypeID(number) == CFBooleanGetTypeID() {
+            return nil
+        }
         if let value = value as? Int64 { return value }
         if let value = value as? Int { return Int64(value) }
         return nil
     }
 
-    private static func invalidPayloadFailure(path: String) -> FailedItem {
+    private static func invalidPayloadFailure(path: String, expectedSize: Int64 = 0) -> FailedItem {
         FailedItem(
             path: path,
             error: "无效或不一致的模拟器清理负载",
-            reason: .unsafeTarget
+            reason: .unsafeTarget,
+            expectedSize: expectedSize
         )
     }
 
-    private static func verificationFailure(path: String, message: String) -> FailedItem {
-        FailedItem(path: path, error: message, reason: .unknown)
+    private static func deviceVerificationFailures(
+        group: DeviceGroup,
+        message: String
+    ) -> [FailedItem] {
+        if group.hasExactSizes {
+            return group.targets.map {
+                verificationFailure(
+                    path: "device:\($0.udid)",
+                    message: message,
+                    expectedSize: $0.expectedSize ?? 0
+                )
+            }
+        }
+        return [verificationFailure(
+            path: group.path,
+            message: message,
+            expectedSize: group.totalExpectedSize
+        )]
+    }
+
+    private static func verificationFailure(
+        path: String,
+        message: String,
+        expectedSize: Int64 = 0
+    ) -> FailedItem {
+        FailedItem(
+            path: path,
+            error: message,
+            reason: .unknown,
+            expectedSize: expectedSize
+        )
     }
 
     private func parseVersionString(from runtime: String) -> String {

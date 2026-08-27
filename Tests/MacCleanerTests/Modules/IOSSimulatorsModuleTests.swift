@@ -545,6 +545,158 @@ struct IOSSimulatorsModuleTests {
         }
     }
 
+    @Test("Invalid pre snapshots preserve failure-detail sizes and granularity")
+    func invalidPreSnapshotsPreserveFailureDetails() async throws {
+        let mock = MockShellExecutor()
+        mock.setResponse(for: "xcrun simctl list devices -j", stdout: "not-json")
+        mock.setResponse(for: "xcrun simctl list runtimes -j", stdout: "not-json")
+        let items = snapshotFailureItems()
+
+        let report = try await IOSSimulatorsModule(shell: mock).clean(items: items, dryRun: false)
+
+        #expect(report.successCount == 0)
+        #expect(report.failureCount == 5)
+        #expect(report.expectedSize == 0)
+        #expect(report.actualFreed == 0)
+        assertSnapshotFailureDetails(report.failedItems)
+        #expect(!mock.executedCommands.contains { $0.arguments.contains("delete") })
+    }
+
+    @Test("Invalid post snapshots preserve failure-detail sizes and granularity")
+    func invalidPostSnapshotsPreserveFailureDetails() async throws {
+        let mock = MockShellExecutor()
+        mock.setResponses(for: "xcrun simctl list devices -j", [
+            ShellOutput(stdout: deviceListJSON(["AAA", "BBB", "LEGACY-A", "LEGACY-B"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: "not-json", stderr: "", exitCode: 0),
+        ])
+        mock.setResponses(for: "xcrun simctl list runtimes -j", [
+            ShellOutput(stdout: runtimeListJSON(["runtime-a", "runtime-b"]), stderr: "", exitCode: 0),
+            ShellOutput(stdout: "not-json", stderr: "", exitCode: 0),
+        ])
+        for udid in ["AAA", "BBB", "LEGACY-A", "LEGACY-B"] {
+            mock.setResponse(for: "xcrun simctl delete \(udid)")
+        }
+        for identifier in ["runtime-a", "runtime-b"] {
+            mock.setResponse(for: "xcrun simctl runtime delete \(identifier)")
+        }
+
+        let report = try await IOSSimulatorsModule(shell: mock)
+            .clean(items: snapshotFailureItems(), dryRun: false)
+
+        #expect(report.successCount == 0)
+        #expect(report.failureCount == 5)
+        #expect(report.expectedSize == 0)
+        #expect(report.actualFreed == 0)
+        assertSnapshotFailureDetails(report.failedItems)
+    }
+
+    @Test("Boolean device dataPathSize is not published as a byte fact")
+    func booleanDeviceSizeIsRejected() async throws {
+        for value in ["true", "false"] {
+            let mock = MockShellExecutor()
+            mock.setResponse(for: "xcrun simctl list devices -j", stdout: """
+            {"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-18-0":[
+              {"udid":"BOOL-DEVICE","dataPathSize":\(value)}
+            ]}}
+            """)
+            registerEmptyRuntimeResponses(mock)
+
+            let result = try await IOSSimulatorsModule(shell: mock).scan(context: ScanContext())
+
+            #expect(result.items.isEmpty, "Boolean value: \(value)")
+        }
+    }
+
+    @Test("Boolean runtime sizeBytes is not published as a byte fact")
+    func booleanRuntimeSizeIsRejected() async throws {
+        for value in ["true", "false"] {
+            let mock = MockShellExecutor()
+            mock.setResponse(for: "xcrun simctl list devices -j", stdout: "{\"devices\":{}}")
+            mock.setResponse(for: "xcrun simctl runtime list -j", stdout: """
+            [{"identifier":"BOOL-RUNTIME","version":"18.0","sizeBytes":\(value)}]
+            """)
+            mock.setResponse(for: "xcrun simctl list runtimes -j", stdout: "{\"runtimes\":[]}")
+
+            let result = try await IOSSimulatorsModule(shell: mock).scan(context: ScanContext())
+
+            #expect(result.items.isEmpty, "Boolean value: \(value)")
+        }
+    }
+
+    @Test("Duplicate runtime selections are all rejected independent of input order")
+    func duplicateRuntimesAreRejectedDeterministically() async throws {
+        for sizes in [[Int64(100), 200], [Int64(200), 100]] {
+            let mock = MockShellExecutor()
+            mock.setResponses(for: "xcrun simctl list runtimes -j", [
+                ShellOutput(stdout: runtimeListJSON(["duplicate"]), stderr: "", exitCode: 0),
+                ShellOutput(stdout: runtimeListJSON([]), stderr: "", exitCode: 0),
+            ])
+            mock.setResponse(for: "xcrun simctl runtime delete duplicate")
+            let items = sizes.map { size in
+                CleanableItem(
+                    path: "runtime-\(size)",
+                    displayName: "Duplicate",
+                    size: size,
+                    category: .iosSimulators,
+                    subcategory: "runtime:duplicate"
+                )
+            }
+
+            let report = try await IOSSimulatorsModule(shell: mock).clean(items: items, dryRun: false)
+
+            #expect(report.successCount == 0)
+            #expect(report.failureCount == 2)
+            #expect(report.expectedSize == 0)
+            #expect(report.actualFreed == 0)
+            #expect(report.failedItems.map(\.expectedSize) == [100, 200])
+            #expect(mock.executedCommands.isEmpty)
+        }
+    }
+
+    private func snapshotFailureItems() -> [CleanableItem] {
+        [
+            CleanableItem(
+                path: "v2-group",
+                displayName: "V2",
+                size: 300,
+                category: .iosSimulators,
+                subcategory: "devices:v2:AAA=100,BBB=200"
+            ),
+            CleanableItem(
+                path: "legacy-group",
+                displayName: "Legacy",
+                size: 300,
+                category: .iosSimulators,
+                subcategory: "devices:LEGACY-A,LEGACY-B"
+            ),
+            CleanableItem(
+                path: "runtime-a",
+                displayName: "Runtime A",
+                size: 400,
+                category: .iosSimulators,
+                subcategory: "runtime:runtime-a"
+            ),
+            CleanableItem(
+                path: "runtime-b",
+                displayName: "Runtime B",
+                size: 500,
+                category: .iosSimulators,
+                subcategory: "runtime:runtime-b"
+            ),
+        ]
+    }
+
+    private func assertSnapshotFailureDetails(_ failures: [FailedItem]) {
+        let details = Dictionary(uniqueKeysWithValues: failures.map { ($0.path, $0.expectedSize) })
+        #expect(details == [
+            "device:AAA": 100,
+            "device:BBB": 200,
+            "legacy-group": 300,
+            "runtime:runtime-a": 400,
+            "runtime:runtime-b": 500,
+        ])
+    }
+
     @Test("Non-file-backed runtime identifiers cannot verify deletion")
     func nonFileBackedRuntimeCannotVerifyDeletion() async throws {
         let item = CleanableItem(
