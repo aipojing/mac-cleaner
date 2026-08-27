@@ -1,0 +1,215 @@
+import Foundation
+import Testing
+@testable import MacCleanerCore
+
+@Suite("Result search index")
+struct ResultSearchIndexTests {
+    @Test("replaceAll 首次 ID 定位、末次文档生效且只计一次 full build")
+    func replaceAllDeduplicatesWithStablePositionAndLastContent() async {
+        let index = ResultSearchIndex()
+
+        await index.replaceAll([
+            .fixture(id: "a", basename: "first-a"),
+            .fixture(id: "b", basename: "only-b"),
+            .fixture(id: "a", basename: "last-a"),
+        ])
+
+        let allIDs = await index.allIDs
+        let lastMatches = await index.searchIDs(.init(text: "last-a"))
+        let firstMatches = await index.searchIDs(.init(text: "first-a"))
+        let metrics = await index.metrics
+        #expect(allIDs == ["a", "b"])
+        #expect(lastMatches == ["a"])
+        #expect(firstMatches.isEmpty)
+        #expect(metrics.fullBuildCount == 1)
+        #expect(metrics.batchUpsertCount == 0)
+        #expect(metrics.documentNormalizationCount == 3)
+        #expect(metrics.queryCount == 2)
+    }
+
+    @Test("batch upsert 原位更新、首见顺序追加且末次内容生效")
+    func batchUpsertPreservesStableOrder() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll([
+            .fixture(id: "a"),
+            .fixture(id: "b", basename: "old-b"),
+            .fixture(id: "c"),
+        ])
+
+        await index.upsert([
+            .fixture(id: "b", basename: "intermediate-b"),
+            .fixture(id: "d", basename: "first-d"),
+            .fixture(id: "e"),
+            .fixture(id: "d", basename: "last-d"),
+            .fixture(id: "b", basename: "last-b"),
+        ])
+
+        let allIDs = await index.allIDs
+        let bMatches = await index.searchIDs(.init(text: "last-b"))
+        let dMatches = await index.searchIDs(.init(text: "last-d"))
+        let staleMatches = await index.searchIDs(.init(text: "intermediate-b"))
+        let metrics = await index.metrics
+        #expect(allIDs == ["a", "b", "c", "d", "e"])
+        #expect(bMatches == ["b"])
+        #expect(dMatches == ["d"])
+        #expect(staleMatches.isEmpty)
+        #expect(metrics.fullBuildCount == 1)
+        #expect(metrics.batchUpsertCount == 1)
+        #expect(metrics.documentNormalizationCount == 8)
+    }
+
+    @Test("空 upsert 是不重建、不计 batch、也不计文档的 no-op")
+    func emptyUpsertIsNoOp() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll([.fixture(id: "a")])
+        let before = await index.metrics
+
+        await index.upsert([])
+
+        let after = await index.metrics
+        let allIDs = await index.allIDs
+        #expect(after == before)
+        #expect(allIDs == ["a"])
+    }
+
+    @Test("remove 不重排 survivor，未知或空 ID 是 no-op")
+    func removePreservesSurvivorOrderAndNoOpSemantics() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll((0..<5).map { .fixture(id: "doc\($0)") })
+
+        await index.remove(ids: ["doc1", "missing", "doc3"])
+        let survivors = await index.allIDs
+        let afterChange = await index.metrics
+        await index.remove(ids: ["missing"])
+        await index.remove(ids: [])
+        let afterNoOps = await index.metrics
+
+        #expect(survivors == ["doc0", "doc2", "doc4"])
+        #expect(afterNoOps == afterChange)
+    }
+
+    @Test("查询只复用 engine snapshot 并如实累计 query count")
+    func queriesDoNotRebuildDocuments() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll((0..<1_000).map {
+            .fixture(id: "doc\($0)", basename: "cache-\($0)", tags: ["构建", "npm", "docker"])
+        })
+        let before = await index.metrics
+
+        for query in ["cache", "npm", "构建", "docker"] {
+            _ = await index.searchIDs(.init(text: query))
+        }
+
+        let after = await index.metrics
+        #expect(after.fullBuildCount == before.fullBuildCount)
+        #expect(after.batchUpsertCount == before.batchUpsertCount)
+        #expect(after.documentNormalizationCount == before.documentNormalizationCount)
+        #expect(after.queryCount == before.queryCount + 4)
+    }
+
+    @Test("并发 query、upsert、remove 返回 actor 隔离的无重复 snapshot")
+    func concurrentOperationsReturnDuplicateFreeSnapshots() async {
+        let index = ResultSearchIndex()
+        await index.replaceAll((0..<100).map {
+            .fixture(id: "base-\($0)", basename: "cache-\($0)")
+        })
+
+        let querySnapshots = await withTaskGroup(of: [String]?.self, returning: [[String]].self) { group in
+            for operation in 0..<180 {
+                group.addTask {
+                    switch operation % 3 {
+                    case 0:
+                        return await index.searchIDs(.init(text: "cache"))
+                    case 1:
+                        let id = "new-\(operation % 17)"
+                        await index.upsert([
+                            .fixture(id: id, basename: "cache-first-\(operation)"),
+                            .fixture(id: id, basename: "cache-last-\(operation)"),
+                        ])
+                        return nil
+                    default:
+                        await index.remove(ids: ["base-\(operation % 100)", "absent-\(operation)"])
+                        return nil
+                    }
+                }
+            }
+
+            var snapshots: [[String]] = []
+            for await snapshot in group {
+                if let snapshot { snapshots.append(snapshot) }
+            }
+            return snapshots
+        }
+
+        #expect(querySnapshots.count == 60)
+        for snapshot in querySnapshots {
+            #expect(Set(snapshot).count == snapshot.count)
+        }
+        let finalIDs = await index.allIDs
+        #expect(Set(finalIDs).count == finalIDs.count)
+    }
+
+    @Test("replacingAssessment 只替换 assessment 派生事实并保留 previous")
+    func replacingAssessmentPreservesNonAssessmentFactsAndPrevious() async throws {
+        let original = SearchDocument.fixture(
+            id: "stable-id",
+            basename: "Stable Cache",
+            path: "/tmp/Stable Cache",
+            tags: ["cache", "stable"],
+            bundleIdentifier: "com.example.stable",
+            aiText: "stale ai text",
+            module: .developerCaches,
+            allocatedSize: 4_096,
+            risk: .critical,
+            recommendation: .keep,
+            confidence: .low,
+            assessmentStatus: .fresh
+        )
+        let previous = try AIAssessment.fixture(
+            summary: "旧结论",
+            explanation: "旧结论说明",
+            risk: .low,
+            recommendation: .delete,
+            confidence: .high,
+            evidence: ["旧证据一", "旧证据二"]
+        )
+
+        let loading = original.replacingAssessment(state: .loading(previous: previous))
+        let failed = original.replacingAssessment(
+            state: .failed(message: "network", previous: previous)
+        )
+        let noAssessment = original.replacingAssessment(state: .notConfigured)
+
+        for replacement in [loading, failed, noAssessment] {
+            #expect(replacement.id == original.id)
+            #expect(replacement.basename == original.basename)
+            #expect(replacement.path == original.path)
+            #expect(replacement.tags == original.tags)
+            #expect(replacement.bundleIdentifier == original.bundleIdentifier)
+            #expect(replacement.module == original.module)
+            #expect(replacement.allocatedSize == original.allocatedSize)
+        }
+        let expectedText = ([previous.summary, previous.explanation] + previous.evidence)
+            .joined(separator: " ")
+        #expect(loading.aiText == expectedText)
+        #expect(loading.risk == previous.risk)
+        #expect(loading.recommendation == previous.recommendation)
+        #expect(loading.confidence == previous.confidence)
+        #expect(loading.assessmentStatus == .loading)
+        #expect(loading.normalizedBasename == original.normalizedBasename)
+        #expect(loading.normalizedPathComponents == original.normalizedPathComponents)
+        #expect(loading.normalizedTags == original.normalizedTags)
+        #expect(loading.normalizedBundleIdentifier == original.normalizedBundleIdentifier)
+        #expect(loading.normalizedAIText == SearchTextNormalizer.normalize(expectedText))
+        #expect(failed.aiText == expectedText)
+        #expect(failed.risk == previous.risk)
+        #expect(failed.recommendation == previous.recommendation)
+        #expect(failed.confidence == previous.confidence)
+        #expect(failed.assessmentStatus == .failed)
+        #expect(noAssessment.aiText == nil)
+        #expect(noAssessment.risk == nil)
+        #expect(noAssessment.recommendation == nil)
+        #expect(noAssessment.confidence == nil)
+        #expect(noAssessment.assessmentStatus == .notConfigured)
+    }
+}

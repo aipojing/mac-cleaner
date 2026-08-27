@@ -131,4 +131,68 @@ struct ResultSearchEngineTests {
         #expect(first == second)
         #expect(!first.isEmpty)
     }
+
+    @Test("增量索引对所有排序与筛选保持直接 engine parity")
+    func incrementalIndexMatchesDirectEngine() async {
+        let initial = [
+            SearchDocument.fixture(
+                id: "a", basename: "npm cache", tags: ["package"], module: .developerCaches,
+                allocatedSize: 500, risk: .low, recommendation: .delete,
+                confidence: .high, assessmentStatus: .cached
+            ),
+            SearchDocument.fixture(
+                id: "b", basename: "Docker logs", path: "/tmp/npm/docker", tags: ["container"],
+                module: .docker, allocatedSize: 4_000, risk: .high,
+                recommendation: .inspect, confidence: .medium, assessmentStatus: .fresh
+            ),
+            SearchDocument.fixture(
+                id: "c", basename: "DerivedData", aiText: "npm 构建缓存", module: .xcode,
+                allocatedSize: 20_000, risk: .medium, recommendation: .keep,
+                confidence: .low, assessmentStatus: .loading
+            ),
+            SearchDocument.fixture(
+                id: "d", basename: "Other", module: .systemLogs,
+                allocatedSize: 100, assessmentStatus: .notAnalyzed
+            ),
+        ]
+        let updatedB = SearchDocument.fixture(
+            id: "b", basename: "Docker npm logs", tags: ["container", "updated"],
+            module: .docker, allocatedSize: 8_000, risk: .low,
+            recommendation: .delete, confidence: .high, assessmentStatus: .fresh
+        )
+        let appended = SearchDocument.fixture(
+            id: "e", basename: "npm archive", module: .xcode,
+            allocatedSize: 16_000, risk: .critical, recommendation: .inspect,
+            confidence: .medium, assessmentStatus: .failed
+        )
+        let current = [initial[0], updatedB, initial[2], appended]
+        let index = ResultSearchIndex()
+        await index.replaceAll(initial)
+        await index.upsert([updatedB, appended])
+        await index.remove(ids: ["d"])
+        let direct = ResultSearchEngine(documents: current)
+        let queries = [
+            ResultSearchQuery(text: "npm", sortMode: .relevance),
+            ResultSearchQuery(text: "", sortMode: .actionability),
+            ResultSearchQuery(text: "", sortMode: .size),
+            ResultSearchQuery(text: "", modules: [.xcode]),
+            ResultSearchQuery(text: "", risks: [.low]),
+            ResultSearchQuery(text: "", recommendations: [.inspect]),
+            ResultSearchQuery(text: "", assessmentStatuses: [.fresh, .failed]),
+            ResultSearchQuery(text: "", minimumAllocatedSize: 10_000),
+            ResultSearchQuery(
+                text: "npm", modules: [.xcode], risks: [.medium, .critical],
+                recommendations: [.keep, .inspect],
+                assessmentStatuses: [.loading, .failed], minimumAllocatedSize: 10_000,
+                sortMode: .actionability
+            ),
+        ]
+
+        for query in queries {
+            let expected = direct.search(query).map(\.id)
+            let actual = await index.searchIDs(query)
+            #expect(actual == expected)
+            #expect(Set(actual).count == actual.count)
+        }
+    }
 }

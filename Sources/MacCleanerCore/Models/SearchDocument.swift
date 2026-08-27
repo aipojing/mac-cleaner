@@ -99,6 +99,50 @@ public struct SearchDocument: Identifiable, Sendable {
         self.normalizedBundleIdentifier = bundleIdentifier.map { SearchTextNormalizer.normalize($0) }
         self.normalizedAIText = aiText.map { SearchTextNormalizer.normalize($0) }
     }
+
+    /// Rebuilds only assessment-derived fields while preserving the stable
+    /// filesystem/process facts already held by this document.
+    public func replacingAssessment(state: AIAssessmentState?) -> SearchDocument {
+        let assessment = state?.assessment
+        return SearchDocument(
+            preservingFactsFrom: self,
+            aiText: assessment.map {
+                ([$0.summary, $0.explanation] + $0.evidence).joined(separator: " ")
+            },
+            risk: assessment?.risk,
+            recommendation: assessment?.recommendation,
+            confidence: assessment?.confidence,
+            assessmentStatus: AssessmentStatus(state)
+        )
+    }
+
+    private init(
+        preservingFactsFrom document: SearchDocument,
+        aiText: String?,
+        risk: AIRiskLevel?,
+        recommendation: AIRecommendation?,
+        confidence: AIConfidence?,
+        assessmentStatus: AssessmentStatus
+    ) {
+        self.id = document.id
+        self.basename = document.basename
+        self.path = document.path
+        self.tags = document.tags
+        self.bundleIdentifier = document.bundleIdentifier
+        self.aiText = aiText
+        self.module = document.module
+        self.allocatedSize = document.allocatedSize
+        self.risk = risk
+        self.recommendation = recommendation
+        self.confidence = confidence
+        self.assessmentStatus = assessmentStatus
+
+        self.normalizedBasename = document.normalizedBasename
+        self.normalizedPathComponents = document.normalizedPathComponents
+        self.normalizedTags = document.normalizedTags
+        self.normalizedBundleIdentifier = document.normalizedBundleIdentifier
+        self.normalizedAIText = aiText.map { SearchTextNormalizer.normalize($0) }
+    }
 }
 
 /// 文本规范化：兼容分解 + 全角折叠 + 变音符不敏感 + 大小写折叠。
