@@ -163,9 +163,16 @@ swift run -c release MacCleanerBenchmarks
 
 # 共享目录遍历基准
 swift run -c release MacCleanerBenchmarks --suite traversal
+
+# Applications 单次扫描与内存切换基准
+swift run -c release MacCleanerBenchmarks --suite applications
 ```
 
 `traversal` 会在临时目录生成八个模块重复命中两个扫描根的合成场景，对比逐路径 FTS 与单次扫描共享快照。当前固定 fixture 要求 legacy 严格为 16 个 FTS job、shared 严格为 2 个，且每个目录的测量值必须大于 0。命令只有在大小结果稳定、FTS 入口至少减少 50%、峰值并发不超过 2，并且取消后执行器的运行中/排队任务都归零时才以状态码 0 退出。输出为单行 JSON，便于 CI 采集；基准不会读取真实用户主目录，也不会建立持久化文件索引。
+
+`applications` 使用固定 seed 构造 200 个临时 app bundle，以及映射到 14 个临时标准根的 5,000 个残留候选（其中 250 个为 Launch plist）。浅层目录项和 plist 内容保存在确定性的内存文件系统中，37 个匹配目录仍由隔离的 `TraversalSnapshotStore` 对临时目录执行真实 FTS；不会读取真实 `/Applications`、`/Library` 或用户主目录，也不会执行卸载或清理。计时从生产 `ApplicationCatalogStore` 开始，到生产 `ResidualDiscoverySnapshotBuilder` 完成；fixture 构造不计入，另行报告首个应用发布和扫描后 200 次纯内存切换的 p95。
+
+该 suite 在所有机器上都会检查结果稳定、14 个根各枚举一次、250 个 plist 各读取一次、37 个 FTS 入口、200 个应用和全部未知候选未丢失，并确认扫描后切换不新增枚举或 FTS。默认仅报告时间；在固定基准机设置 `MAC_CLEANER_FIXED_BENCHMARK=1` 后，额外要求首个应用不超过 200 ms、完整扫描不超过 2,000 ms、切换 p95 不超过 16 ms。输出为单行 JSON，便于 CI 采集。
 
 新增清理规则时，请优先在 `MacCleanerCore` 中实现模块逻辑，并为扫描范围、过滤逻辑和删除边界补充确定性的测试。涉及真实删除时，先以 `--dry-run` 验证实际候选路径。
 

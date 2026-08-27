@@ -1,19 +1,29 @@
 import Darwin
 import Foundation
 
-struct ResidualDirectoryEntry: Sendable, Equatable {
+enum ResidualStablePathOrdering {
+    static func materialized(_ value: String) -> String {
+        String(decoding: value.utf8, as: UTF8.self)
+    }
+
+    static func precedes(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.lexicographicallyPrecedes(rhs.utf8)
+    }
+}
+
+package struct ResidualDirectoryEntry: Sendable, Equatable {
     let path: String
     let name: String
     let isDirectory: Bool
 
-    init(path: String, name: String, isDirectory: Bool) {
+    package init(path: String, name: String, isDirectory: Bool) {
         self.path = path
         self.name = name
         self.isDirectory = isDirectory
     }
 }
 
-protocol ResidualDiscoveryFileSystem: Sendable {
+package protocol ResidualDiscoveryFileSystem: Sendable {
     func directoryEntries(at path: String) throws -> [ResidualDirectoryEntry]
     func entry(at path: String) throws -> ResidualDirectoryEntry?
     func data(at path: String) -> Data?
@@ -38,7 +48,7 @@ struct FileManagerResidualDiscoveryFileSystem: ResidualDiscoveryFileSystem {
                 name: (operationalPath as NSString).lastPathComponent,
                 isDirectory: value.st_mode & S_IFMT == S_IFDIR
             )
-        }.sorted { $0.path < $1.path }
+        }.sorted { ResidualStablePathOrdering.precedes($0.path, $1.path) }
     }
 
     func entry(at path: String) throws -> ResidualDirectoryEntry? {
@@ -79,13 +89,13 @@ struct FileManagerResidualDiscoveryFileSystem: ResidualDiscoveryFileSystem {
     }
 }
 
-struct ResidualPathMeasurement: Sendable, Equatable {
+package struct ResidualPathMeasurement: Sendable, Equatable {
     let allocatedBytes: Int64
     let fileIdentity: FileIdentity?
     let completed: Bool
     let physicalAccountingComplete: Bool
 
-    init(
+    package init(
         allocatedBytes: Int64,
         fileIdentity: FileIdentity?,
         completed: Bool = true,
@@ -98,7 +108,7 @@ struct ResidualPathMeasurement: Sendable, Equatable {
     }
 }
 
-struct ResidualPhysicalObjectFact: Sendable, Equatable {
+package struct ResidualPhysicalObjectFact: Sendable, Equatable {
     let path: String
     let device: UInt64
     let inode: UInt64
@@ -111,11 +121,11 @@ private struct ResidualPhysicalObjectKey: Hashable {
     let inode: UInt64
 }
 
-struct ResidualMeasurementBatch: Sendable, Equatable {
+package struct ResidualMeasurementBatch: Sendable, Equatable {
     let measurements: [String: ResidualPathMeasurement]
     let physicalObjects: [ResidualPhysicalObjectFact]
 
-    init(
+    package init(
         measurements: [String: ResidualPathMeasurement],
         physicalObjects: [ResidualPhysicalObjectFact] = []
     ) {
@@ -124,7 +134,7 @@ struct ResidualMeasurementBatch: Sendable, Equatable {
     }
 }
 
-protocol ResidualPathMeasurementProviding: Sendable {
+package protocol ResidualPathMeasurementProviding: Sendable {
     func measurements(
         for facts: [ResidualCandidateFact],
         plannedRoots: [String]
@@ -383,7 +393,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         )
     }
 
-    init(
+    package init(
         rootURLs: [ApplicationAssociationRoot: URL],
         fileSystem: any ResidualDiscoveryFileSystem,
         ruleStore: ApplicationAssociationRuleStore,
@@ -416,7 +426,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         for app in catalog.applications {
             let resolution = ruleStore.resolve(for: app)
             for resolved in resolution.paths {
-                let path = canonicalize(resolved.path)
+                let path = ResidualStablePathOrdering.materialized(canonicalize(resolved.path))
                 ruleEvidenceByPath[path, default: []].append(AssociationEvidence(
                     key: app.catalogKey,
                     ownership: resolved.ownership,
@@ -437,7 +447,8 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
 
         var factByPath = Dictionary(uniqueKeysWithValues: discovery.facts.map { ($0.path, $0) })
         var rulePathProbeCount = 0
-        for path in ruleEvidenceByPath.keys.sorted() where factByPath[path] == nil {
+        for path in ruleEvidenceByPath.keys.sorted(by: ResidualStablePathOrdering.precedes)
+        where factByPath[path] == nil {
             rulePathProbeCount += 1
             do {
                 guard let entry = try fileSystem.entry(at: path),
@@ -461,7 +472,9 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                 ))
             }
         }
-        discovery.facts = factByPath.values.sorted { $0.path < $1.path }
+        discovery.facts = factByPath.values.sorted {
+            ResidualStablePathOrdering.precedes($0.path, $1.path)
+        }
 
         var associatedByPath: [String: AssociatedCandidate] = [:]
         for fact in discovery.facts {
@@ -494,7 +507,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
 
         let matched = associatedByPath.values
             .filter { !$0.evidence.isEmpty }
-            .sorted { $0.fact.path < $1.fact.path }
+            .sorted { ResidualStablePathOrdering.precedes($0.fact.path, $1.fact.path) }
         let plannedRoots = TraversalRootPlanner.minimalRoots(
             matched.filter(\.fact.isDirectory).map(\.fact.path)
         )
@@ -607,7 +620,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             diagnostics: discovery.diagnostics.sorted {
                 $0.path == $1.path
                     ? $0.reason.rawValue < $1.reason.rawValue
-                    : $0.path < $1.path
+                    : ResidualStablePathOrdering.precedes($0.path, $1.path)
             }
         )
     }
@@ -625,7 +638,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         guard currentRootSignatures() == snapshot.rootSignatures else { return false }
         let currentVendorSignatures = snapshot.vendorSignatures.map {
             fileSystem.rootSignature(at: $0.path)
-        }.sorted { $0.path < $1.path }
+        }.sorted { ResidualStablePathOrdering.precedes($0.path, $1.path) }
         return currentVendorSignatures == snapshot.vendorSignatures
     }
 
@@ -653,10 +666,12 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                 continue
             }
 
-            let sourceRoot = TraversalRootPlanner.normalized(rootURL.path)
+            let sourceRoot = ResidualStablePathOrdering.materialized(
+                TraversalRootPlanner.normalized(rootURL.path)
+            )
             let sortedEntries = directEntries.compactMap {
                 Self.scopedOperationalEntry($0, sourceRoot: sourceRoot)
-            }.sorted { $0.path < $1.path }
+            }.sorted { ResidualStablePathOrdering.precedes($0.path, $1.path) }
             for entry in sortedEntries {
                 facts.append(makeFact(
                     entry: entry,
@@ -676,7 +691,9 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                 do {
                     let children = try fileSystem.directoryEntries(at: entry.path)
                         .compactMap { Self.scopedOperationalEntry($0, sourceRoot: entry.path) }
-                    facts.append(contentsOf: children.sorted { $0.path < $1.path }.map {
+                    facts.append(contentsOf: children.sorted {
+                        ResidualStablePathOrdering.precedes($0.path, $1.path)
+                    }.map {
                         makeFact(
                             entry: $0,
                             root: root,
@@ -712,13 +729,15 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             facts: uniqueByPath.values.sorted { lhs, rhs in
                 lhs.path == rhs.path
                     ? Self.rootOrder(lhs.root) < Self.rootOrder(rhs.root)
-                    : lhs.path < rhs.path
+                    : ResidualStablePathOrdering.precedes(lhs.path, rhs.path)
             },
             diagnostics: diagnostics,
             rootEnumerationCounts: rootCounts,
             vendorEnumerationCounts: vendorCounts,
             launchPlistParseCount: launchParseCount,
-            vendorSignatures: vendorSignatures.values.sorted { $0.path < $1.path }
+            vendorSignatures: vendorSignatures.values.sorted {
+                ResidualStablePathOrdering.precedes($0.path, $1.path)
+            }
         )
     }
 
@@ -726,16 +745,18 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         _ entry: ResidualDirectoryEntry,
         sourceRoot: String
     ) -> ResidualDirectoryEntry? {
-        let root = TraversalRootPlanner.normalized(sourceRoot)
-        let path = TraversalRootPlanner.normalized(entry.path)
-        guard TraversalRootPlanner.contains(root, path: path),
-              path != root,
-              (path as NSString).deletingLastPathComponent == root else {
+        let path = ResidualStablePathOrdering.materialized(
+            TraversalRootPlanner.normalized(entry.path)
+        )
+        let parent = ResidualStablePathOrdering.materialized(
+            (path as NSString).deletingLastPathComponent
+        )
+        guard path != sourceRoot, parent == sourceRoot else {
             return nil
         }
         return ResidualDirectoryEntry(
             path: path,
-            name: (path as NSString).lastPathComponent,
+            name: ResidualStablePathOrdering.materialized((path as NSString).lastPathComponent),
             isDirectory: entry.isDirectory
         )
     }
@@ -898,8 +919,8 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                !token.isEmpty {
                 product[token, default: []].append(app.catalogKey)
             }
-            let appPath = TraversalRootPlanner.normalized(
-                canonicalize(app.catalogKey.canonicalPath)
+            let appPath = ResidualStablePathOrdering.materialized(
+                TraversalRootPlanner.normalized(canonicalize(app.catalogKey.canonicalPath))
             )
             appPaths[appPath, default: []].append(app.catalogKey)
         }
