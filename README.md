@@ -183,6 +183,22 @@ swift run -c release MacCleanerBenchmarks --suite traversal
 swift run -c release MacCleanerBenchmarks --suite applications
 ```
 
+`search` 衡量生产 `ResultSearchIndex` 的单次会话内存生命周期：以固定 seed 创建并规范化 10,000 个
+合成文档，完成一次 versioned full replace，再为固定 1,000 个文档登记 per-ID revision token 并执行
+一次 AI facts batch upsert；5 轮预热后，通过 actor 对同一组 20 个查询运行两轮，第二轮用于 p50/p95。
+该 suite 不读取文件系统、网络或 AI，也不建立或声称存在持久目录索引，进程结束后索引随会话释放。
+
+搜索基准只有在 p95 不超过 100 ms、两轮 ID 顺序完全稳定、full build 恰为 1、1,000 个更新全部接受、
+query 期间文档规范化增量为 0 时才返回成功。`build_ms` 与 `batch_upsert_ms` 是硬件相关的观测值，
+不设跨机器绝对阈值。100 ms 是本产品的交互响应门槛；此内部合成 benchmark 不代表对 CleanMyMac
+或其他产品做过实机性能对等测试。
+
+一次 Release 输出示例（时间值会随机器和运行状态变化）：
+
+```json
+{"suite":"search","documents":10000,"queries":20,"build_ms":66.775,"batch_upsert_ms":11.077,"p50_ms":19.073,"p95_ms":29.446,"stable_order":true,"full_builds":1,"batch_upserts":1,"accepted_upsert_documents":1000,"normalizations_during_queries":0,"total_document_normalizations":11000,"query_calls_during_measured_rounds":40}
+```
+
 `traversal` 会在临时目录生成八个模块重复命中两个扫描根的合成场景，对比逐路径 FTS 与单次扫描共享快照。当前固定 fixture 要求 legacy 严格为 16 个 FTS job、shared 严格为 2 个，且每个目录的测量值必须大于 0。命令只有在大小结果稳定、FTS 入口至少减少 50%、峰值并发不超过 2，并且取消后执行器的运行中/排队任务都归零时才以状态码 0 退出。输出为单行 JSON，便于 CI 采集；基准不会读取真实用户主目录，也不会建立持久化文件索引。
 
 `applications` 使用固定 seed 构造 200 个临时 app bundle，以及映射到 14 个临时标准根的 5,000 个残留候选（其中 250 个为 Launch plist）。浅层目录项和 plist 内容保存在确定性的内存文件系统中，37 个匹配目录仍由隔离的 `TraversalSnapshotStore` 对临时目录执行真实 FTS；不会读取真实 `/Applications`、`/Library` 或用户主目录，也不会执行卸载或清理。计时从生产 `ApplicationCatalogStore` 开始，到生产 `ResidualDiscoverySnapshotBuilder` 完成；fixture 构造不计入，另行报告首个应用发布和扫描后 200 次纯内存切换的 p95。

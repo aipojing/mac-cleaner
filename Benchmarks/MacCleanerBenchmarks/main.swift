@@ -97,16 +97,52 @@ private let searchQueries = [
     "开发 缓存", "Library", "gradle", "临时文件", "node", "raw", "不存在的词xyz",
 ]
 
-private func runSearchBenchmark() -> Int32 {
+private func makeUpdatedDocuments(_ documents: ArraySlice<SearchDocument>) -> [SearchDocument] {
+    documents.enumerated().map { offset, document in
+        SearchDocument(
+            id: document.id,
+            basename: document.basename,
+            path: document.path,
+            tags: document.tags,
+            bundleIdentifier: document.bundleIdentifier,
+            aiText: "benchmark-updated-ai-\(offset) 可安全删除的临时文件",
+            module: document.module,
+            allocatedSize: document.allocatedSize,
+            risk: .low,
+            recommendation: .delete,
+            confidence: .high,
+            assessmentStatus: .fresh
+        )
+    }
+}
+
+private func runSearchBenchmark() async -> Int32 {
+    let index = ResultSearchIndex()
+    let buildStarted = DispatchTime.now().uptimeNanoseconds
     let documents = makeDocuments(count: 10_000, seed: 42)
-    let engine = ResultSearchEngine(documents: documents)
+    await index.beginFullBuild(generation: 1)
+    let fullBuildAccepted = await index.replaceAll(documents, generation: 1)
+    let buildMilliseconds = milliseconds(since: buildStarted)
+
+    let upsertStarted = DispatchTime.now().uptimeNanoseconds
+    let updateIDs = documents.prefix(1_000).map(\.id)
+    let tokens = await index.beginIncrementalUpdate(ids: updateIDs)
+    let updatedDocuments = makeUpdatedDocuments(documents.prefix(1_000))
+    let updates = updatedDocuments.compactMap { document in
+        tokens[document.id].map {
+            ResultSearchIndex.IncrementalUpdate(document: document, token: $0)
+        }
+    }
+    let upsertResult = await index.upsertIfCurrent(updates)
+    let batchUpsertMilliseconds = milliseconds(since: upsertStarted)
 
     for _ in 0..<5 {
         for query in searchQueries {
-            _ = engine.search(.init(text: query))
+            _ = await index.searchIDs(.init(text: query))
         }
     }
 
+    let metricsBeforeMeasuredQueries = await index.metrics
     var durations: [Double] = []
     var firstRun: [[String]] = []
     var stableOrder = true
@@ -115,12 +151,15 @@ private func runSearchBenchmark() -> Int32 {
         var roundResults: [[String]] = []
         for query in searchQueries {
             let start = ContinuousClock.now
-            let results = engine.search(.init(text: query))
+            let results = await index.searchIDs(.init(text: query))
             let elapsed = ContinuousClock.now - start
             if round == 1 {
-                durations.append(Double(elapsed.components.attoseconds) / 1e15)
+                durations.append(
+                    Double(elapsed.components.seconds) * 1_000
+                        + Double(elapsed.components.attoseconds) / 1e15
+                )
             }
-            roundResults.append(results.map(\.id))
+            roundResults.append(results)
         }
         if round == 0 {
             firstRun = roundResults
@@ -138,12 +177,42 @@ private func runSearchBenchmark() -> Int32 {
 
     let p50 = percentile(0.50)
     let p95 = percentile(0.95)
+    let metricsAfterMeasuredQueries = await index.metrics
+    let normalizationsDuringQueries = metricsAfterMeasuredQueries.documentNormalizationCount
+        - metricsBeforeMeasuredQueries.documentNormalizationCount
+    let queryCallsDuringMeasuredRounds = metricsAfterMeasuredQueries.queryCount
+        - metricsBeforeMeasuredQueries.queryCount
+    let acceptedUpsertDocuments = upsertResult.acceptedDocumentCount
     print(
-        "{\"documents\":\(documents.count),\"queries\":\(searchQueries.count),"
+        "{\"suite\":\"search\",\"documents\":\(documents.count),"
+            + "\"queries\":\(searchQueries.count),"
+            + "\"build_ms\":\(format(buildMilliseconds)),"
+            + "\"batch_upsert_ms\":\(format(batchUpsertMilliseconds)),"
             + "\"p50_ms\":\(format(p50)),\"p95_ms\":\(format(p95)),"
-            + "\"stable_order\":\(stableOrder)}"
+            + "\"stable_order\":\(stableOrder),"
+            + "\"full_builds\":\(metricsAfterMeasuredQueries.fullBuildCount),"
+            + "\"batch_upserts\":\(metricsAfterMeasuredQueries.batchUpsertCount),"
+            + "\"accepted_upsert_documents\":\(acceptedUpsertDocuments),"
+            + "\"normalizations_during_queries\":\(normalizationsDuringQueries),"
+            + "\"total_document_normalizations\":"
+            + "\(metricsAfterMeasuredQueries.documentNormalizationCount),"
+            + "\"query_calls_during_measured_rounds\":\(queryCallsDuringMeasuredRounds)}"
     )
-    return p95 <= 100 && stableOrder ? 0 : 1
+    let structuralGatesPassed = fullBuildAccepted
+        && documents.count == 10_000
+        && searchQueries.count == 20
+        && tokens.count == 1_000
+        && updatedDocuments.count == 1_000
+        && updates.count == 1_000
+        && acceptedUpsertDocuments == 1_000
+        && upsertResult.acceptedIDs == Set(updateIDs)
+        && metricsAfterMeasuredQueries.fullBuildCount == 1
+        && metricsAfterMeasuredQueries.batchUpsertCount == 1
+        && metricsAfterMeasuredQueries.documentNormalizationCount == 11_000
+        && normalizationsDuringQueries == 0
+        && queryCallsDuringMeasuredRounds == 40
+        && stableOrder
+    return structuralGatesPassed && p95 <= 100 ? 0 : 1
 }
 
 // MARK: - Traversal suite
@@ -867,7 +936,7 @@ let exitCode: Int32
 do {
     switch try requestedSuite(arguments: Array(CommandLine.arguments.dropFirst())) {
     case .search:
-        exitCode = runSearchBenchmark()
+        exitCode = await runSearchBenchmark()
     case .traversal:
         exitCode = await runTraversalBenchmark()
     case .applications:
