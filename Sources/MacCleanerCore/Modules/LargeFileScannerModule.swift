@@ -144,17 +144,24 @@ public struct LargeFileScannerModule: CleanerModule {
                 traversalExecutor.didReadTraversalEntry(cancellation)
                 try cancellation.checkCancellation()
 
-                let filePath = String(cString: entry.pointee.fts_path)
-                let name = (filePath as NSString).lastPathComponent
-
-                if entry.pointee.fts_info == FTS_D
-                    && (skipDirs.contains(name) || ScanTraversalExclusions.isProjectArtifact(path: filePath, name: name)) {
-                    fts_set(fts, entry, FTS_SKIP)
+                // 热路径：只为目录名和达到阈值的文件构造字符串；目录名直接取 fts_name，
+                // 只有名称命中构建产物规则时才拼完整路径做证据检查。
+                if entry.pointee.fts_info == FTS_D {
+                    let name = FTSEntryName.string(entry)
+                    if skipDirs.contains(name)
+                        || (ProjectArtifactRules.directoryNames.contains(name)
+                            && ScanTraversalExclusions.isProjectArtifact(
+                                path: String(cString: entry.pointee.fts_path), name: name
+                            )) {
+                        fts_set(fts, entry, FTS_SKIP)
+                    }
                     continue
                 }
 
                 guard entry.pointee.fts_info == FTS_F else { continue }
                 let st = entry.pointee.fts_statp.pointee
+                guard max(0, Int64(st.st_blocks)) * 512 >= minimumAllocatedSize else { continue }
+                let filePath = String(cString: entry.pointee.fts_path)
                 let metadata = FileMetadata.fromStat(
                     path: filePath,
                     device: UInt64(st.st_dev),

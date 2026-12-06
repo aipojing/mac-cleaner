@@ -12,6 +12,17 @@ public struct DirectorySizeMeasurement: Sendable, Equatable {
     }
 }
 
+/// 一次回退遍历的结果：根目录总大小，以及同一次遍历中测得的若干后代目录大小。
+package struct DirectorySubtreeSizes: Sendable, Equatable {
+    package let total: Int64
+    package let subtrees: [String: Int64]
+
+    package init(total: Int64, subtrees: [String: Int64]) {
+        self.total = total
+        self.subtrees = subtrees
+    }
+}
+
 struct TraversalObjectRecord: Sendable, Equatable {
     let path: String
     let device: UInt64

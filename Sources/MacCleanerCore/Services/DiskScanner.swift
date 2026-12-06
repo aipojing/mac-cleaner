@@ -37,38 +37,64 @@ public struct DiskScanner: Sendable {
         }) ?? 0
     }
 
-    /// 使用 POSIX fts 快速计算目录实际占用（st_blocks * 512，比 FileManager.enumerator 快 5-10 倍）。
-    /// 同一 device/inode 的硬链接只计一次；符号链接只统计链接对象自身，不跟随目标。
-    /// 许可由调用方（sync/async 入口）持有，此处只负责遍历。
+    /// async 入口：一次遍历 `path`，同时得到若干后代目录各自的大小。
+    /// 后代目录的结果与单独调用 `directorySizeAsync(at:)` 一致（各自做硬链接去重）。
+    package func directorySizesAsync(at path: String, including subtrees: Set<String>) async -> DirectorySubtreeSizes {
+        (try? await executor.run { cancellation in
+            try self.ftsMeasure(at: path, subtrees: subtrees, cancellation: cancellation)
+        }) ?? DirectorySubtreeSizes(total: 0, subtrees: Dictionary(uniqueKeysWithValues: subtrees.map { ($0, 0) }))
+    }
+
     private func ftsDirectorySize(
         at path: String,
         cancellation: TraversalCancellationToken
     ) throws -> Int64 {
+        try ftsMeasure(at: path, subtrees: [], cancellation: cancellation).total
+    }
+
+    /// 使用 POSIX fts 快速计算目录实际占用（st_blocks * 512，比 FileManager.enumerator 快 5-10 倍）。
+    /// 同一 device/inode 的硬链接只计一次；符号链接只统计链接对象自身，不跟随目标。
+    /// 许可由调用方（sync/async 入口）持有，此处只负责遍历。
+    ///
+    /// 热路径：文件条目不构造路径字符串；硬链接去重只对 `st_nlink > 1` 的对象查集合；
+    /// 进度按目录上报。
+    private func ftsMeasure(
+        at path: String,
+        subtrees: Set<String>,
+        cancellation: TraversalCancellationToken
+    ) throws -> DirectorySubtreeSizes {
+        var tracker = SubtreeSizeTracker(paths: subtrees)
         let cPath = path.withCString { strdup($0) }
-        guard let cPath else { return 0 }
+        guard let cPath else { return DirectorySubtreeSizes(total: 0, subtrees: tracker.sizes()) }
         defer { free(cPath) }
 
         var paths: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
         guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else {
-            return 0
+            return DirectorySubtreeSizes(total: 0, subtrees: tracker.sizes())
         }
         defer { fts_close(fts) }
 
         let progress = ScanProgress.shared
         var totalSize: Int64 = 0
-        var seenObjects: Set<String> = []
+        var ledger = HardLinkLedger()
         while let entry = fts_read(fts) {
             executor.didReadTraversalEntry(cancellation)
             try cancellation.checkCancellation()
-            let info = entry.pointee.fts_info
-            guard info == FTS_F || info == FTS_SL || info == FTS_SLNONE else { continue }
-            let st = entry.pointee.fts_statp.pointee
-            let objectKey = "\(st.st_dev):\(st.st_ino)"
-            guard seenObjects.insert(objectKey).inserted else { continue }
-            totalSize += max(0, Int64(st.st_blocks)) * 512
-            progress.report(path: String(cString: entry.pointee.fts_path))
+            switch Int32(entry.pointee.fts_info) {
+            case FTS_D:
+                progress.report(pathPointer: entry.pointee.fts_path)
+                tracker.enterDirectory(entry)
+            case FTS_DP, FTS_DNR:
+                tracker.leaveDirectory(entry)
+            case FTS_F, FTS_SL, FTS_SLNONE:
+                let st = entry.pointee.fts_statp.pointee
+                totalSize += ledger.countedBytes(st)
+                tracker.addObject(st)
+            default:
+                continue
+            }
         }
-        return totalSize
+        return DirectorySubtreeSizes(total: totalSize, subtrees: tracker.sizes())
     }
 
     /// 并发计算多个目录的大小。许可等待挂起（不阻塞协作线程），可取消。
