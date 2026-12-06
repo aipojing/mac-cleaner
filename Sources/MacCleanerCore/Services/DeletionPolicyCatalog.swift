@@ -70,9 +70,11 @@ public struct DeletionPolicyCatalog: DeletionPolicyProviding {
     public func policy(for module: ModuleIdentifier) -> DeletionPolicy {
         // 大文件模块：容器虚拟机数据与模型缓存只展示，删除转交专门模块。
         let delegated = module == .largeFiles ? LargeFileProtection.zones(home: home) : []
+        // AI 工具数据的容器目录（如 ~/.codex/ops）本身不可删除，只能删其下的条目
+        let containers = module == .aiToolCaches ? AIToolDataLayout(home: home).containers : []
         return DeletionPolicy(
             allowedRoots: allowedRoots(for: module),
-            protectedExactPaths: protectedExactPaths,
+            protectedExactPaths: protectedExactPaths + containers,
             protectedSubtrees: protectedSubtrees + delegated.map(\.path),
             // 大文件删除不可恢复且用户按内容挑选，扫描后内容漂移必须拒删；
             // 其他模块（缓存/日志等）内容合法变化频繁，不强制。

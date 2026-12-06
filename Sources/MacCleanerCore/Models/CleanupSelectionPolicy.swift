@@ -19,7 +19,8 @@ public enum CleanupSelectionPolicy {
     /// 保持既有批量行为。事实标签本身不编码策略，本函数负责解释这些事实。
     ///
     /// 大文件中的虚拟机磁盘、数据库、模型权重与工具状态删除后果难以预估，
-    /// 只能在图形界面逐项确认。
+    /// 只能在图形界面逐项确认。AI 工具数据中的工作产出、会话记录与
+    /// 有改动或状态未知的工作树同样如此。
     public static func isBulkEligible(_ item: CleanableItem) -> Bool {
         guard isSelectable(item) else { return false }
         switch item.category {
@@ -30,6 +31,9 @@ public enum CleanupSelectionPolicy {
         case .docker:
             // 容器运行时条目按动作判断：全部未使用镜像与已停止的容器只能逐项确认。
             return ContainerRuntimeItem.reference(of: item)?.action.isBulkEligible ?? true
+        case .aiToolCaches:
+            // 工作产出、会话记录与有改动（或状态未知）的工作树只能逐项确认。
+            return AIToolDataTags.restricted.isDisjoint(with: item.evidenceTags)
         default:
             return true
         }
@@ -48,6 +52,8 @@ public enum CleanupSelectionPolicy {
             return "虚拟机磁盘、数据库、模型权重或工具状态文件"
         case .docker:
             return "容器镜像、已停止的容器或仅供说明的条目"
+        case .aiToolCaches:
+            return "工作产出、会话记录或可能有未提交改动的 Codex 工作树"
         default:
             return "普通应用缓存"
         }

@@ -93,13 +93,12 @@ public struct AIToolCachesModule: CleanerModule {
             ]),
 
             // --- 终端 AI 工具 ---
-            AITool(name: "Claude Code", tag: "claude", cachePaths: [
-                "\(home)/.claude/.cache",
-            ], dataPaths: [
-                // ~/.claude 整目录含 settings/memory/projects，不应暴露
-            ]),
+            // Claude Code 的项目会话与 Codex 的工作树 / 工作产出 / 会话由
+            // AIToolDataScanner 按条目列出（见 AIToolDataLayout）；
+            // ~/.claude、~/.codex 整目录含配置，不暴露。
             AITool(name: "OpenAI Codex CLI", tag: "codex", cachePaths: [
                 "\(home)/.codex/cache",
+                "\(home)/.cache/codex-runtimes",
             ]),
             AITool(name: "Gemini CLI", tag: "gemini", cachePaths: [
                 "\(home)/.gemini/cache",
@@ -125,27 +124,37 @@ public struct AIToolCachesModule: CleanerModule {
         ]
     }
 
-    /// 删除策略使用的允许根目录：manifest 中的每一条 cachePaths 与 dataPaths。
+    /// 删除策略使用的允许根目录：manifest 中的每一条 cachePaths 与 dataPaths，
+    /// 加上按条目列出的数据容器（`AIToolDataLayout.allowedRoots`）。
     /// manifest 是扫描与执行的唯一根目录来源，不能由 AI 或响应内容扩展。
     static func homeRoots(home: String) -> [String] {
-        var roots: [String] = []
-        for tool in makeTools(home: home) {
-            roots.append(contentsOf: tool.cachePaths)
-            roots.append(contentsOf: tool.dataPaths)
-        }
-        return roots
+        manifestPaths(home: home) + AIToolDataLayout(home: home).allowedRoots
     }
+
+    /// 整目录条目（manifest 里的 cachePaths 与 dataPaths）。
+    static func manifestPaths(home: String) -> [String] {
+        makeTools(home: home).flatMap { $0.cachePaths + $0.dataPaths }
+    }
+
+    /// git status 的默认时限（扫描期间的只读命令）。
+    public static let defaultGitStatusTimeout: Duration = .seconds(15)
 
     private let identityProvider: any FileIdentityProviding
     private let deletionExecutor: any SecureDeletionExecuting
+    private let shell: any ShellExecutor
+    private let gitStatusTimeout: Duration
 
+    /// - Parameter shell: 外部命令执行器（`git status` / `git worktree remove`）。nil 时：
+    ///   真实主目录用 `ProcessRunner`；替代主目录（隔离运行）按命令不可用处理。
     public init(
         homeDirectory: URL? = nil,
-        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        shell: (any ShellExecutor)? = nil
     ) {
         self.init(
             homeDirectory: homeDirectory,
             identityProvider: identityProvider,
+            shell: shell,
             deletionExecutor: SecureDeletionExecutor()
         )
     }
@@ -154,22 +163,26 @@ public struct AIToolCachesModule: CleanerModule {
     init(
         homeDirectory: URL?,
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
-        deletionExecutor: any SecureDeletionExecuting
+        shell: (any ShellExecutor)? = nil,
+        deletionExecutor: any SecureDeletionExecuting,
+        gitStatusTimeout: Duration = AIToolCachesModule.defaultGitStatusTimeout
     ) {
         self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.identityProvider = identityProvider
+        self.shell = shell ?? (homeDirectory == nil ? ProcessRunner() : UnavailableShellExecutor())
         self.deletionExecutor = deletionExecutor
+        self.gitStatusTimeout = gitStatusTimeout
     }
 
+    private var layout: AIToolDataLayout { AIToolDataLayout(home: home) }
+
     public var directorySizeRoots: [String] {
-        Self.homeRoots(home: home)
+        Self.manifestPaths(home: home) + layout.snapshotRoots
     }
 
     public func isAvailable() -> Bool {
-        tools.contains { tool in
-            let all = tool.cachePaths + tool.dataPaths
-            return all.contains { scanner.directoryExists(at: $0) }
-        }
+        let paths = Self.manifestPaths(home: home) + layout.allowedRoots
+        return paths.contains { scanner.directoryExists(at: $0) }
     }
 
     public func scan(context: ScanContext) async throws -> ScanResult {
@@ -184,38 +197,43 @@ public struct AIToolCachesModule: CleanerModule {
             var measurements: [String: Int64] = [:]
 
             for tool in tools {
-                // 纯缓存路径：safe, recommended
+                // 纯缓存路径
                 for path in tool.cachePaths {
                     if let item = try await makeItem(
-                        tool: tool,
-                        path: path,
-                        isDataPath: false,
-                        context: context,
-                        measurements: &measurements
+                        tool: tool, path: path, isDataPath: false,
+                        context: context, measurements: &measurements
                     ) {
                         items.append(item)
                     }
                 }
-                // 含用户数据路径：moderate, not recommended
+                // 含用户数据路径：显示名标注“含数据”
                 for path in tool.dataPaths {
                     if let item = try await makeItem(
-                        tool: tool,
-                        path: path,
-                        isDataPath: true,
-                        context: context,
-                        measurements: &measurements
+                        tool: tool, path: path, isDataPath: true,
+                        context: context, measurements: &measurements
                     ) {
                         items.append(item)
                     }
                 }
             }
 
+            let data = try await dataScanner.scan(context: context)
             return ScanResult(
                 module: .aiToolCaches,
-                items: await context.recordIdentities(of: items),
-                scanDuration: Date().timeIntervalSince(start)
+                items: await context.recordIdentities(of: items + data.items),
+                scanDuration: Date().timeIntervalSince(start),
+                issues: data.issues.sorted { $0.path < $1.path }
             )
         }
+    }
+
+    private var dataScanner: AIToolDataScanner {
+        AIToolDataScanner(
+            layout: layout,
+            statusChecker: CodexWorktreeStatusChecker(
+                shell: TimeoutShellExecutor(base: shell, timeout: gitStatusTimeout)
+            )
+        )
     }
 
     private func makeItem(
@@ -248,12 +266,48 @@ public struct AIToolCachesModule: CleanerModule {
         )
     }
 
+    // MARK: - 清理
+
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
+        // 删除前重新校验：只接受 manifest 整目录条目与符合数据形状的条目
+        let manifest = Set(Self.manifestPaths(home: home).map(TraversalRootPlanner.normalized))
+        var accepted: [CleanableItem] = []
+        var worktrees: [CleanableItem] = []
+        var rejected: [FailedItem] = []
+        for item in items {
+            let kind = layout.kind(of: item.path)
+            if kind == .codexWorktree {
+                worktrees.append(item)
+            } else if kind != nil || manifest.contains(TraversalRootPlanner.normalized(item.path)) {
+                accepted.append(item)
+            } else {
+                rejected.append(FailedItem(
+                    path: item.path,
+                    error: "路径不是 AI 工具模块列出的条目，已拒绝删除",
+                    reason: .unsafeTarget,
+                    expectedSize: item.size
+                ))
+            }
+        }
+
         // 使用废纸篓，用户可恢复误删
+        let report = deleter.delete(items: accepted, module: .aiToolCaches, dryRun: dryRun, useTrash: true)
+        let worktreeOutcome = await CodexWorktreeCleaner(shell: shell, deleter: deleter)
+            .clean(items: worktrees, dryRun: dryRun)
+        return CleanupReport(
+            module: .aiToolCaches,
+            deletedItems: report.deletedItems + worktreeOutcome.deleted,
+            failedItems: rejected + report.failedItems + worktreeOutcome.failed,
+            dryRun: dryRun,
+            notes: worktreeOutcome.notes
+        )
+    }
+
+    private var deleter: Deleter {
         Deleter(
             policyCatalog: DeletionPolicyCatalog(home: home),
             identityProvider: identityProvider,
             executor: deletionExecutor
-        ).delete(items: items, module: .aiToolCaches, dryRun: dryRun, useTrash: true)
+        )
     }
 }
