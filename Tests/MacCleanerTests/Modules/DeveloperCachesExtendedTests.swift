@@ -53,6 +53,11 @@ struct DeveloperCachesExtendedTests {
             "Cellar/tool/2.0/current.bin": "must-not-be-traversed",
         ])
         defer { home.remove() }
+        // A3.4：在用版本由 <prefix>/opt/<formula> 链接决定（此处 prefix 为夹具根）
+        try FileManager.default.createDirectory(atPath: home.path("opt"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: home.path("opt/tool"), withDestinationPath: "../Cellar/tool/2.0"
+        )
 
         let gradleCandidate = home.path(".gradle/caches/8.0")
         let gradleParent = home.path(".gradle/caches")

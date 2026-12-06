@@ -308,7 +308,7 @@ public struct DeveloperCachesModule: CleanerModule {
             ))
         }
 
-        // 旧版本：扫描 Cellar 中非最新的版本目录
+        // 旧版本：Cellar 中 opt 链接未指向的版本目录
         for oldDir in oldHomebrewVersionDirectories() {
             let size = try await context.directoryMeasurement(at: oldDir).allocatedBytes
             guard size > 0 else { continue }
@@ -328,17 +328,7 @@ public struct DeveloperCachesModule: CleanerModule {
     }
 
     private func oldHomebrewVersionDirectories() -> [String] {
-        homebrewCellarPaths.flatMap { cellarPath in
-            scanner.subdirectories(at: cellarPath).flatMap { formulaDir in
-                let versions = scanner.subdirectories(at: formulaDir)
-                    .sorted { lhs, rhs in
-                        let lv = (lhs as NSString).lastPathComponent
-                        let rv = (rhs as NSString).lastPathComponent
-                        return lv.compare(rv, options: .numeric) == .orderedAscending
-                    }
-                return Array(versions.dropLast())
-            }
-        }
+        HomebrewOldVersions.candidates(cellarPaths: homebrewCellarPaths, scanner: scanner)
     }
 
     // MARK: - Cargo (Rust)
