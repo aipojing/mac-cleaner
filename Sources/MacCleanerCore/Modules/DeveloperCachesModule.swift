@@ -84,34 +84,29 @@ public struct DeveloperCachesModule: CleanerModule {
         let start = Date()
         let limiter = context.fileTaskLimiter
 
-        let items = await withTaskGroup(of: [CleanableItem].self) { group in
-            group.addTask { (try? await limiter.withPermit { try await self.scanGradle(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanMaven(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanNpm(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanYarn(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanPnpm(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanCocoaPods(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanPubCache(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanHomebrew(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanCargo(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanGo(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanPip(context: context) }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { try await self.scanSwiftPM(context: context) }) ?? [] }
-
-            var all: [CleanableItem] = []
-            for await batch in group {
-                all.append(contentsOf: batch)
+        let outcomes = await withTaskGroup(of: SubscanOutcome.self) { group in
+            for subscan in subscans {
+                group.addTask {
+                    await SubscanSupport.run(root: subscan.root, limiter: limiter) {
+                        try await subscan.run(context)
+                    }
+                }
+            }
+            var all: [SubscanOutcome] = []
+            for await outcome in group {
+                all.append(outcome)
             }
             return all
         }
 
-        // 取消时子任务返回空结果；此处传播取消，不输出残缺结果。
-        try Task.checkCancellation()
+        // 任一子扫描被取消时传播取消，不输出残缺结果；其他错误已记入 issues。
+        let merged = try SubscanSupport.combine(outcomes)
 
         return ScanResult(
             module: .developerCaches,
-            items: await context.recordIdentities(of: items),
-            scanDuration: Date().timeIntervalSince(start)
+            items: await context.recordIdentities(of: merged.items),
+            scanDuration: Date().timeIntervalSince(start),
+            issues: merged.issues.sorted { $0.path < $1.path }
         )
     }
 
@@ -133,65 +128,102 @@ public struct DeveloperCachesModule: CleanerModule {
         )
     }
 
+    // MARK: - 子扫描
+
+    private struct Subscan: Sendable {
+        let root: String
+        let run: @Sendable (ScanContext) async throws -> SubscanOutcome
+    }
+
+    /// 固定路径的缓存目录：存在且大小大于 0 时产出一条。
+    private struct CacheTarget: Sendable {
+        let path: String
+        let displayName: String
+        let subcategory: String
+    }
+
+    private var subscans: [Subscan] {
+        [
+            Subscan(root: "\(home)/.gradle") { try await self.scanGradle(context: $0) },
+            Subscan(root: "\(home)/Library/Caches/Homebrew") { try await self.scanHomebrew(context: $0) },
+            Subscan(root: goModuleCache.defaultPath) { try await self.scanGo(context: $0) },
+        ] + fixedTargetGroups.map { targets in
+            Subscan(root: targets[0].path) { try await self.scan(targets, context: $0) }
+        }
+    }
+
+    /// 每组一个子扫描（与原先按工具划分的并发粒度一致）。
+    private var fixedTargetGroups: [[CacheTarget]] {
+        [
+            [CacheTarget(path: "\(home)/.m2/repository", displayName: "Maven 本地仓库", subcategory: "maven")],
+            [CacheTarget(path: "\(home)/.npm", displayName: "npm 缓存", subcategory: "npm")],
+            [CacheTarget(path: "\(home)/Library/Caches/Yarn", displayName: "Yarn 缓存", subcategory: "yarn")],
+            [
+                // ~/Library/pnpm 是 PNPM_HOME（含 pnpm 自身与全局包），只有 store 子目录是缓存
+                CacheTarget(path: "\(home)/Library/pnpm/store", displayName: "pnpm store", subcategory: "pnpm"),
+                CacheTarget(path: "\(home)/.local/share/pnpm/store", displayName: "pnpm store", subcategory: "pnpm"),
+                CacheTarget(path: "\(home)/Library/Caches/pnpm", displayName: "pnpm 缓存", subcategory: "pnpm"),
+            ],
+            [CacheTarget(path: "\(home)/.cocoapods", displayName: "CocoaPods 缓存", subcategory: "cocoapods")],
+            [CacheTarget(path: "\(home)/.pub-cache", displayName: "Dart/Flutter pub 缓存", subcategory: "pub")],
+            [
+                CacheTarget(path: "\(home)/.cargo/registry/cache", displayName: "Cargo registry 缓存", subcategory: "cargo"),
+                CacheTarget(path: "\(home)/.cargo/registry/src", displayName: "Cargo registry 源码", subcategory: "cargo"),
+                CacheTarget(path: "\(home)/.cargo/git/db", displayName: "Cargo git 依赖", subcategory: "cargo"),
+            ],
+            [
+                CacheTarget(path: "\(home)/.cache/pip", displayName: "pip 下载缓存", subcategory: "pip"),
+                CacheTarget(path: "\(home)/Library/Caches/pip", displayName: "pip 下载缓存 (macOS)", subcategory: "pip"),
+            ],
+            [
+                CacheTarget(path: "\(home)/Library/Caches/org.swift.swiftpm", displayName: "SwiftPM 缓存", subcategory: "swiftpm"),
+                CacheTarget(path: "\(home)/Library/org.swift.swiftpm", displayName: "SwiftPM 数据", subcategory: "swiftpm"),
+            ],
+        ]
+    }
+
+    private func scan(_ targets: [CacheTarget], context: ScanContext) async throws -> SubscanOutcome {
+        try await SubscanSupport.measuredItems(targets.map(\.path), context: context) { path, size in
+            guard let target = targets.first(where: { $0.path == path }) else { return nil }
+            return cacheItem(path: path, displayName: target.displayName, size: size, subcategory: target.subcategory)
+        }
+    }
+
+    private func cacheItem(
+        path: String,
+        displayName: String,
+        size: Int64,
+        subcategory: String,
+        extraTags: [String] = []
+    ) -> CleanableItem {
+        CleanableItem(
+            path: path,
+            displayName: displayName,
+            size: size,
+            category: .developerCaches,
+            subcategory: subcategory,
+            evidenceTags: ["cache", "developer-tool", subcategory] + extraTags
+        )
+    }
+
     // MARK: - Gradle
 
-    private func scanGradle(context: ScanContext) async throws -> [CleanableItem] {
-        var items: [CleanableItem] = []
+    private func scanGradle(context: ScanContext) async throws -> SubscanOutcome {
         let gradlePath = "\(home)/.gradle"
-        guard scanner.directoryExists(at: gradlePath) else { return items }
+        guard scanner.directoryExists(at: gradlePath) else { return SubscanOutcome() }
+        let listingIssues = ["\(gradlePath)/caches", "\(gradlePath)/wrapper/dists"]
+            .compactMap(SubscanSupport.listingIssue(at:))
 
-        let cachesPath = "\(gradlePath)/caches"
-        if scanner.directoryExists(at: cachesPath) {
-            for dir in gradleCacheDirectories() {
-                let name = (dir as NSString).lastPathComponent
-                let size = try await context.directoryMeasurement(at: dir).allocatedBytes
-                guard size > 0 else { continue }
-
-                items.append(CleanableItem(
-                    path: dir,
-                    displayName: "Gradle caches/\(name)",
-                    size: size,
-                    category: .developerCaches,
-                    subcategory: "gradle",
-                    evidenceTags: ["cache", "developer-tool", "gradle"]
-                ))
-            }
+        let caches = try await SubscanSupport.measuredItems(gradleCacheDirectories(), context: context) { dir, size in
+            cacheItem(path: dir, displayName: "Gradle caches/\((dir as NSString).lastPathComponent)", size: size, subcategory: "gradle")
         }
-
-        let daemonPath = "\(gradlePath)/daemon"
-        if scanner.directoryExists(at: daemonPath) {
-            let size = try await context.directoryMeasurement(at: daemonPath).allocatedBytes
-            if size > 0 {
-                items.append(CleanableItem(
-                    path: daemonPath,
-                    displayName: "Gradle daemon 日志",
-                    size: size,
-                    category: .developerCaches,
-                    subcategory: "gradle",
-                    evidenceTags: ["cache", "developer-tool", "gradle"]
-                ))
-            }
+        let daemon = try await SubscanSupport.measuredItems(["\(gradlePath)/daemon"], context: context) { dir, size in
+            cacheItem(path: dir, displayName: "Gradle daemon 日志", size: size, subcategory: "gradle")
         }
-
-        let wrapperPath = "\(gradlePath)/wrapper/dists"
-        if scanner.directoryExists(at: wrapperPath) {
-            for dir in gradleWrapperDirectories() {
-                let name = (dir as NSString).lastPathComponent
-                let size = try await context.directoryMeasurement(at: dir).allocatedBytes
-                guard size > 0 else { continue }
-
-                items.append(CleanableItem(
-                    path: dir,
-                    displayName: "Gradle wrapper/\(name)",
-                    size: size,
-                    category: .developerCaches,
-                    subcategory: "gradle",
-                    evidenceTags: ["cache", "developer-tool", "gradle"]
-                ))
-            }
+        let wrappers = try await SubscanSupport.measuredItems(gradleWrapperDirectories(), context: context) { dir, size in
+            cacheItem(path: dir, displayName: "Gradle wrapper/\((dir as NSString).lastPathComponent)", size: size, subcategory: "gradle")
         }
-
-        return items
+        return SubscanOutcome(issues: listingIssues).appending(caches).appending(daemon).appending(wrappers)
     }
 
     private func gradleCacheDirectories() -> [String] {
@@ -206,237 +238,46 @@ public struct DeveloperCachesModule: CleanerModule {
         scanner.subdirectories(at: "\(home)/.gradle/wrapper/dists")
     }
 
-    private func scanMaven(context: ScanContext) async throws -> [CleanableItem] {
-        let m2Path = "\(home)/.m2/repository"
-        guard scanner.directoryExists(at: m2Path) else { return [] }
-        let size = try await context.directoryMeasurement(at: m2Path).allocatedBytes
-        guard size > 0 else { return [] }
-        return [CleanableItem(
-            path: m2Path, displayName: "Maven 本地仓库", size: size,
-            category: .developerCaches, subcategory: "maven",
-            evidenceTags: ["cache", "developer-tool", "maven"]
-        )]
-    }
-
-    private func scanNpm(context: ScanContext) async throws -> [CleanableItem] {
-        let npmPath = "\(home)/.npm"
-        guard scanner.directoryExists(at: npmPath) else { return [] }
-        let size = try await context.directoryMeasurement(at: npmPath).allocatedBytes
-        guard size > 0 else { return [] }
-        return [CleanableItem(
-            path: npmPath, displayName: "npm 缓存", size: size,
-            category: .developerCaches, subcategory: "npm",
-            evidenceTags: ["cache", "developer-tool", "npm"]
-        )]
-    }
-
-    private func scanYarn(context: ScanContext) async throws -> [CleanableItem] {
-        let yarnPath = "\(home)/Library/Caches/Yarn"
-        guard scanner.directoryExists(at: yarnPath) else { return [] }
-        let size = try await context.directoryMeasurement(at: yarnPath).allocatedBytes
-        guard size > 0 else { return [] }
-        return [CleanableItem(
-            path: yarnPath, displayName: "Yarn 缓存", size: size,
-            category: .developerCaches, subcategory: "yarn",
-            evidenceTags: ["cache", "developer-tool", "yarn"]
-        )]
-    }
-
-    private func scanPnpm(context: ScanContext) async throws -> [CleanableItem] {
-        var items: [CleanableItem] = []
-        let paths = [
-            // ~/Library/pnpm 是 PNPM_HOME（含 pnpm 自身与全局包），只有 store 子目录是缓存
-            ("\(home)/Library/pnpm/store", "pnpm store"),
-            ("\(home)/.local/share/pnpm/store", "pnpm store"),
-            ("\(home)/Library/Caches/pnpm", "pnpm 缓存"),
-        ]
-        for (path, name) in paths {
-            guard scanner.directoryExists(at: path) else { continue }
-            let size = try await context.directoryMeasurement(at: path).allocatedBytes
-            guard size > 0 else { continue }
-            items.append(CleanableItem(
-                path: path, displayName: name, size: size,
-                category: .developerCaches, subcategory: "pnpm",
-                evidenceTags: ["cache", "developer-tool", "pnpm"]
-            ))
-        }
-        return items
-    }
-
-    private func scanCocoaPods(context: ScanContext) async throws -> [CleanableItem] {
-        let podsPath = "\(home)/.cocoapods"
-        guard scanner.directoryExists(at: podsPath) else { return [] }
-        let size = try await context.directoryMeasurement(at: podsPath).allocatedBytes
-        guard size > 0 else { return [] }
-        return [CleanableItem(
-            path: podsPath, displayName: "CocoaPods 缓存", size: size,
-            category: .developerCaches, subcategory: "cocoapods",
-            evidenceTags: ["cache", "developer-tool", "cocoapods"]
-        )]
-    }
-
-    private func scanPubCache(context: ScanContext) async throws -> [CleanableItem] {
-        let pubPath = "\(home)/.pub-cache"
-        guard scanner.directoryExists(at: pubPath) else { return [] }
-        let size = try await context.directoryMeasurement(at: pubPath).allocatedBytes
-        guard size > 0 else { return [] }
-        return [CleanableItem(
-            path: pubPath, displayName: "Dart/Flutter pub 缓存", size: size,
-            category: .developerCaches, subcategory: "pub",
-            evidenceTags: ["cache", "developer-tool", "pub"]
-        )]
-    }
-
     // MARK: - Homebrew
 
-    private func scanHomebrew(context: ScanContext) async throws -> [CleanableItem] {
-        var items: [CleanableItem] = []
-
+    private func scanHomebrew(context: ScanContext) async throws -> SubscanOutcome {
         // 下载缓存（Taps 是 tap 元数据仓库，不是缓存，不能删）
-        let cachePaths = [
-            "\(home)/Library/Caches/Homebrew",
-        ]
-        for cachePath in cachePaths {
-            guard scanner.directoryExists(at: cachePath) else { continue }
-            let size = try await context.directoryMeasurement(at: cachePath).allocatedBytes
-            guard size > 0 else { continue }
-            let name = (cachePath as NSString).lastPathComponent
-            items.append(CleanableItem(
-                path: cachePath, displayName: "Homebrew \(name)", size: size,
-                category: .developerCaches, subcategory: "homebrew",
-                evidenceTags: ["cache", "developer-tool", "homebrew"]
-            ))
+        let downloads = try await SubscanSupport.measuredItems(
+            ["\(home)/Library/Caches/Homebrew"], context: context
+        ) { path, size in
+            cacheItem(path: path, displayName: "Homebrew Homebrew", size: size, subcategory: "homebrew")
         }
 
         // 旧版本：Cellar 中 opt 链接未指向的版本目录
-        for oldDir in oldHomebrewVersionDirectories() {
-            let size = try await context.directoryMeasurement(at: oldDir).allocatedBytes
-            guard size > 0 else { continue }
-            let formulaDir = (oldDir as NSString).deletingLastPathComponent
-            let formula = (formulaDir as NSString).lastPathComponent
-            let version = (oldDir as NSString).lastPathComponent
-            items.append(CleanableItem(
-                path: oldDir,
-                displayName: "Homebrew \(formula) (\(version))",
-                size: size,
-                category: .developerCaches, subcategory: "homebrew",
-                evidenceTags: ["cache", "developer-tool", "homebrew"]
-            ))
+        let listingIssues = homebrewCellarPaths.compactMap(SubscanSupport.listingIssue(at:))
+        let oldVersions = try await SubscanSupport.measuredItems(oldHomebrewVersionDirectories(), context: context) { dir, size in
+            let formula = ((dir as NSString).deletingLastPathComponent as NSString).lastPathComponent
+            let version = (dir as NSString).lastPathComponent
+            return cacheItem(path: dir, displayName: "Homebrew \(formula) (\(version))", size: size, subcategory: "homebrew")
         }
-
-        return items
+        return downloads.appending(SubscanOutcome(issues: listingIssues)).appending(oldVersions)
     }
 
     private func oldHomebrewVersionDirectories() -> [String] {
         HomebrewOldVersions.candidates(cellarPaths: homebrewCellarPaths, scanner: scanner)
     }
 
-    // MARK: - Cargo (Rust)
-
-    private func scanCargo(context: ScanContext) async throws -> [CleanableItem] {
-        var items: [CleanableItem] = []
-        let cargoPath = "\(home)/.cargo"
-        guard scanner.directoryExists(at: cargoPath) else { return [] }
-
-        let cacheDirs = [
-            ("\(cargoPath)/registry/cache", "Cargo registry 缓存"),
-            ("\(cargoPath)/registry/src", "Cargo registry 源码"),
-            ("\(cargoPath)/git/db", "Cargo git 依赖"),
-        ]
-
-        for (path, name) in cacheDirs {
-            guard scanner.directoryExists(at: path) else { continue }
-            let size = try await context.directoryMeasurement(at: path).allocatedBytes
-            guard size > 0 else { continue }
-            items.append(CleanableItem(
-                path: path, displayName: name, size: size,
-                category: .developerCaches, subcategory: "cargo",
-                evidenceTags: ["cache", "developer-tool", "cargo"]
-            ))
-        }
-
-        return items
-    }
-
     // MARK: - Go
 
-    private func scanGo(context: ScanContext) async throws -> [CleanableItem] {
-        var items: [CleanableItem] = []
-
+    private func scanGo(context: ScanContext) async throws -> SubscanOutcome {
         // 模块缓存整目录一条：下载缓存（cache/）与解压后的模块都在其中
-        let path = await goModuleCache.resolvedPath()
-        if scanner.directoryExists(at: path) {
-            let size = try await context.directoryMeasurement(at: path).allocatedBytes
-            if size > 0 {
-                items.append(CleanableItem(
-                    path: path, displayName: "Go 模块缓存", size: size,
-                    category: .developerCaches, subcategory: "go",
-                    evidenceTags: ["cache", "developer-tool", "go", GoModuleCache.evidenceTag]
-                ))
-            }
+        let moduleCachePath = await goModuleCache.resolvedPath()
+        let moduleCache = try await SubscanSupport.measuredItems([moduleCachePath], context: context) { path, size in
+            cacheItem(
+                path: path, displayName: "Go 模块缓存", size: size,
+                subcategory: "go", extraTags: [GoModuleCache.evidenceTag]
+            )
         }
-
-        // Go build cache
-        let goCachePath = "\(home)/Library/Caches/go-build"
-        if scanner.directoryExists(at: goCachePath) {
-            let size = try await context.directoryMeasurement(at: goCachePath).allocatedBytes
-            if size > 0 {
-                items.append(CleanableItem(
-                    path: goCachePath, displayName: "Go 构建缓存", size: size,
-                    category: .developerCaches, subcategory: "go",
-                    evidenceTags: ["cache", "developer-tool", "go"]
-                ))
-            }
+        let buildCache = try await SubscanSupport.measuredItems(
+            ["\(home)/Library/Caches/go-build"], context: context
+        ) { path, size in
+            cacheItem(path: path, displayName: "Go 构建缓存", size: size, subcategory: "go")
         }
-
-        return items
-    }
-
-    // MARK: - pip (Python)
-
-    private func scanPip(context: ScanContext) async throws -> [CleanableItem] {
-        var items: [CleanableItem] = []
-
-        let pipPaths = [
-            ("\(home)/.cache/pip", "pip 下载缓存"),
-            ("\(home)/Library/Caches/pip", "pip 下载缓存 (macOS)"),
-        ]
-
-        for (path, name) in pipPaths {
-            guard scanner.directoryExists(at: path) else { continue }
-            let size = try await context.directoryMeasurement(at: path).allocatedBytes
-            guard size > 0 else { continue }
-            items.append(CleanableItem(
-                path: path, displayName: name, size: size,
-                category: .developerCaches, subcategory: "pip",
-                evidenceTags: ["cache", "developer-tool", "pip"]
-            ))
-        }
-
-        return items
-    }
-
-    // MARK: - SwiftPM
-
-    private func scanSwiftPM(context: ScanContext) async throws -> [CleanableItem] {
-        var items: [CleanableItem] = []
-
-        let spmPaths = [
-            ("\(home)/Library/Caches/org.swift.swiftpm", "SwiftPM 缓存"),
-            ("\(home)/Library/org.swift.swiftpm", "SwiftPM 数据"),
-        ]
-
-        for (path, name) in spmPaths {
-            guard scanner.directoryExists(at: path) else { continue }
-            let size = try await context.directoryMeasurement(at: path).allocatedBytes
-            guard size > 0 else { continue }
-            items.append(CleanableItem(
-                path: path, displayName: name, size: size,
-                category: .developerCaches, subcategory: "swiftpm",
-                evidenceTags: ["cache", "developer-tool", "swiftpm"]
-            ))
-        }
-
-        return items
+        return moduleCache.appending(buildCache)
     }
 }
