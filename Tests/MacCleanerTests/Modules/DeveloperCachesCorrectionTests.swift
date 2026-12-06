@@ -68,4 +68,78 @@ struct DeveloperCachesCorrectionTests {
         #expect(try guardRejects(home.path(".local/share/pnpm/store"), home: home) == nil)
         #expect(try guardRejects(home.path(".local/share/pnpm/global"), home: home) == .outsideAllowedRoots)
     }
+
+    // MARK: - A3.8 pub
+
+    @Test("A3.8 ~/.pub-cache 只列 hosted、hosted-hashes、git；bin 与 global_packages 不列且被拒绝")
+    func pubCacheGranularity() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            ".pub-cache/hosted/pub.dev/http-1.0.0/lib/a.dart": "hosted",
+            ".pub-cache/hosted-hashes/pub.dev/http-1.0.0.sha256": "hash",
+            ".pub-cache/git/cache/repo/HEAD": "git",
+            ".pub-cache/bin/fvm": "bin",
+            ".pub-cache/global_packages/fvm/pubspec.lock": "global",
+        ])
+        defer { home.remove() }
+
+        let result = try await scan(home)
+        let pubPaths = result.items.filter { $0.subcategory == "pub" }.map(\.path).sorted()
+
+        #expect(pubPaths == [
+            home.path(".pub-cache/git"),
+            home.path(".pub-cache/hosted"),
+            home.path(".pub-cache/hosted-hashes"),
+        ])
+        #expect(try guardRejects(home.path(".pub-cache/bin"), home: home) == .outsideAllowedRoots)
+        #expect(try guardRejects(home.path(".pub-cache/global_packages"), home: home) == .outsideAllowedRoots)
+        #expect(try guardRejects(home.path(".pub-cache"), home: home) == .outsideAllowedRoots)
+        #expect(try guardRejects(home.path(".pub-cache/hosted"), home: home) == nil)
+    }
+
+    // MARK: - A3.9 CocoaPods
+
+    @Test("A3.9 ~/.cocoapods 只产出 repos 一条")
+    func cocoaPodsOnlyRepos() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            ".cocoapods/repos/trunk/Specs/a.json": "spec",
+            ".cocoapods/config.yaml": "config",
+            ".cocoapods/other/x": "other",
+        ])
+        defer { home.remove() }
+
+        let result = try await scan(home)
+        let podPaths = result.items.filter { $0.subcategory == "cocoapods" }.map(\.path)
+
+        #expect(podPaths == [home.path(".cocoapods/repos")])
+        #expect(try guardRejects(home.path(".cocoapods/other"), home: home) == .outsideAllowedRoots)
+        #expect(try guardRejects(home.path(".cocoapods/repos"), home: home) == nil)
+    }
+
+    @Test("A3.9 ~/.m2/repository 保持整目录一条")
+    func mavenRepositoryUnchanged() async throws {
+        let home = try TemporaryHome.fixture(files: [".m2/repository/org/x/1.0/x.jar": "jar"])
+        defer { home.remove() }
+
+        let result = try await scan(home)
+
+        #expect(result.items.filter { $0.subcategory == "maven" }.map(\.path) == [home.path(".m2/repository")])
+    }
+
+    // MARK: - A3.10 uv
+
+    @Test("A3.10 ~/.cache/uv 存在时产出一条 subcategory 为 uv 的条目")
+    func uvCache() async throws {
+        let home = try TemporaryHome.fixture(files: [".cache/uv/wheels-v1/a.whl": "wheel"])
+        defer { home.remove() }
+
+        let module = DeveloperCachesModule(homeDirectory: home.url, homebrewCellarPaths: [])
+        let result = try await module.scan(context: moduleScanContext(for: module))
+        let uvItems = result.items.filter { $0.subcategory == "uv" }
+
+        #expect(module.isAvailable())
+        #expect(uvItems.map(\.path) == [home.path(".cache/uv")])
+        #expect(uvItems.first?.evidenceTags.contains("uv") == true)
+        #expect(module.directorySizeRoots.contains(home.path(".cache/uv")))
+        #expect(try guardRejects(home.path(".cache/uv"), home: home) == nil)
+    }
 }

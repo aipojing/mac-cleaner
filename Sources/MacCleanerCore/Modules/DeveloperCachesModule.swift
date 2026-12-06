@@ -3,7 +3,7 @@ import Foundation
 public struct DeveloperCachesModule: CleanerModule {
     public let identifier = ModuleIdentifier.developerCaches
     public let displayName = "开发者缓存"
-    public let description = "Gradle/Maven/npm/Yarn/pnpm/CocoaPods/Homebrew/Cargo/Go/pip/SwiftPM 缓存"
+    public let description = "Gradle/Maven/npm/Yarn/pnpm/CocoaPods/Homebrew/Cargo/Go/pip/uv/SwiftPM 缓存"
 
     private let scanner = DiskScanner()
     private let home: String
@@ -39,8 +39,10 @@ public struct DeveloperCachesModule: CleanerModule {
             "\(home)/Library/pnpm/store",
             "\(home)/.local/share/pnpm/store",
             "\(home)/Library/Caches/pnpm",
-            "\(home)/.cocoapods",
-            "\(home)/.pub-cache",
+            "\(home)/.cocoapods/repos",
+            "\(home)/.pub-cache/hosted",
+            "\(home)/.pub-cache/hosted-hashes",
+            "\(home)/.pub-cache/git",
             "\(home)/Library/Caches/Homebrew",
             "\(home)/.cargo/registry/cache",
             "\(home)/.cargo/registry/src",
@@ -48,6 +50,7 @@ public struct DeveloperCachesModule: CleanerModule {
             "\(home)/Library/Caches/go-build",
             "\(home)/.cache/pip",
             "\(home)/Library/Caches/pip",
+            "\(home)/.cache/uv",
             "\(home)/Library/Caches/org.swift.swiftpm",
             "\(home)/Library/org.swift.swiftpm",
         ]
@@ -75,6 +78,7 @@ public struct DeveloperCachesModule: CleanerModule {
             "\(home)/.cargo",
             "\(home)/go",
             "\(home)/.cache/pip",
+            "\(home)/.cache/uv",
             "\(home)/Library/Caches/org.swift.swiftpm",
         ] + homebrewCellarPaths
         return paths.contains { scanner.directoryExists(at: $0) }
@@ -164,8 +168,12 @@ public struct DeveloperCachesModule: CleanerModule {
                 CacheTarget(path: "\(home)/.local/share/pnpm/store", displayName: "pnpm store", subcategory: "pnpm"),
                 CacheTarget(path: "\(home)/Library/Caches/pnpm", displayName: "pnpm 缓存", subcategory: "pnpm"),
             ],
-            [CacheTarget(path: "\(home)/.cocoapods", displayName: "CocoaPods 缓存", subcategory: "cocoapods")],
-            [CacheTarget(path: "\(home)/.pub-cache", displayName: "Dart/Flutter pub 缓存", subcategory: "pub")],
+            // ~/.cocoapods 下只有 repos（spec 仓库克隆）是可重建缓存
+            [CacheTarget(path: "\(home)/.cocoapods/repos", displayName: "CocoaPods 缓存", subcategory: "cocoapods")],
+            // ~/.pub-cache 的 bin 与 global_packages 是全局激活的工具，不属于缓存
+            ["hosted", "hosted-hashes", "git"].map {
+                CacheTarget(path: "\(home)/.pub-cache/\($0)", displayName: "Dart/Flutter pub 缓存 (\($0))", subcategory: "pub")
+            },
             [
                 CacheTarget(path: "\(home)/.cargo/registry/cache", displayName: "Cargo registry 缓存", subcategory: "cargo"),
                 CacheTarget(path: "\(home)/.cargo/registry/src", displayName: "Cargo registry 源码", subcategory: "cargo"),
@@ -175,6 +183,7 @@ public struct DeveloperCachesModule: CleanerModule {
                 CacheTarget(path: "\(home)/.cache/pip", displayName: "pip 下载缓存", subcategory: "pip"),
                 CacheTarget(path: "\(home)/Library/Caches/pip", displayName: "pip 下载缓存 (macOS)", subcategory: "pip"),
             ],
+            [CacheTarget(path: "\(home)/.cache/uv", displayName: "uv 缓存", subcategory: "uv")],
             [
                 CacheTarget(path: "\(home)/Library/Caches/org.swift.swiftpm", displayName: "SwiftPM 缓存", subcategory: "swiftpm"),
                 CacheTarget(path: "\(home)/Library/org.swift.swiftpm", displayName: "SwiftPM 数据", subcategory: "swiftpm"),
