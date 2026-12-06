@@ -16,19 +16,23 @@ struct ItemRowView: View {
     var isIncludedByParent: Bool = false
     /// 大文件受保护子树（~/.colima 等）：禁用勾选并显示一行说明。
     var protectedZone: LargeFileProtectedZone? = nil
+    /// 只作说明的条目（容器数据卷、未运行的运行时等）：禁用勾选。
+    var isInformational: Bool = false
 
     @State private var showAI = false
 
-    private var isToggleDisabled: Bool { isIncludedByParent || protectedZone != nil }
+    private var isToggleDisabled: Bool { isIncludedByParent || protectedZone != nil || isInformational }
 
     private var checkboxSymbol: String {
         if protectedZone != nil { return "lock.circle" }
+        if isInformational { return "info.circle" }
         if isIncludedByParent { return "checkmark.circle" }
         return isSelected ? "checkmark.circle.fill" : "circle"
     }
 
     private var checkboxHelp: Text {
         if protectedZone != nil { return Text("该位置由专门模块管理，大文件模块不会删除") }
+        if isInformational { return Text("该条目仅供说明，不提供清理") }
         return isIncludedByParent ? Text("已由选中的父条目包含，清理时只删除父目录一次") : Text("")
     }
 

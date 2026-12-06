@@ -278,7 +278,8 @@ struct ResultsView: View {
                                     Task { await viewModel.cancelAIAnalysis() }
                                 },
                                 isIncludedByParent: viewModel.isIncludedBySelectedParent(item),
-                                protectedZone: viewModel.protectedZone(for: item)
+                                protectedZone: viewModel.protectedZone(for: item),
+                                isInformational: !viewModel.isSelectable(item)
                             )
                             .padding(.leading, 40)
                             .padding(.trailing, 20)
@@ -455,7 +456,8 @@ struct ResultsView: View {
                                             Task { await viewModel.cancelAIAnalysis() }
                                         },
                                         isIncludedByParent: viewModel.isIncludedBySelectedParent(item),
-                                        protectedZone: viewModel.protectedZone(for: item)
+                                        protectedZone: viewModel.protectedZone(for: item),
+                                        isInformational: !viewModel.isSelectable(item)
                                     )
                                     .padding(.leading, 40)
                                     .padding(.trailing, 20)

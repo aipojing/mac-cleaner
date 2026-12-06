@@ -29,6 +29,7 @@
 		638CD2E762928FB545E9F13D /* DiskVisualizationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE811C52ED78CF28FEBD99CA /* DiskVisualizationView.swift */; };
 		6B5B2A92D303FE90E2E78EEF /* SizeLabel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8824AF27BD83788630CA6083 /* SizeLabel.swift */; };
 		6C9EB467BA36581BE1C41E75 /* ResultsSearchResponsivenessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF5D817D3F216A26D7F8CE0C /* ResultsSearchResponsivenessTests.swift */; };
+		728D07AC3E1D0E1F5B5DA5C4 /* ResultsContainerRuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E46D1CDC61EE1FA6A69CCD25 /* ResultsContainerRuntimeTests.swift */; };
 		742A8403B27F074D981CC802 /* MacCleanerCore in Frameworks */ = {isa = PBXBuildFile; productRef = DB41482CE730AC05892E19A9 /* MacCleanerCore */; };
 		74C5DE075DBA8517732372A3 /* AISettingsViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E9FEA13FF4D04CCE366BFC4 /* AISettingsViewModelTests.swift */; };
 		7C7F2BF7CBC073E6FA032DB7 /* ResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41B161703CF4EBA4D5DD8E20 /* ResultsView.swift */; };
@@ -145,6 +146,7 @@
 		DF5D817D3F216A26D7F8CE0C /* ResultsSearchResponsivenessTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultsSearchResponsivenessTests.swift; sourceTree = "<group>"; };
 		E24975174C0F857A47FCD53A /* ProjectRootsSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectRootsSettingsView.swift; sourceTree = "<group>"; };
 		E3D9D19A165DC5124D80AEBC /* AppUninstallerViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUninstallerViewModel.swift; sourceTree = "<group>"; };
+		E46D1CDC61EE1FA6A69CCD25 /* ResultsContainerRuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultsContainerRuntimeTests.swift; sourceTree = "<group>"; };
 		E7D3520A5CAD3C5AA93A7066 /* mac-cleaner */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "mac-cleaner"; path = .; sourceTree = SOURCE_ROOT; };
 		E7F922B6298A0F3865594B0E /* MacCleanerApp.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MacCleanerApp.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		E8C557A3B1C4E2D1B23811F1 /* AISettingsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AISettingsViewModel.swift; sourceTree = "<group>"; };
@@ -275,6 +277,7 @@
 				5F360234F741088E16D73950 /* MainWindowFinderTests.swift */,
 				037286193BF66E98B5AD34BB /* MenuBarViewModelTests.swift */,
 				8F6344206F4490D297FF6D5E /* ResultsAIViewModelTests.swift */,
+				E46D1CDC61EE1FA6A69CCD25 /* ResultsContainerRuntimeTests.swift */,
 				96E1936119AB64BD3413A4A6 /* ResultsLargeFileProtectionTests.swift */,
 				A52896A350655A275E591231 /* ResultsParentInclusionTests.swift */,
 				3486D346F4DBCC03896829FE /* ResultsScanIssuesTests.swift */,
@@ -527,6 +530,7 @@
 				05C2D49AAD5FBE36910CC691 /* MainWindowFinderTests.swift in Sources */,
 				F31DD660F337665E4CDEB8B6 /* MenuBarViewModelTests.swift in Sources */,
 				88A6F6A59EA572CF5EC1E8EF /* ResultsAIViewModelTests.swift in Sources */,
+				728D07AC3E1D0E1F5B5DA5C4 /* ResultsContainerRuntimeTests.swift in Sources */,
 				BF9B2A3836B4413BE45CEE67 /* ResultsLargeFileProtectionTests.swift in Sources */,
 				114AE410D7C8E0FF04F291DE /* ResultsParentInclusionTests.swift in Sources */,
 				1ED333D31BA1724A00F0F4EE /* ResultsScanIssuesTests.swift in Sources */,

@@ -137,6 +137,19 @@ struct CleanupView: View {
                 }
             }
 
+            // 模块补充说明（例如容器虚拟机磁盘的宿主机占用变化）
+            if !summary.notes.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(summary.notes, id: \.self) { note in
+                        Label(note, systemImage: "info.circle")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(8)
+                .background(.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+            }
+
             // 权限提示
             if summary.hasPermissionIssues {
                 HStack(spacing: 6) {

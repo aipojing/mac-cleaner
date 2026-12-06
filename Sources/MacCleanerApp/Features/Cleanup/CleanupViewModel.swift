@@ -12,6 +12,8 @@ struct CleanupSummary: Equatable {
     let failureCount: Int
     let failedItems: [FailedItem]
     let hasPermissionIssues: Bool
+    /// 模块报告的补充说明（例如容器虚拟机磁盘清理前后的宿主机占用）。
+    let notes: [String]
 
     var discrepancy: Int64 { expectedSize - actualFreed - trashedSize }
     var hasDiscrepancy: Bool { !dryRun && discrepancy != 0 && !failedItems.isEmpty }
@@ -35,6 +37,7 @@ struct CleanupSummary: Equatable {
         self.failureCount = facts.failureCount
         self.failedItems = facts.failedItems
         self.hasPermissionIssues = reports.contains { $0.hasPermissionFailures }
+        self.notes = facts.notes
     }
 
     static func == (lhs: CleanupSummary, rhs: CleanupSummary) -> Bool {
@@ -45,6 +48,7 @@ struct CleanupSummary: Equatable {
             && lhs.successCount == rhs.successCount
             && lhs.failureCount == rhs.failureCount
             && lhs.hasPermissionIssues == rhs.hasPermissionIssues
+            && lhs.notes == rhs.notes
     }
 }
 

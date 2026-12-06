@@ -710,6 +710,8 @@ final class ResultsViewModel {
         guard !isIncludedBySelectedParent(item) else { return }
         // 受保护子树下的大文件由专门模块负责，删除一定会被 guard 拒绝
         guard protectedZone(for: item) == nil else { return }
+        // 只作说明的条目（容器数据卷、未运行的运行时等）不可勾选
+        guard isSelectable(item) else { return }
         if selectedItemIDs.contains(item.id) {
             selectedItemIDs.remove(item.id)
         } else {
@@ -732,6 +734,11 @@ final class ResultsViewModel {
 
     func isSelected(_ item: CleanableItem) -> Bool {
         selectedItemIDs.contains(item.id)
+    }
+
+    /// 条目是否允许勾选（说明条目不允许）。
+    func isSelectable(_ item: CleanableItem) -> Bool {
+        CleanupSelectionPolicy.isSelectable(item)
     }
 
     /// 大文件条目所在的受保护子树；其他模块的条目始终返回 nil。
