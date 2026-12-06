@@ -150,8 +150,9 @@ public struct DiskScanner: Sendable {
                 let filePath = String(cString: entry.pointee.fts_path)
                 let name = (filePath as NSString).lastPathComponent
 
-                // 跳过指定目录
-                if entry.pointee.fts_info == FTS_D && skipDirs.contains(name) {
+                // 跳过指定目录与已识别的项目构建产物目录
+                if entry.pointee.fts_info == FTS_D
+                    && (skipDirs.contains(name) || ScanTraversalExclusions.isProjectArtifact(path: filePath, name: name)) {
                     fts_set(fts, entry, FTS_SKIP)
                     continue
                 }

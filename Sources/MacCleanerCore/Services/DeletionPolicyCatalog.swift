@@ -9,17 +9,22 @@ public struct DeletionPolicy: Sendable {
     /// 只对"删错版本代价高"的模块（large-files）开启；缓存类模块内容
     /// 合法变化频繁，开启只会推高失败率，因此默认关闭。
     public let rejectOnContentDrift: Bool
+    /// 归其他专门模块管理的子树。路径已包含在 `protectedSubtrees` 中；
+    /// 这里额外记录归属，用于让失败信息指向对应模块。
+    public let delegatedSubtrees: [LargeFileProtectedZone]
 
     public init(
         allowedRoots: [String],
         protectedExactPaths: [String],
         protectedSubtrees: [String],
-        rejectOnContentDrift: Bool = false
+        rejectOnContentDrift: Bool = false,
+        delegatedSubtrees: [LargeFileProtectedZone] = []
     ) {
         self.allowedRoots = allowedRoots
         self.protectedExactPaths = protectedExactPaths
         self.protectedSubtrees = protectedSubtrees
         self.rejectOnContentDrift = rejectOnContentDrift
+        self.delegatedSubtrees = delegatedSubtrees
     }
 }
 
@@ -54,13 +59,16 @@ public struct DeletionPolicyCatalog: DeletionPolicyProviding {
     }
 
     public func policy(for module: ModuleIdentifier) -> DeletionPolicy {
-        DeletionPolicy(
+        // 大文件模块：容器虚拟机数据与模型缓存只展示，删除转交专门模块。
+        let delegated = module == .largeFiles ? LargeFileProtection.zones(home: home) : []
+        return DeletionPolicy(
             allowedRoots: allowedRoots(for: module),
             protectedExactPaths: protectedExactPaths,
-            protectedSubtrees: protectedSubtrees,
+            protectedSubtrees: protectedSubtrees + delegated.map(\.path),
             // 大文件删除不可恢复且用户按内容挑选，扫描后内容漂移必须拒删；
             // 其他模块（缓存/日志等）内容合法变化频繁，不强制。
-            rejectOnContentDrift: module == .largeFiles
+            rejectOnContentDrift: module == .largeFiles,
+            delegatedSubtrees: delegated
         )
     }
 

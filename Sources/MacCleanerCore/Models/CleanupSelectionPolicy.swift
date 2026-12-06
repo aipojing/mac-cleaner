@@ -17,9 +17,28 @@ public enum CleanupSelectionPolicy {
     /// 普通应用缓存只有 catalog 已明确关联到一个已安装应用时才具备批量资格。
     /// 系统管理、共享归属和未知缓存仍可展示并由图形界面逐项选择；其它模块
     /// 保持既有批量行为。事实标签本身不编码策略，本函数负责解释这些事实。
+    ///
+    /// 大文件中的虚拟机磁盘、数据库、模型权重与工具状态删除后果难以预估，
+    /// 只能在图形界面逐项确认。
     public static func isBulkEligible(_ item: CleanableItem) -> Bool {
-        guard item.category == .applicationCaches else { return true }
-        return item.evidenceTags.contains("installed-application")
+        switch item.category {
+        case .applicationCaches:
+            return item.evidenceTags.contains("installed-application")
+        case .largeFiles:
+            return LargeFileClassifier.restrictedTags.isDisjoint(with: item.evidenceTags)
+        default:
+            return true
+        }
+    }
+
+    /// 不具备批量资格、只能在图形界面逐项确认的条目说明（命令行跳过提示用）。
+    public static func guiOnlyItemsDescription(for module: ModuleIdentifier) -> String {
+        switch module {
+        case .largeFiles:
+            return "虚拟机磁盘、数据库、模型权重或工具状态文件"
+        default:
+            return "普通应用缓存"
+        }
     }
 
     /// 用户主动触发“全选”时，只选择通过批量资格与本地可执行性检查的项。

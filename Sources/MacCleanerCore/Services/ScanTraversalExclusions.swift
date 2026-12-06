@@ -21,4 +21,11 @@ public enum ScanTraversalExclusions {
     /// 递归扫描共用的完整排除集合。
     public static let common: Set<String> =
         repositoryDirectories.union(toolchainCacheDirectories)
+
+    /// 目录是否为已识别的项目构建产物（由项目构建产物模块负责）。
+    /// 目录名不在规则表里时不做任何系统调用。
+    public static func isProjectArtifact(path: String, name: String) -> Bool {
+        ProjectArtifactRules.directoryNames.contains(name)
+            && ProjectArtifactRules.match(artifactPath: path) != nil
+    }
 }

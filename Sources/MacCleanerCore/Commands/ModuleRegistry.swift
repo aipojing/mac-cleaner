@@ -56,7 +56,8 @@ public struct ModuleRegistry {
             ),
             LargeFileScannerModule(
                 scanRoot: homeDirectory?.path ?? DiskScanner.homeDirectory,
-                minAllocatedSize: largeFileMinimumAllocatedSize
+                minAllocatedSize: largeFileMinimumAllocatedSize,
+                homeDirectory: homeDirectory?.path
             ),
         ])
         return modules

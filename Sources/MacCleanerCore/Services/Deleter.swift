@@ -40,7 +40,7 @@ public struct Deleter: Sendable {
             onProgress?(item.displayName, index + 1, total)
 
             let target: DeletionGuard.ValidatedTarget
-            switch validate(item, with: guardrail) {
+            switch validate(item, with: guardrail, delegatedSubtrees: policy.delegatedSubtrees) {
             case .failure(let failure):
                 failed.append(failure)
                 continue
@@ -103,15 +103,19 @@ public struct Deleter: Sendable {
 
     private func validate(
         _ item: CleanableItem,
-        with guardrail: DeletionGuard
+        with guardrail: DeletionGuard,
+        delegatedSubtrees: [LargeFileProtectedZone]
     ) -> ValidationOutcome {
         let target: DeletionGuard.ValidatedTarget
         do {
             target = try guardrail.validatedTarget(path: item.path, expectedIdentity: item.fileIdentity)
         } catch let guardError as DeletionGuardError {
+            let zone = guardError == .protectedSubtree
+                ? delegatedZone(containing: item.path, in: delegatedSubtrees)
+                : nil
             return .failure(FailedItem(
                 path: item.path,
-                error: Self.describe(guardError),
+                error: zone?.rejectionMessage ?? Self.describe(guardError),
                 reason: Self.reason(for: guardError),
                 expectedSize: item.size
             ))
@@ -125,6 +129,29 @@ public struct Deleter: Sendable {
         }
 
         return .success(target)
+    }
+
+    /// 被受保护子树拒绝的目标若属于转交给专门模块的子树，返回该子树，
+    /// 用于让失败信息指向对应模块。与 guard 一样在解析后的路径空间比较。
+    private func delegatedZone(
+        containing path: String,
+        in zones: [LargeFileProtectedZone]
+    ) -> LargeFileProtectedZone? {
+        guard !zones.isEmpty else { return nil }
+        let candidates = [path, canonicalized(path)]
+        return zones.first { zone in
+            let roots = [zone.path, identityProvider.resolvedPath(zone.path)]
+            return roots.contains { root in
+                candidates.contains { LargeFileProtection.isInside(root: root, path: $0) }
+            }
+        }
+    }
+
+    /// 父目录解析符号链接后的路径（与 guard 的比较空间一致）；失败时原样返回。
+    private func canonicalized(_ path: String) -> String {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard let parent = try? identityProvider.canonicalParent(of: standardized) else { return standardized }
+        return (parent as NSString).appendingPathComponent((standardized as NSString).lastPathComponent)
     }
 
     /// 对验证过的规范化路径重新 lstat，比对扫描时记录的 mtime（纳秒）与 size。
