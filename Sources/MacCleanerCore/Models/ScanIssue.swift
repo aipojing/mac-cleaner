@@ -13,6 +13,8 @@ public struct ScanIssue: Sendable, Equatable, Codable {
         case invalidScanRoot = "invalid-scan-root"
         /// 工具报告的位置不安全（例如 GOMODCACHE 指向主目录），不产出条目
         case unsafeLocation = "unsafe-location"
+        /// 运行时（例如 docker 上下文对应的虚拟机）未运行或无法连接
+        case runtimeUnavailable = "runtime-unavailable"
     }
 
     public let path: String

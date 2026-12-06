@@ -21,14 +21,24 @@ public enum CleanupSelectionPolicy {
     /// 大文件中的虚拟机磁盘、数据库、模型权重与工具状态删除后果难以预估，
     /// 只能在图形界面逐项确认。
     public static func isBulkEligible(_ item: CleanableItem) -> Bool {
+        guard isSelectable(item) else { return false }
         switch item.category {
         case .applicationCaches:
             return item.evidenceTags.contains("installed-application")
         case .largeFiles:
             return LargeFileClassifier.restrictedTags.isDisjoint(with: item.evidenceTags)
+        case .docker:
+            // 容器运行时条目按动作判断：全部未使用镜像与已停止的容器只能逐项确认。
+            return ContainerRuntimeItem.reference(of: item)?.action.isBulkEligible ?? true
         default:
             return true
         }
+    }
+
+    /// 是否允许勾选。只作说明的条目（容器数据卷、未运行的运行时、
+    /// Docker Desktop 虚拟磁盘）可以展示，但任何入口都不能选中。
+    public static func isSelectable(_ item: CleanableItem) -> Bool {
+        !item.evidenceTags.contains(ContainerRuntimeItem.informationalTag)
     }
 
     /// 不具备批量资格、只能在图形界面逐项确认的条目说明（命令行跳过提示用）。
@@ -36,6 +46,8 @@ public enum CleanupSelectionPolicy {
         switch module {
         case .largeFiles:
             return "虚拟机磁盘、数据库、模型权重或工具状态文件"
+        case .docker:
+            return "容器镜像、已停止的容器或仅供说明的条目"
         default:
             return "普通应用缓存"
         }

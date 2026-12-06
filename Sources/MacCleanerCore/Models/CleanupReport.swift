@@ -9,6 +9,8 @@ public struct CleanupReport: Sendable {
     public let expectedSize: Int64
     /// 已验证永久删除后实际确认释放的大小。
     public let actualFreed: Int64
+    /// 需要告知用户的补充说明（例如容器虚拟机磁盘清理前后的宿主机占用）。
+    public let notes: [String]
 
     public init(
         module: ModuleIdentifier,
@@ -16,9 +18,11 @@ public struct CleanupReport: Sendable {
         failedItems: [FailedItem] = [],
         dryRun: Bool = false,
         expectedSize: Int64? = nil,
-        actualFreed: Int64? = nil
+        actualFreed: Int64? = nil,
+        notes: [String] = []
     ) {
         self.module = module
+        self.notes = notes
         self.deletedItems = deletedItems
         self.failedItems = failedItems
         self.dryRun = dryRun
@@ -84,6 +88,22 @@ public struct CleanedItem: Sendable {
             expectedSize: expectedSize,
             actualFreed: verified ? expectedSize : 0,
             verified: verified,
+            movedToTrash: false
+        )
+    }
+
+    /// 容器运行时 prune：没有文件可 stat，以 docker 报告的回收量为实际释放
+    /// （虚拟机内的空间；宿主机占用是否下降见报告说明）。无法解析时记为未验证。
+    public static func runtimePruned(
+        path: String,
+        expectedSize: Int64,
+        reclaimedBytes: Int64?
+    ) -> Self {
+        .init(
+            path: path,
+            expectedSize: expectedSize,
+            actualFreed: reclaimedBytes ?? 0,
+            verified: reclaimedBytes != nil,
             movedToTrash: false
         )
     }

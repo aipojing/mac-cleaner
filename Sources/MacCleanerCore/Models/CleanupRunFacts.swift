@@ -7,6 +7,8 @@ public struct CleanupRunFacts: Sendable {
     public let successCount: Int
     public let failureCount: Int
     public let failedItems: [FailedItem]
+    /// 各模块报告的补充说明，按报告顺序合并。
+    public let notes: [String]
 
     public init(reports: [CleanupReport], dryRun: Bool) {
         self.dryRun = dryRun
@@ -16,6 +18,7 @@ public struct CleanupRunFacts: Sendable {
         self.successCount = reports.reduce(0) { $0 + $1.successCount }
         self.failureCount = reports.reduce(0) { $0 + $1.failureCount }
         self.failedItems = reports.flatMap(\.failedItems)
+        self.notes = reports.flatMap(\.notes)
     }
 }
 
@@ -42,6 +45,7 @@ public enum CleanupCLIPresentation {
         lines.append(contentsOf: facts.failedItems.compactMap { failure in
             failure.recoveryPath.map { "需要恢复: \($0)" }
         })
+        lines.append(contentsOf: facts.notes)
         return lines
     }
 }
