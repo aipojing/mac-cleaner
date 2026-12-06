@@ -9,6 +9,7 @@ extension ModuleIdentifier {
         case .xcode: return "wrench.and.screwdriver.fill"
         case .aiToolCaches: return "cpu"
         case .applicationCaches: return "app.badge.fill"
+        case .projectArtifacts: return "folder.fill.badge.gearshape"
         case .largeFiles: return "doc.fill"
         case .duplicateFiles: return "doc.on.doc.fill"
         case .docker: return "shippingbox.fill"
@@ -24,6 +25,7 @@ extension ModuleIdentifier {
         case .xcode: return .indigo
         case .aiToolCaches: return .teal
         case .applicationCaches: return .orange
+        case .projectArtifacts: return .brown
         case .largeFiles: return .red
         case .duplicateFiles: return .pink
         case .docker: return .cyan

@@ -33,9 +33,13 @@ public struct DeletionPolicyCatalog: DeletionPolicyProviding {
     private let home: String
     private let protectedExactPaths: [String]
     private let protectedSubtrees: [String]
+    private let projectRoots: [String]
 
-    public init(home: String = DiskScanner.homeDirectory) {
+    /// - Parameter projectRoots: 项目构建产物模块当前生效的扫描根；
+    ///   nil 时为 `[home]`（与未配置扫描根时的默认值一致）。
+    public init(home: String = DiskScanner.homeDirectory, projectRoots: [String]? = nil) {
         self.home = home
+        self.projectRoots = projectRoots ?? [home]
         self.protectedExactPaths = ["/", home]
         self.protectedSubtrees = [
             "/System",
@@ -132,6 +136,9 @@ public struct DeletionPolicyCatalog: DeletionPolicyProviding {
                 }
             }
             return roots
+        case .projectArtifacts:
+            // 允许根等于当前生效的扫描根列表（命令行 --project-root 同样生效）
+            return projectRoots
         case .largeFiles, .duplicateFiles:
             return [home]
         }

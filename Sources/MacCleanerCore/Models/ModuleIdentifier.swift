@@ -6,6 +6,7 @@ public enum ModuleIdentifier: String, CaseIterable, Codable, Sendable {
     case xcode = "xcode"
     case aiToolCaches = "ai-caches"
     case applicationCaches = "app-caches"
+    case projectArtifacts = "project-artifacts"
     case largeFiles = "large-files"
     case duplicateFiles = "duplicate-files"
     case docker = "docker"
@@ -19,6 +20,7 @@ public enum ModuleIdentifier: String, CaseIterable, Codable, Sendable {
         case .xcode: return "Xcode"
         case .aiToolCaches: return "AI 工具缓存"
         case .applicationCaches: return "应用缓存"
+        case .projectArtifacts: return "项目构建产物"
         case .largeFiles: return "大文件"
         case .duplicateFiles: return "重复文件"
         case .docker: return "Docker"
@@ -39,6 +41,8 @@ public enum ModuleIdentifier: String, CaseIterable, Codable, Sendable {
             return "AI 编程助手和智能工具缓存"
         case .applicationCaches:
             return "~/Library/Caches 应用缓存"
+        case .projectArtifacts:
+            return "项目内可重建的构建产物（target/node_modules/.venv 等）"
         case .largeFiles:
             return "主目录下的大文件（默认阈值 100 MB）"
         case .duplicateFiles:
