@@ -20,6 +20,12 @@ public enum LargeFileClassifier {
     static let databaseExtensions: Set<String> = ["sqlite", "sqlite3", "db"]
     static let modelWeightExtensions: Set<String> = ["safetensors", "gguf", "ckpt", "pt", "onnx"]
     static let huggingFaceHubMarker = "/huggingface/hub/"
+    /// 任意位置的 HuggingFace 缓存仓库目录（其下 `blobs/` 存放实际内容）。
+    static let huggingFaceRepoMarkers = ["/hub/models--", "/hub/datasets--"]
+    /// 下载中文件的后缀（接在模型扩展名之后，如 `x.safetensors.partial`）。
+    static let downloadInProgressExtensions: Set<String> = ["partial", "incomplete", "part"]
+    /// Android 模拟器镜像：`system-images/` 之下或 `.avd/` 目录内的 `*.img`。
+    static let emulatorImageExtension = "img"
 
     /// 返回受限标签；不属于四类时返回 nil。
     public static func restrictedKind(path: String, home: String) -> String? {
@@ -29,14 +35,38 @@ public enum LargeFileClassifier {
 
         if isVMDisk(path: path, fileName: fileName, ext: ext, home: base) { return vmDiskTag }
         if databaseExtensions.contains(ext) || isRegularFile(path + "-wal") { return databaseTag }
-        if modelWeightExtensions.contains(ext) || path.contains(huggingFaceHubMarker) { return modelWeightsTag }
+        if isModelWeights(path: path, fileName: fileName, ext: ext) { return modelWeightsTag }
         if isUnderTopLevelHiddenDirectory(path: path, home: base) { return toolStateTag }
         return nil
     }
 
     static func isVMDisk(path: String, fileName: String, ext: String, home: String) -> Bool {
         if vmRuntimeDirectories.contains(where: { path.hasPrefix("\(home)/\($0)/") }) { return true }
+        if ext == emulatorImageExtension, isAndroidEmulatorLocation(path) { return true }
         return vmDiskExtensions.contains(ext) || vmDiskFileNames.contains(fileName)
+    }
+
+    static func isModelWeights(path: String, fileName: String, ext: String) -> Bool {
+        if modelWeightExtensions.contains(ext) || path.contains(huggingFaceHubMarker) { return true }
+        if isHuggingFaceBlob(path) { return true }
+        // 下载中的模型：去掉下载中后缀后仍是模型扩展名
+        guard downloadInProgressExtensions.contains(ext) else { return false }
+        let innerExt = ((fileName as NSString).deletingPathExtension as NSString).pathExtension.lowercased()
+        return modelWeightExtensions.contains(innerExt)
+    }
+
+    /// `.../hub/models--<org>--<name>/.../blobs/<hash>` 或 `datasets--` 同构路径。
+    private static func isHuggingFaceBlob(_ path: String) -> Bool {
+        huggingFaceRepoMarkers.contains { marker in
+            guard let range = path.range(of: marker) else { return false }
+            return path[range.upperBound...].contains("/blobs/")
+        }
+    }
+
+    private static func isAndroidEmulatorLocation(_ path: String) -> Bool {
+        if path.contains("/system-images/") { return true }
+        let directories = path.split(separator: "/").dropLast()
+        return directories.contains { $0.hasSuffix(".avd") }
     }
 
     /// 路径位于主目录第一层隐藏目录之下（`~/.x/...`），主目录第一层的隐藏文件本身不算。
