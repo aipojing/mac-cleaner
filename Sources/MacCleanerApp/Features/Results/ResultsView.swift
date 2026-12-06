@@ -276,7 +276,8 @@ struct ResultsView: View {
                                 },
                                 onCancelAnalysis: {
                                     Task { await viewModel.cancelAIAnalysis() }
-                                }
+                                },
+                                isIncludedByParent: viewModel.isIncludedBySelectedParent(item)
                             )
                             .padding(.leading, 40)
                             .padding(.trailing, 20)
@@ -451,7 +452,8 @@ struct ResultsView: View {
                                         },
                                         onCancelAnalysis: {
                                             Task { await viewModel.cancelAIAnalysis() }
-                                        }
+                                        },
+                                        isIncludedByParent: viewModel.isIncludedBySelectedParent(item)
                                     )
                                     .padding(.leading, 40)
                                     .padding(.trailing, 20)

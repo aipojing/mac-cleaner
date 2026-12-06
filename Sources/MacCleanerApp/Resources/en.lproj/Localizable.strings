@@ -117,3 +117,16 @@
 /* === AppCommands === */
 "新建扫描" = "New Scan";
 "偏好设置…" = "Preferences…";
+
+/* === Project Artifacts === */
+"已包含" = "Included";
+"已由选中的父条目包含，清理时只删除父目录一次" = "Included by the selected parent item; only the parent folder is deleted";
+"扫描目录" = "Scan Folders";
+"项目构建产物扫描目录" = "Project Build Artifact Scan Folders";
+"未配置时扫描整个主目录" = "When none are configured, the whole home folder is scanned";
+"添加目录…" = "Add Folder…";
+"互相包含的目录只扫描最外层。系统目录与 ~/Library 不能作为扫描目录。" = "Nested folders are scanned only once from the outermost one. System folders and ~/Library cannot be scan folders.";
+"无法保存扫描目录：%@" = "Unable to save scan folders: %@";
+"扫描时会被忽略：%@" = "Ignored during scan: %@";
+"移除" = "Remove";
+"选择要扫描项目构建产物的目录" = "Choose folders to scan for project build artifacts";

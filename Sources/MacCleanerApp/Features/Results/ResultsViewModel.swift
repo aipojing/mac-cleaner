@@ -700,6 +700,8 @@ final class ResultsViewModel {
     }
 
     func toggleItem(_ item: CleanableItem) {
+        // 已被选中的父条目包含的子条目禁用勾选（清理时只删父目录一次）
+        guard !isIncludedBySelectedParent(item) else { return }
         if selectedItemIDs.contains(item.id) {
             selectedItemIDs.remove(item.id)
         } else {
@@ -722,5 +724,10 @@ final class ResultsViewModel {
 
     func isSelected(_ item: CleanableItem) -> Bool {
         selectedItemIDs.contains(item.id)
+    }
+
+    /// 条目路径是否被另一已选条目覆盖（如 Rust incremental 子条目的父 target）。
+    func isIncludedBySelectedParent(_ item: CleanableItem) -> Bool {
+        CandidateCoverage.coveringItem(of: item, in: selectedItems) != nil
     }
 }

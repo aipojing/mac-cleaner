@@ -3,6 +3,7 @@ import Foundation
 enum SettingsTab: String {
     case appearance
     case language
+    case projectRoots
     case ai
 }
 

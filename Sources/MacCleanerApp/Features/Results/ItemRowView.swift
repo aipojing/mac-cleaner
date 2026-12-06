@@ -12,23 +12,42 @@ struct ItemRowView: View {
     let onAnalyze: () -> Void
     let onReanalyze: () -> Void
     let onCancelAnalysis: () -> Void
+    /// 已被选中的父条目包含：显示“已包含”并禁用勾选。
+    var isIncludedByParent: Bool = false
 
     @State private var showAI = false
+
+    private var checkboxSymbol: String {
+        if isIncludedByParent { return "checkmark.circle" }
+        return isSelected ? "checkmark.circle.fill" : "circle"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 Button(action: onToggle) {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: checkboxSymbol)
                         .font(.title3)
-                        .foregroundStyle(isSelected ? .blue : .secondary)
+                        .foregroundStyle(isSelected && !isIncludedByParent ? .blue : .secondary)
                 }
                 .buttonStyle(.plain)
+                .disabled(isIncludedByParent)
+                .help(isIncludedByParent ? Text("已由选中的父条目包含，清理时只删除父目录一次") : Text(""))
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.displayName)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(item.displayName)
+                            .fontWeight(.medium)
+                            .lineLimit(1)
+                        if isIncludedByParent {
+                            Text("已包含")
+                                .font(.caption2)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.quaternary, in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
 
                     Text(displayPath)
                         .font(.caption)
@@ -55,7 +74,10 @@ struct ItemRowView: View {
                 .help("在 Finder 中显示")
             }
             .contentShape(Rectangle())
-            .onTapGesture(perform: onToggle)
+            .onTapGesture {
+                guard !isIncludedByParent else { return }
+                onToggle()
+            }
 
             // AI 卡片：本地 guard 的不可执行状态优先展示
             if let assessment = assessmentState?.assessment {
