@@ -116,6 +116,22 @@ struct TraversalSnapshotEquivalenceTests {
         }
     }
 
+    @Test("A4.5 默认模式：identities 只含目录路径")
+    func defaultModeIdentitiesContainOnlyDirectories() async throws {
+        try await withEquivalenceFixture { root in
+            let snapshot = try await TraversalSnapshotBuilder(
+                executor: FileTraversalExecutor(maxConcurrentJobs: 1)
+            ).build(root: root)
+            let nonDirectories = snapshot.identities
+                .filter { $0.value.kind != .directory }
+                .keys.map { relative($0, root: root) }
+                .sorted()
+            #expect(nonDirectories.isEmpty)
+            let lines = snapshot.identities.keys.map { relative($0, root: root) }.sorted()
+            #expect(lines == Self.expectedDirectoryIdentities)
+        }
+    }
+
     @Test("A4.5 residualPhysicalObjects 模式输出与改动前逐字段一致")
     func residualModeMatchesBaseline() async throws {
         try await withEquivalenceFixture { root in

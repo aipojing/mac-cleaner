@@ -14,7 +14,8 @@ import Foundation
 /// 语义与改动前逐项一致（见 `TraversalSnapshotEquivalenceTests`）：
 /// - `entryCount` 统计非目录条目与无法读取/无法 stat 的条目，目录本身不计；
 /// - 无法读取的目录（`FTS_DNR`）记为不完整的零值测量，父目录也标记为不完整；
-/// - 默认记账模式与 `residualPhysicalObjects` 模式都记录每个条目的身份
+/// - 默认记账模式的 `identities` 只含目录（含无法读取的目录）；
+///   `residualPhysicalObjects` 模式额外记录每个非目录条目的身份，输出与改动前一致
 ///   （见 `recordEntryIdentity`）。
 struct TraversalSnapshotAccumulator {
     private struct DirectoryFrame {
@@ -56,7 +57,7 @@ struct TraversalSnapshotAccumulator {
         case FTS_DNR, FTS_ERR, FTS_NS:
             recordUnreadable(entry, level: level, info: info)
         default:
-            if let statPointer = entry.pointee.fts_statp {
+            if objectAccounting == .residualPhysicalObjects, let statPointer = entry.pointee.fts_statp {
                 recordEntryIdentity(path: path(of: entry, level: level), statPointer.pointee, kind: .other)
             }
             addToParent(bytes: 0, level: level)
@@ -115,9 +116,9 @@ struct TraversalSnapshotAccumulator {
     ) {
         let value = entry.pointee.fts_statp.pointee
         let bytes = ledger.countedBytes(value)
-        let objectPath = path(of: entry, level: level)
-        recordEntryIdentity(path: objectPath, value, kind: kind)
         if objectAccounting == .residualPhysicalObjects {
+            let objectPath = path(of: entry, level: level)
+            recordEntryIdentity(path: objectPath, value, kind: kind)
             objectRecords.append(TraversalObjectRecord(
                 path: objectPath,
                 device: UInt64(value.st_dev),
@@ -181,9 +182,11 @@ struct TraversalSnapshotAccumulator {
         level == 0 ? root : String(cString: entry.pointee.fts_path)
     }
 
-    /// 记录非目录条目的身份。改动前的实现在两种记账模式下都记录，
-    /// 现有测试（`TraversalSnapshotStoreTests`）依赖默认模式下的文件身份，因此保留。
+    /// 记录非目录条目的身份，只在 `residualPhysicalObjects` 模式下进行。
+    /// 默认模式的读者（`TraversalSnapshotStore` 的测量、候选身份由 `FileMetadataIndex` 单独读取）
+    /// 只需要目录身份；逐文件记录会让快照内存随文件数线性增长。
     private mutating func recordEntryIdentity(path: String, _ value: stat, kind: FileObjectKind) {
+        guard objectAccounting == .residualPhysicalObjects else { return }
         identities[path] = Self.identity(value, kind: kind)
     }
 

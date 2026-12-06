@@ -96,7 +96,15 @@ struct TraversalSnapshotStoreTests {
 
             #expect(measurement.allocatedBytes == expectedBytes)
             #expect(measurement.entryCount == 2)
-            #expect(snapshot.identities[original.path] == snapshot.identities[hardLink.path])
+            // 默认记账模式只记录目录身份（A4.5）；文件身份相等改在 residual 模式下断言。
+            #expect(snapshot.identities[original.path] == nil)
+            #expect(snapshot.identities[hardLink.path] == nil)
+            let residual = try await TraversalSnapshotBuilder(
+                objectAccounting: .residualPhysicalObjects
+            ).build(root: root.path)
+            #expect(residual.measurement(at: root.path)?.allocatedBytes == expectedBytes)
+            let originalIdentity = try #require(residual.identities[original.path])
+            #expect(originalIdentity == residual.identities[hardLink.path])
         }
     }
 
@@ -117,8 +125,17 @@ struct TraversalSnapshotStoreTests {
             let measurement = try #require(snapshot.measurement(at: root.path))
 
             #expect(measurement.allocatedBytes == expectedBytes)
-            #expect(snapshot.identities[symbolicLink.path]?.kind == .symbolicLink)
+            // 默认记账模式只记录目录身份（A4.5）：符号链接与目标都不在 identities 里。
+            #expect(snapshot.identities[symbolicLink.path] == nil)
             #expect(snapshot.identities[target.path] == nil)
+            // residual 模式仍记录链接本身、不跟随目标，大小按链接本身计。
+            let residual = try await TraversalSnapshotBuilder(
+                objectAccounting: .residualPhysicalObjects
+            ).build(root: root.path)
+            #expect(residual.measurement(at: root.path)?.allocatedBytes == expectedBytes)
+            #expect(residual.identities[symbolicLink.path]?.kind == .symbolicLink)
+            #expect(residual.identities[symbolicLink.path]?.inode == UInt64(linkMetadata.st_ino))
+            #expect(residual.identities[target.path] == nil)
         }
     }
 
@@ -141,7 +158,10 @@ struct TraversalSnapshotStoreTests {
             #expect(lstat(file.path, &metadata) == 0)
             #expect(residual.objectRecords.first?.device == UInt64(metadata.st_dev))
             #expect(residual.objectRecords.first?.inode == UInt64(metadata.st_ino))
-            #expect(ordinary.identities[file.path]?.inode == UInt64(metadata.st_ino))
+            // 默认记账模式只记录目录身份（A4.5）；文件身份只在 residual 模式下记录。
+            #expect(ordinary.identities[file.path] == nil)
+            #expect(ordinary.identities[root.path]?.kind == .directory)
+            #expect(residual.identities[file.path]?.inode == UInt64(metadata.st_ino))
         }
     }
 
