@@ -1,9 +1,14 @@
 import Foundation
 
 public struct ModuleRegistry {
+    /// - Parameters:
+    ///   - projectRoots: 项目构建产物扫描根覆盖（命令行 `--project-root`）；nil 时读取配置。
+    ///   - projectIncrementalMinimumSize: Rust incremental 子条目阈值（默认 1 GB）。
     public static func allModules(
         largeFileMinimumAllocatedSize: Int64 = LargeFileScannerModule.defaultMinimumAllocatedSize,
-        homeDirectory: URL? = nil
+        homeDirectory: URL? = nil,
+        projectRoots: [String]? = nil,
+        projectIncrementalMinimumSize: Int64 = ProjectArtifactsModule.defaultMinimumIncrementalSize
     ) -> [any CleanerModule] {
         let applicationCatalogStore: ApplicationCatalogStore
         if let homeDirectory {
@@ -44,6 +49,11 @@ public struct ModuleRegistry {
             DockerModule(homeDirectory: homeDirectory),
             SystemLogsModule(homeDirectory: homeDirectory),
             androidModule,
+            ProjectArtifactsModule(
+                homeDirectory: homeDirectory,
+                rootOverrides: projectRoots,
+                minimumIncrementalSize: projectIncrementalMinimumSize
+            ),
             LargeFileScannerModule(
                 scanRoot: homeDirectory?.path ?? DiskScanner.homeDirectory,
                 minAllocatedSize: largeFileMinimumAllocatedSize
@@ -63,12 +73,16 @@ public struct ModuleRegistry {
     public static func modules(
         for ids: [ModuleIdentifier],
         largeFileMinimumAllocatedSize: Int64 = LargeFileScannerModule.defaultMinimumAllocatedSize,
-        homeDirectory: URL? = nil
+        homeDirectory: URL? = nil,
+        projectRoots: [String]? = nil,
+        projectIncrementalMinimumSize: Int64 = ProjectArtifactsModule.defaultMinimumIncrementalSize
     ) -> [any CleanerModule] {
         let idSet = Set(ids)
         return allModules(
             largeFileMinimumAllocatedSize: largeFileMinimumAllocatedSize,
-            homeDirectory: homeDirectory
+            homeDirectory: homeDirectory,
+            projectRoots: projectRoots,
+            projectIncrementalMinimumSize: projectIncrementalMinimumSize
         )
             .filter { idSet.contains($0.identifier) }
     }
