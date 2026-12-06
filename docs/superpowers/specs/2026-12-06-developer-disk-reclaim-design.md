@@ -224,8 +224,19 @@ Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出�
 | 改动前 | 25.4–29.5 秒 | 15.33–15.61 秒 | 4.5–5.4 秒 | 186 MB |
 | 热路径改写后（`.utility`） | 10.3–10.9 秒 | 0.55–0.59 秒 | 4.1–4.4 秒 | 139 MB |
 | 再加 `.userInitiated`（即最终提交的遍历代码） | 7.8–8.9 秒 | 0.52–0.56 秒 | 3.4–3.7 秒 | 139 MB |
-| 试验：默认模式只记录目录身份（未提交） | 9.3–9.7 秒 | 0.18–0.22 秒 | 3.9–4.3 秒 | 31 MB |
+| 试验：默认模式只记录目录身份（当时未提交，见下方复测） | 9.3–9.7 秒 | 0.18–0.22 秒 | 3.9–4.3 秒 | 31 MB |
 | 对照：`du -sk` | 7.4–8.6 秒 | 0.11–0.12 秒 | 3.3–3.8 秒 | 1.5 MB |
+
+**A4.4 / A4.5 复测（2026-12-07，默认模式只记录目录身份已提交）**：同一棵合成树（重新生成，50 万个文件条目、51,011 个目录、1 万个硬链接，`du -sk` 为 1,000,000 KB），三个 release 二进制在同一时段交替各跑 3 次；负载平均值 7–13。
+
+| 版本 | 墙钟 | 用户态 CPU | 系统态 CPU | 峰值常驻内存（基准自报 / `time -l`） |
+|---|---|---|---|---|
+| 改动前（`8091d31`） | 22.96–23.00 秒 | 15.28–15.35 秒 | 3.07–3.09 秒 | 185.1 MB / 194.1 MB |
+| 保留文件身份（`f6dd4b4`） | 6.35–6.50 秒 | 0.45 秒 | 2.65–2.69 秒 | 146.3 MB / 153.4 MB |
+| 只记录目录身份（最终提交） | 6.06–6.15 秒 | 0.15 秒 | 2.65–2.67 秒 | 31.6 MB / 33.2 MB |
+| 对照：`du -sk`（2 次） | 6.13–6.15 秒 | 0.09 秒 | 2.75–2.78 秒 | 1.5 MB |
+
+峰值常驻内存比改动前下降 83%（185.1 → 31.6 MB），A4.4 达标；用户态 CPU 下降 99%。三个版本的 `allocated_bytes`（1,024,000,000）、`entry_count`（500,000）、目录数与访问条目数（551,011）完全一致。A4.5 由 `TraversalSnapshotEquivalenceTests` 的“默认模式：identities 只含目录路径”与“residualPhysicalObjects 模式输出与改动前逐字段一致”两项覆盖，达标。
 
 回退测量路径（`DiskScanner.directorySizeAsync`，同一棵树）：改动前 9.9–10.5 秒、用户态 0.50 秒、峰值内存 69 MB；改动后 9.2–9.7 秒、用户态 0.12–0.13 秒、7.6 MB。
 
@@ -255,7 +266,7 @@ Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出�
 
 **与本节原设计不一致之处**：
 
-- 默认记账模式仍记录每个文件的身份，没有做到“`identities` 只含目录路径”（A4.5 的前半句）。现有测试 `TraversalSnapshotStoreTests.symbolicLinksAreRecordedWithoutFollowingTargets` 与 `physicalObjectAccountingIsOptInForResidualDiscoveryOnly` 断言默认模式能读到文件与符号链接的身份，按“不改现有测试断言”的约束保留，待决定。上表“只记录目录身份”一行是同一提交上的试验构建：峰值内存 186 → 31 MB（−83%），用户态 CPU 再降到 0.2 秒；保留文件身份时峰值内存只降到 139 MB（−25%），A4.4 未达标。真实 `dev-caches` 扫描改动后峰值内存仍有 1.17 GB，推断同样主要来自这张表（未单独测量）。
+- （已解决）上一轮默认记账模式仍记录每个文件的身份。现已按本节设计改为只记录目录身份，复测数据见上文“A4.4 / A4.5 复测”。为此修改了 `TraversalSnapshotStoreTests` 中三处断言（`hardLinksWithSameDeviceAndInodeCountOnce`、`symbolicLinksAreRecordedWithoutFollowingTargets`、`physicalObjectAccountingIsOptInForResidualDiscoveryOnly`）：默认模式改为断言不含文件与符号链接身份，原有意图（硬链接身份相等、符号链接不跟随目标且大小按链接本身计、文件 inode 正确）改在 `residualPhysicalObjects` 模式下断言。生产代码中读 `identities` 的只有 `ResidualDiscoverySnapshotBuilder`（使用 residual 模式，且只按目录候选路径读取）。真实 `dev-caches` 扫描的峰值内存未在本次复测。
 - 增加了两处本节没有列出的改动，均有单独提交：遍历线程 QoS 从 `.utility` 改为 `.userInitiated`；并发度从 2 改为 4（见上）。
 - Rust `incremental` 不再单独测量：`TraversalSnapshotStore.measurements(at:including:)` 在测量 `target` 的同一次遍历里给出子目录大小（每个子目录各自做硬链接去重，结果与单独遍历一致）。
 - `DiskScanner.largeFiles(under:)` 未改：生产代码没有调用方，只有测试使用。
