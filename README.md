@@ -34,7 +34,7 @@ DevClean 帮助开发者找出 Xcode、模拟器、包管理器、Docker、AI �
 | Xcode | `xcode` | DerivedData、Archives、DeviceSupport |
 | AI 工具缓存 | `ai-caches` | AI 编程助手和智能工具的本地缓存 |
 | 应用缓存 | `app-caches` | `~/Library/Caches` 中的应用缓存 |
-| Docker | `docker` | Docker Desktop 磁盘镜像与缓存候选 |
+| Docker | `docker` | Docker Desktop / Colima / OrbStack：按 docker 上下文统计构建缓存、悬空镜像、全部未使用镜像、已停止的容器（数据卷只展示）；Docker Desktop 缓存与日志 |
 | 系统日志 | `system-logs` | 应用日志、诊断报告、崩溃日志 |
 | Android SDK | `android-sdk` | 旧版 platforms、build-tools、NDK、system images 与 AVD |
 | 项目构建产物 | `project-artifacts` | 项目内可重建目录：Rust/Maven `target`、`node_modules`、`.venv`、`.next`、`.dart_tool`、Gradle `build`/`.gradle`、`Pods`、SwiftPM `.build`；必须有同级清单文件等证据才识别，Rust 的 `incremental` 增量缓存（≥1 GB）另列子条目 |
@@ -130,8 +130,13 @@ open MacCleaner.xcodeproj
 6. **模拟器命令验证**：iOS 模拟器不经过 `DeletionGuard` 或 stage；它严格解析 UDID / runtime
    identifier，并在 `simctl delete` 前后读取 authoritative `simctl` 状态。只有命令成功且对应
    identifier 已消失才报告为 verified。
-7. **Docker 磁盘镜像只提示**：磁盘镜像可在 dry-run 中预览；non-dry 不删除它，而是返回
-   Docker Desktop 人工处理提示。Docker 常规缓存、日志与 buildx 路径才进入文件路径删除链。
+7. **容器运行时只走 docker 命令**：扫描对每个 `docker context` 只执行只读的
+   `docker --context <名称> system df`，从不启动运行时；上下文无法连接时显示“未运行”说明条目并记入扫描问题。
+   清理只执行 `docker --context <名称> builder prune -f`、`image prune -f`、`image prune -a -f`、
+   `container prune -f` 四种命令，任何代码路径都不会删除数据卷；“全部未使用镜像”和“已停止的容器”
+   只能在图形界面逐项勾选。Colima 清理后会测量虚拟机磁盘文件的宿主机占用，没有下降时在该 profile
+   内执行一次 `fstrim -a` 并报告前后数值。Docker Desktop 磁盘镜像（`Docker.raw`）只作说明、不可勾选；
+   Docker 常规缓存、日志与 buildx 路径才进入文件路径删除链。
 8. **AI 无删除权限**：AI 只提供分析、解释和建议，不参与删除策略或执行。
 
 部分类型的清理会移入废纸篓，另一些缓存和构建产物会按模块策略直接移除。因此，预览结果是实际清理前不可省略的一步。

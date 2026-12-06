@@ -302,6 +302,49 @@ Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出�
 
 现有 Docker Desktop 的 `buildx`、应用缓存、日志条目保持不变。`Docker.raw` 条目改为纯说明，不再进入清理列表后再报失败。
 
+### M5 实施记录（2026-12-07）
+
+实现位置：`ContainerRuntimeScanner`（扫描）、`ContainerRuntimeCleaner`（清理与 Colima 宿主机磁盘检查）、`ContainerRuntimeItem`（虚拟条目编码）、`DockerOutputParser`、`ContainerPruneAction`（命令唯一来源）、`ContainerToolLocating`，由 `DockerModule` 接入。
+
+与上文设计的细化与偏差：
+
+- **虚拟路径**：`docker-context:<上下文>/<动作>`。最初用 `docker-context://`，真机扫描发现 `CandidateMerger` 用 `standardizingPath` 规范化路径，双斜杠被合并，清理时无法再识别条目；改为规范化的不动点，并加了回归测试（`virtualPathsSurviveMerging`）。
+- **悬空镜像的大小**：`system df` 汇总不给悬空镜像，只在镜像可回收量大于 0 时再执行一次 `system df -v --format json`，统计“无仓库名与标签、未被容器使用”的镜像的 `UniqueSize`（该字段异常为负数时退回 `Size - SharedSize`）。悬空镜像挂在“全部未使用镜像”之下（带 `sub-artifact`），模块合计不重复计数，两者同选时只执行 `image prune -a -f`。
+- **数据卷**：每个上下文一条说明条目（大小记 0，名称里给出 docker 报告的占用），不可选择。
+- **说明条目**：数据卷、`runtime-stopped`、Docker Desktop `Docker.raw` 都带 `informational` 标签；`CleanupSelectionPolicy.isSelectable` 为 false，图形界面禁用勾选、交互式命令行不列出，`clean` 也会拒绝。
+- **同一端点的多个上下文**只统计第一个，避免重复计数与重复清理。
+- **宿主机空间**：Colima 上下文清理成功后测量 `~/.colima/_lima/_disks/<实例>/datadisk` 的分配大小（`st_blocks × 512`）；没有下降时执行 `colima ssh --profile <profile> -- sudo fstrim -a` 并再测一次，前后数值写入 `CleanupReport.notes`（命令行与图形界面都展示）。是否真的需要 fstrim 尚待 A5.7 实测确认；目前按“未下降才执行”实现。
+- **待确认**：`docker builder prune -f`（不带 `-a`）只清理悬空构建缓存，而条目大小取 `system df` 的 Build Cache 可回收量（全部未使用缓存），实际释放可能小于显示值。清理报告的“实际释放”取 docker 输出的 `Total reclaimed space`，差异会如实显示。A5.7 实测时一并观察。
+- **风险**：`ShellExecutor` 没有超时，daemon 卡死（而不是未运行）时扫描会一直等待。
+
+验收状态：
+
+| 编号 | 状态 | 依据 |
+|---|---|---|
+| A5.1 | 通过 | `ContainerRuntimeScanTests.producesItemsPerContextWithReportedSizes`、`volumesAreInformationalOnly` |
+| A5.2 | 通过 | `unreachableContextProducesStoppedItem`、`throwingContextCommandIsRecorded` |
+| A5.3 | 通过 | `ContainerRuntimeCleanTests.buildCacheUsesContextScopedBuilderPrune` |
+| A5.4 | 通过 | `bulkEligibilityFollowsDesign` |
+| A5.5 | 通过 | `noCommandEverTouchesVolumes`（对全部条目类型执行清理，检查实际执行的命令与 `ContainerPruneAction` 全部参数） |
+| A5.6 | 通过 | `colimaDirectoryMakesModuleAvailable` |
+| A5.7 | 未执行 | 会改动真实容器数据，待用户确认后执行，步骤见下 |
+
+**参考机器只读对照**（2026-12-07，Docker CLI 29.4.0，Colima 两个 profile 均在运行）：
+
+| 上下文 | `system df` 镜像可回收 | 容器可回收 | 数据卷占用 | 构建缓存可回收 | 扫描条目 |
+|---|---|---|---|---|---|
+| `colima` | 17.66GB | 156.4MB | 11.27GB | 96.25MB | 构建缓存 96,250,000；全部未使用镜像 17,660,000,000；悬空镜像 30,610,000；已停止的容器 156,400,000；数据卷说明 |
+| `colima-server-deploy` | 4.39GB | 0B | 0B | 3.296GB | 构建缓存 3,296,000,000；全部未使用镜像 4,390,000,000 |
+| `default`（`/var/run/docker.sock`） | 无法连接 | — | — | — | `runtime-stopped` 说明条目 + issue |
+
+`scan --modules docker` 模块合计 25,599,555,216 字节 = 上表各可回收条目 + `~/.docker/buildx`（905,216），悬空镜像未重复计入。宿主机 `du -sk`：`colima` datadisk 38,755,356 KB，`colima-server-deploy` datadisk 6,687,440 KB。`clean --profile 开发环境瘦身 --dry-run --yes` 只纳入两条构建缓存与悬空镜像（另跳过 5 项需逐项确认的条目），未执行任何 docker 清理命令。
+
+**A5.7 待执行步骤**（建议用构建缓存较大的 `colima-server-deploy`）：
+
+1. 清理前：`docker --context colima-server-deploy system df`；`du -sk ~/.colima/_lima/_disks/colima-server-deploy/datadisk`。
+2. 在图形界面只勾选“colima-server-deploy：构建缓存”执行清理（会依次执行 `docker --context colima-server-deploy builder prune -f`，再按需执行 `colima ssh --profile server-deploy -- sudo fstrim -a`，清理完成页显示宿主机占用前后数值）；或手动执行同样两条命令。
+3. 清理后：重复第 1 步的两条命令，若执行了 fstrim 再测一次 `du`，把三组数值与 `Total reclaimed space` 记入本节。
+
 ## 六、AI 工具数据
 
 清单调整（`AIToolCachesModule.makeTools`）：
