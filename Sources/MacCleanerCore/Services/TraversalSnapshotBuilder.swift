@@ -75,7 +75,8 @@ public struct TraversalSnapshotBuilder: TraversalSnapshotBuilding, Sendable {
         return state.snapshot()
     }
 
-    private static func incompleteSnapshot(
+    /// 根无法打开时（`strdup` / `fts_open` 失败）的未完成零值快照。
+    static func incompleteSnapshot(
         root: String,
         objectAccounting: TraversalObjectAccounting
     ) -> TraversalSnapshot {
