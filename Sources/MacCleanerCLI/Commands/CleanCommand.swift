@@ -180,7 +180,8 @@ public struct CleanCommand: AsyncParsableCommand {
             allItems.append(contentsOf: selectedItems)
             print("  扫描 \(filtered.module.displayName)... \(ANSIStyle.green)✔\(ANSIStyle.reset) \(filtered.items.count) 项候选")
             if skippedCount > 0 {
-                print("    已跳过 \(skippedCount) 项普通应用缓存（需在图形界面逐项确认）")
+                let skippedKind = CleanupSelectionPolicy.guiOnlyItemsDescription(for: filtered.module)
+                print("    已跳过 \(skippedCount) 项\(skippedKind)（需在图形界面逐项确认）")
             }
             if filtered.module == .projectArtifacts {
                 print("    按活动时间与范围筛选后纳入 \(selectedItems.count) 项（\(projectSelectionDescription)）")
