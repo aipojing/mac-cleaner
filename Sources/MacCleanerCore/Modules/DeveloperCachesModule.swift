@@ -26,7 +26,8 @@ public struct DeveloperCachesModule: CleanerModule {
             "\(home)/.m2/repository",
             "\(home)/.npm",
             "\(home)/Library/Caches/Yarn",
-            "\(home)/Library/pnpm",
+            "\(home)/Library/pnpm/store",
+            "\(home)/.local/share/pnpm/store",
             "\(home)/Library/Caches/pnpm",
             "\(home)/.cocoapods",
             "\(home)/.pub-cache",
@@ -55,7 +56,8 @@ public struct DeveloperCachesModule: CleanerModule {
             "\(home)/.m2",
             "\(home)/.npm",
             "\(home)/Library/Caches/Yarn",
-            "\(home)/Library/pnpm",
+            "\(home)/Library/pnpm/store",
+            "\(home)/.local/share/pnpm/store",
             "\(home)/.cocoapods",
             "\(home)/.pub-cache",
             "\(home)/.cargo",
@@ -217,7 +219,9 @@ public struct DeveloperCachesModule: CleanerModule {
     private func scanPnpm(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
         let paths = [
-            ("\(home)/Library/pnpm", "pnpm store"),
+            // ~/Library/pnpm 是 PNPM_HOME（含 pnpm 自身与全局包），只有 store 子目录是缓存
+            ("\(home)/Library/pnpm/store", "pnpm store"),
+            ("\(home)/.local/share/pnpm/store", "pnpm store"),
             ("\(home)/Library/Caches/pnpm", "pnpm 缓存"),
         ]
         for (path, name) in paths {
