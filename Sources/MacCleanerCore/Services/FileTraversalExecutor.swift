@@ -55,9 +55,12 @@ public final class FileTraversalExecutor: @unchecked Sendable {
         case finishing
     }
 
+    /// 扫描由用户发起并等待结果，使用 `.userInitiated`。`.utility` 在 Apple Silicon 上
+    /// 倾向调度到能效核，且文件系统元数据读取会被节流；M4 实测（release，同机交替运行）
+    /// 完整扫描 194 秒 → 151 秒，仅大文件 89 秒 → 71 秒，CPU 时间基本不变。
     private let queue = DispatchQueue(
         label: "MacCleaner.BlockingFileTraversal",
-        qos: .utility,
+        qos: .userInitiated,
         attributes: .concurrent
     )
     private let workerQueueKey = DispatchSpecificKey<UUID>()
