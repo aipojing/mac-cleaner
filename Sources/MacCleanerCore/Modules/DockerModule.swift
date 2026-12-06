@@ -10,18 +10,25 @@ public struct DockerModule: CleanerModule {
     private let shell: ShellExecutor
     private let identityProvider: any FileIdentityProviding
     private let toolLocator: any ContainerToolLocating
+    private let scanCommandTimeout: Duration
+
+    /// 扫描类 docker 命令（`context ls`、`system df`）的默认时限。
+    public static let defaultScanCommandTimeout: Duration = .seconds(15)
 
     /// - Parameters:
     ///   - shell: 外部命令执行器。nil 时：真实主目录用 `ProcessRunner`，
     ///     替代主目录（隔离运行）按命令不可用处理。
     ///   - toolLocator: docker / colima 定位。nil 时：真实主目录按 PATH 与常见
     ///     安装位置查找，替代主目录视为未安装。
+    ///   - scanCommandTimeout: 扫描类命令的时限；prune 等清理命令不受此限制。
     public init(
         homeDirectory: URL? = nil,
         shell: ShellExecutor? = nil,
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
-        toolLocator: (any ContainerToolLocating)? = nil
+        toolLocator: (any ContainerToolLocating)? = nil,
+        scanCommandTimeout: Duration = DockerModule.defaultScanCommandTimeout
     ) {
+        self.scanCommandTimeout = scanCommandTimeout
         let isolated = homeDirectory != nil
         self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.shell = shell ?? (isolated ? UnavailableShellExecutor() : ProcessRunner())
@@ -150,7 +157,8 @@ public struct DockerModule: CleanerModule {
         let fileItems = await context.recordIdentities(of: items)
         let runtime = try await ContainerRuntimeScanner(
             shell: shell,
-            docker: toolLocator.dockerExecutable
+            docker: toolLocator.dockerExecutable,
+            commandTimeout: scanCommandTimeout
         ).scan()
         return ScanResult(
             module: .docker,

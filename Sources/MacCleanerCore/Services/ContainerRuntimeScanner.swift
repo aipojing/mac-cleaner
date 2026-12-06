@@ -14,9 +14,17 @@ struct ContainerRuntimeScanner: Sendable {
         case failure(ScanIssue)
     }
 
+    /// 扫描类命令的执行器（调用方已套上时限，见 `init(shell:docker:commandTimeout:)`）。
     let shell: any ShellExecutor
     /// docker 可执行文件；nil 表示未找到。
     let docker: String?
+
+    /// - Parameter commandTimeout: 每条只读 docker 命令的时限；超时记为
+    ///   `timedOut` issue，只影响该命令所属的上下文。
+    init(shell: any ShellExecutor, docker: String?, commandTimeout: Duration) {
+        self.shell = TimeoutShellExecutor(base: shell, timeout: commandTimeout)
+        self.docker = docker
+    }
 
     func scan() async throws -> Outcome {
         guard let docker else {
@@ -60,6 +68,8 @@ struct ContainerRuntimeScanner: Sendable {
             return .success(try DockerOutputParser.contexts(from: output.stdout))
         } catch is CancellationError {
             throw CancellationError()
+        } catch let timeout as ShellCommandTimeoutError {
+            return .failure(Self.timeoutIssue(path: issuePath, timeout))
         } catch {
             return .failure(ScanIssue(
                 path: issuePath,
@@ -91,6 +101,8 @@ struct ContainerRuntimeScanner: Sendable {
             usage = try DockerOutputParser.diskUsage(from: output.stdout)
         } catch is CancellationError {
             throw CancellationError()
+        } catch let timeout as ShellCommandTimeoutError {
+            return Outcome(issues: [Self.timeoutIssue(path: issuePath, timeout)])
         } catch let error as DockerOutputParser.ParseError {
             return Outcome(issues: [ScanIssue(
                 path: issuePath,
@@ -150,6 +162,8 @@ struct ContainerRuntimeScanner: Sendable {
             return .success(try DockerOutputParser.danglingImageBytes(from: output.stdout))
         } catch is CancellationError {
             throw CancellationError()
+        } catch let timeout as ShellCommandTimeoutError {
+            return .failure(Self.timeoutIssue(path: issuePath, timeout))
         } catch {
             return .failure(ScanIssue(
                 path: issuePath,
@@ -167,6 +181,15 @@ struct ContainerRuntimeScanner: Sendable {
                 reason: .runtimeUnavailable,
                 message: "\(context.runtime.displayName) 上下文 \(context.name) 无法连接（未运行？）：\(detail)"
             )]
+        )
+    }
+
+    /// docker 在时限内未返回（daemon 可能卡住）：只跳过该命令所属的位置。
+    static func timeoutIssue(path: String, _ error: ShellCommandTimeoutError) -> ScanIssue {
+        ScanIssue(
+            path: path,
+            reason: .timedOut,
+            message: "docker 在 \(ShellCommandTimeoutError.seconds(error.timeout)) 秒内未响应（daemon 可能卡住），已跳过：\(error.command)"
         )
     }
 

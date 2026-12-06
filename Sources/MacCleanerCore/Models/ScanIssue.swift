@@ -15,6 +15,8 @@ public struct ScanIssue: Sendable, Equatable, Codable {
         case unsafeLocation = "unsafe-location"
         /// 运行时（例如 docker 上下文对应的虚拟机）未运行或无法连接
         case runtimeUnavailable = "runtime-unavailable"
+        /// 外部命令在时限内未完成（例如 docker daemon 卡住）
+        case timedOut = "timed-out"
     }
 
     public let path: String
