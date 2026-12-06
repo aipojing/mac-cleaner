@@ -2,7 +2,7 @@
 
 **日期：** 2026-12-06
 
-**状态：** 已确认设计，待实施
+**状态：** 已确认设计；M1–M6 已实施（A5.7 待用户确认后实测）
 
 **范围：** 2026-12-06 仓库审查发现的 11 个问题（方向 4 项、正确性 5 项、效率 2 项）
 
@@ -314,8 +314,8 @@ Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出�
 - **说明条目**：数据卷、`runtime-stopped`、Docker Desktop `Docker.raw` 都带 `informational` 标签；`CleanupSelectionPolicy.isSelectable` 为 false，图形界面禁用勾选、交互式命令行不列出，`clean` 也会拒绝。
 - **同一端点的多个上下文**只统计第一个，避免重复计数与重复清理。
 - **宿主机空间**：Colima 上下文清理成功后测量 `~/.colima/_lima/_disks/<实例>/datadisk` 的分配大小（`st_blocks × 512`）；没有下降时执行 `colima ssh --profile <profile> -- sudo fstrim -a` 并再测一次，前后数值写入 `CleanupReport.notes`（命令行与图形界面都展示）。是否真的需要 fstrim 尚待 A5.7 实测确认；目前按“未下降才执行”实现。
-- **待确认**：`docker builder prune -f`（不带 `-a`）只清理悬空构建缓存，而条目大小取 `system df` 的 Build Cache 可回收量（全部未使用缓存），实际释放可能小于显示值。清理报告的“实际释放”取 docker 输出的 `Total reclaimed space`，差异会如实显示。A5.7 实测时一并观察。
-- **风险**：`ShellExecutor` 没有超时，daemon 卡死（而不是未运行）时扫描会一直等待。
+- **构建缓存显示值**（M6 期间处理）：`docker builder prune -f`（不带 `-a`）只清理悬空构建缓存，而条目大小取 `system df` 的 Build Cache 可回收量（全部未使用缓存），实际释放可能小于显示值。只读命令无法可靠给出与 `builder prune -f` 一致的数字（`system df -v` 的 BuildCache 记录只有 `CacheType`、`InUse`、`Shared`、`LastUsedAt` 等字段，没有“悬空”判定；参考机器 `colima-server-deploy` 的 43 条记录全部 `InUse=false`），因此不改数字，在条目显示名后注明“（实际释放以 docker 输出为准，可能小于显示值）”。清理报告的“实际释放”仍取 docker 输出的 `Total reclaimed space`。
+- **扫描超时**（M6 期间处理）：扫描类 docker 命令（`context ls`、`system df`、`system df -v`）经 `TimeoutShellExecutor` 加 15 秒时限，超时记 `ScanIssue.timedOut`，只跳过该命令所属的上下文；prune 与 `colima ssh` 不加时限。`ProcessRunner` 在任务取消时终止子进程（2 秒后补 SIGKILL）并立即返回，不等待管道 EOF，没有重新引入 `waitUntilExit`。
 
 验收状态：
 
@@ -363,6 +363,125 @@ Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出�
   - `~/.cache/huggingface/hub/models--*`：每个模型一条，删除整个模型目录（含 `blobs` 与 `snapshots`），避免留下失效符号链接。
 
 `DeletionPolicyCatalog` 的允许根随清单自动更新（现有机制）。
+
+### M6 实施记录（2026-12-07）
+
+实现位置：`AIToolDataLayout`（路径形状、标签、允许根与容器目录的唯一来源）、`AIToolDataScanner`（条目化扫描）、`CodexWorktree`（检出发现、主仓库定位、`git status` 判定）、`CodexWorktreeCleaner`（工作树清理），由 `AIToolCachesModule` 接入；`CleanupSelectionPolicy` 与 `DeletionPolicyCatalog` 各加一处。
+
+与上文设计的细化与偏差：
+
+- **工作树条目的粒度**：参考机器 `~/.codex/worktrees` 下 223 个目录中 206 个只剩 `.codex-worktree-name`（工作树已被移除后的空壳），这些不产出条目。每个 `<名称>` 目录一条，其中可以有多个 git 检出（直接子目录、含以 `gitdir:` 开头的 `.git` 文件）。
+- **状态判定**：对每个检出执行 `git --no-optional-locks -C <检出> status --porcelain`（不刷新索引文件，15 秒时限）。任一检出有输出即 `uncommitted-changes`；命令不可用、失败或超时标 `git-status-unknown` 并写一条 issue（超时为 `timed-out`）。两者都不具备批量资格（后者为保守新增）。显示名分别追加“（有未提交改动）”“（未能确认是否有未提交改动）”。
+- **工作树清理**：先用 `Deleter` 试运行校验目录（允许根、身份未变、不是符号链接），通过后对每个检出执行 `git --git-dir <主仓库公共目录> worktree remove <检出>`（不带 `--force`，有改动或未跟踪文件时 git 拒绝），再把剩下的目录移入废纸篓。主仓库公共目录由检出的 `gitdir` 与其 `commondir` 得到；git 拒绝或主仓库不存在时，检出随目录一起进废纸篓（改动可恢复），报告说明里提示用 `git worktree prune` 清理主仓库记录。所有检出都由 git 移除时报告记为永久释放，否则按废纸篓计。
+- **`archived_sessions` 不具备批量资格**：设计只把 ops 与 sessions 列为“逐项勾选”，归档会话同为会话记录，按同样规则处理（标签 `session-history`），偏保守。
+- **Claude Code 项目会话**同样带 `session-history`，不具备批量资格。HuggingFace 模型（`model-cache`）与 `~/.cache/codex-runtimes` 具备批量资格；`datasets--*` 不列（设计只要求模型）。
+- **清理前重新校验**：只接受 manifest 精确路径，或符合 `AIToolDataLayout.kind(of:)` 形状的路径（`worktrees/<名>`、`ops/<名>`、`sessions/<四位年>/<01–12>`、`archived_sessions`、`projects/<名>`、`hub/models--*`），其余记 `unsafeTarget`。容器目录（`~/.codex/worktrees`、`ops`、`sessions`、`~/.claude/projects`、`hub`）在本模块策略里是受保护的精确路径。
+- **共享快照根**：上述容器目录与 `archived_sessions` 声明为 `directorySizeRoots`，条目大小取自同一次遍历。
+- **命令行交互模式**（`InteractiveCommand`）仍列出这些条目供逐项勾选，与大文件受限条目的现有处理一致；`clean` 的 `--ai-caches`、`--all` 与内置方案都跳过它们。
+- **其余**：所有删除进废纸篓（模块原有行为）；`~/.claude/.cache` 已从清单删除。
+
+验收状态：
+
+| 编号 | 状态 | 依据 |
+|---|---|---|
+| A6.1 | 通过 | `AIToolDataScanTests.worktreesProduceOneItemEach`；真实 git：`CodexWorktreeGitIntegrationTests.cleanWorktreeIsRemovedThroughGit` |
+| A6.2 | 通过 | `opsAndSessionsAreItemized` |
+| A6.3 | 通过 | `claudeProjectsAreItemized`、`AIToolDataCleanTests.claudeProjectGoesToTrash` |
+| A6.4 | 通过 | `huggingFaceModelIsRemovedWhole`（删除后遍历 hub 无失效符号链接） |
+| A6.5 | 通过 | `configurationPathsAreRejected`（`DeletionGuard` 与模块清理两层） |
+| A6.6 | 通过 | `opsAndSessionsAreNotBulkEligible`；`AIToolDataCLITests.restrictedItemsAreExcluded`（`clean --ai-caches` 与 `clean --all` 两种参数） |
+| A6.7 | 通过 | `opsAndSessionsGoToTrash`（`trashedSize` 等于条目合计，`actualFreed` 为 0） |
+
+**参考机器只读对照**（2026-12-07，debug 构建 `scan --modules ai-caches --json`，墙钟 23.8 秒，0 条 issue；`du -sk` 紧随其后执行）：
+
+| 位置 | 条目 | 扫描合计（字节） | `du -sk`（KB） | 差异 |
+|---|---|---|---|---|
+| `~/.codex/worktrees` | 17（无改动 14，有改动 3；206 个空壳未列） | 13,817,241,600 | 13,493,400 | 0 |
+| `~/.codex/ops` | 396（397 个目录，1 个空目录未列） | 16,226,353,152 | 15,846,060 | 12 KB |
+| `~/.codex/sessions` | 9（2026-04 至 2026-12） | 3,572,187,136 | 3,488,464 | 0 |
+| `~/.codex/archived_sessions` | 1 | 2,559,295,488 | 2,499,312 | 0 |
+| `~/.claude/projects` | 105（106 个目录，1 个空目录未列） | 15,443,697,664 | 15,086,064 | 4.3 MB（0.03%，扫描与 `du` 之间正在写入的会话文件） |
+| `~/.cache/huggingface/hub` | 2 个模型 | 2,128,240,640 | 2,078,364 | 4 KB（hub 根目录的 `CACHEDIR.TAG`） |
+| `~/.cache/codex-runtimes` | 1 | 1,373,507,584 | 1,341,316 | 0 |
+
+模块合计 538 条、62,459,408,384 字节（含原有 manifest 条目，如 `~/.qoder` 5.84 GB、`~/.trae` 0.97 GB、`~/.codex/cache` 0.15 GB）。`clean --ai-caches --yes --dry-run`：538 项候选，跳过 514 项需逐项确认的条目（ops 396 + sessions 9 + 归档 1 + Claude 105 + 有改动的工作树 3），纳入 24 项共 16.9 GB（无改动的工作树 14、HuggingFace 模型 2、`codex-runtimes`、`.codex/cache` 及其他 manifest 缓存），未执行任何 git 或删除操作。
+
+### 遗留加固（2026-12-07）
+
+- **隔离 home 下的删除策略**：`XcodeModule`、`AndroidSDKModule`、`SystemLogsModule`、`AIToolCachesModule` 以及同样使用无参 `Deleter()` 的 `DockerModule`（常规文件条目）和 `ApplicationCachesModule`（公开初始化器）改为按模块 home 构造 `DeletionPolicyCatalog`；`DeletionPolicyCatalog` 新增 `androidEnvironment` 参数，Android 允许根与模块注入的环境变量一致。测试：`IsolatedHomeCleanTests`（每个模块一条隔离 home 清理夹具条目，另有 `ANDROID_HOME` 注入一条）。
+- **命令超时**：见上文 M5 实施记录的“扫描超时”。测试：`ShellTimeoutTests`（不响应取消的卡住命令按时返回；真实 `sh -c 'sleep 30'` 在超时与任务取消后子进程被终止；启动前已取消不启动进程）、`ContainerRuntimeTimeoutTests`（`system df`、`context ls`、`system df -v` 卡住各一条；prune 耗时超过扫描时限照常完成）。
+- **构建缓存显示值**：见上文 M5 实施记录。测试：`ContainerRuntimeTimeoutTests.buildCacheExplainsReclaimDifference`。
+
+### G2 覆盖率（2026-12-07）
+
+`swift test --enable-code-coverage`（844 个测试全部通过）。Core 文件取测试包的覆盖数据；CLI 文件取 CLI 集成测试启动的已插桩 `mac-cleaner` 二进制写出的数据（`llvm-cov export .build/debug/mac-cleaner -instr-profile …/default.profdata`）。范围是 `git diff --name-only main...HEAD -- Sources` 中的 Core 与 CLI 文件，按文件的行覆盖率统计（不是只统计改动行）。Core 58 个文件合计 6,829 / 7,079 行，96.5%。
+
+| 文件 | 行覆盖率 | 覆盖 / 总行 |
+|---|---|---|
+| `MacCleanerCLI/Commands/CLIEnvironment.swift` | 100.0% | 38/38 |
+| `MacCleanerCLI/Commands/CleanCommand.swift` | 85.0% | 221/260 |
+| `MacCleanerCLI/Commands/InteractiveCommand.swift` | 0.0% | 0/203 |
+| `MacCleanerCLI/Commands/ScanCommand.swift` | 95.1% | 135/142 |
+| `MacCleanerCore/Commands/ModuleRegistry.swift` | 94.6% | 70/74 |
+| `MacCleanerCore/Models/CleanableItem.swift` | 97.4% | 113/116 |
+| `MacCleanerCore/Models/CleanupReport.swift` | 98.5% | 129/131 |
+| `MacCleanerCore/Models/CleanupRunFacts.swift` | 100.0% | 42/42 |
+| `MacCleanerCore/Models/CleanupSelectionPolicy.swift` | 97.7% | 42/43 |
+| `MacCleanerCore/Models/ContainerRuntime.swift` | 100.0% | 71/71 |
+| `MacCleanerCore/Models/ModuleIdentifier.swift` | 100.0% | 41/41 |
+| `MacCleanerCore/Models/ScanContext.swift` | 85.0% | 34/40 |
+| `MacCleanerCore/Models/ScanIssue.swift` | 100.0% | 5/5 |
+| `MacCleanerCore/Models/ScanResult.swift` | 100.0% | 9/9 |
+| `MacCleanerCore/Models/TraversalSnapshot.swift` | 100.0% | 28/28 |
+| `MacCleanerCore/Modules/AIToolCachesModule.swift` | 99.0% | 288/291 |
+| `MacCleanerCore/Modules/AndroidSDKModule.swift` | 97.9% | 331/338 |
+| `MacCleanerCore/Modules/ApplicationCachesModule.swift` | 96.4% | 188/195 |
+| `MacCleanerCore/Modules/DeveloperCachesModule.swift` | 95.9% | 305/318 |
+| `MacCleanerCore/Modules/DockerModule.swift` | 96.5% | 302/313 |
+| `MacCleanerCore/Modules/GoModuleCache.swift` | 90.1% | 118/131 |
+| `MacCleanerCore/Modules/HomebrewOldVersions.swift` | 100.0% | 34/34 |
+| `MacCleanerCore/Modules/LargeFileScannerModule.swift` | 97.7% | 335/343 |
+| `MacCleanerCore/Modules/ProjectArtifactsModule.swift` | 98.8% | 159/161 |
+| `MacCleanerCore/Modules/SystemLogsModule.swift` | 95.9% | 189/197 |
+| `MacCleanerCore/Modules/XcodeModule.swift` | 97.1% | 297/306 |
+| `MacCleanerCore/Services/AIToolDataLayout.swift` | 100.0% | 64/64 |
+| `MacCleanerCore/Services/AIToolDataScanner.swift` | 99.4% | 164/165 |
+| `MacCleanerCore/Services/CandidateCoverage.swift` | 96.9% | 31/32 |
+| `MacCleanerCore/Services/CandidateMerger.swift` | 95.0% | 95/100 |
+| `MacCleanerCore/Services/CodexWorktree.swift` | 91.8% | 78/85 |
+| `MacCleanerCore/Services/CodexWorktreeCleaner.swift` | 97.0% | 64/66 |
+| `MacCleanerCore/Services/ContainerRuntimeCleaner.swift` | 93.5% | 129/138 |
+| `MacCleanerCore/Services/ContainerRuntimeItem.swift` | 100.0% | 81/81 |
+| `MacCleanerCore/Services/ContainerRuntimeScanner.swift` | 87.3% | 151/173 |
+| `MacCleanerCore/Services/ContainerToolLocator.swift` | 96.8% | 30/31 |
+| `MacCleanerCore/Services/Deleter.swift` | 95.4% | 165/173 |
+| `MacCleanerCore/Services/DeletionPolicyCatalog.swift` | 100.0% | 123/123 |
+| `MacCleanerCore/Services/DiskScanner.swift` | 93.8% | 244/260 |
+| `MacCleanerCore/Services/DockerOutputParser.swift` | 96.9% | 126/130 |
+| `MacCleanerCore/Services/FileTraversalExecutor.swift` | 94.5% | 326/345 |
+| `MacCleanerCore/Services/LargeFileClassifier.swift` | 100.0% | 58/58 |
+| `MacCleanerCore/Services/LargeFileProtection.swift` | 100.0% | 32/32 |
+| `MacCleanerCore/Services/OwnerWritePermission.swift` | 92.0% | 23/25 |
+| `MacCleanerCore/Services/PhysicalSizeCalculator.swift` | 92.2% | 71/77 |
+| `MacCleanerCore/Services/ProcessRunner.swift` | 94.4% | 238/252 |
+| `MacCleanerCore/Services/ProjectArtifactDiscovery.swift` | 97.2% | 70/72 |
+| `MacCleanerCore/Services/ProjectArtifactItemFactory.swift` | 97.3% | 108/111 |
+| `MacCleanerCore/Services/ProjectArtifactRules.swift` | 100.0% | 46/46 |
+| `MacCleanerCore/Services/ProjectArtifactSelection.swift` | 100.0% | 24/24 |
+| `MacCleanerCore/Services/ProjectRootStore.swift` | 98.2% | 107/109 |
+| `MacCleanerCore/Services/ScanCoordinator.swift` | 100.0% | 269/269 |
+| `MacCleanerCore/Services/ScanProgress.swift` | 100.0% | 40/40 |
+| `MacCleanerCore/Services/ScanResultFilter.swift` | 100.0% | 12/12 |
+| `MacCleanerCore/Services/ScanTraversalExclusions.swift` | 100.0% | 5/5 |
+| `MacCleanerCore/Services/SubscanSupport.swift` | 95.2% | 80/84 |
+| `MacCleanerCore/Services/TimeoutShellExecutor.swift` | 92.8% | 128/138 |
+| `MacCleanerCore/Services/TraversalAccounting.swift` | 97.9% | 46/47 |
+| `MacCleanerCore/Services/TraversalSnapshotAccumulator.swift` | 98.5% | 134/136 |
+| `MacCleanerCore/Services/TraversalSnapshotBuilder.swift` | 97.4% | 76/78 |
+| `MacCleanerCore/Services/TraversalSnapshotStore.swift` | 96.3% | 257/267 |
+| `MacCleanerCore/Services/UnavailableShellExecutor.swift` | 100.0% | 4/4 |
+
+低于 80% 的只有 `InteractiveCommand.swift`（0%）：交互式终端界面，读取键盘输入并需要真实 TTY，测试不启动它；本分支对它的改动只是用已有测试覆盖的 `CleanupSelectionPolicy.isSelectable` 过滤列表，按“界面文件”例外处理。补测试前低于 80% 的 `ScanProgress`、`AndroidSDKModule`、`TraversalSnapshotBuilder`、`ModuleIdentifier`、`ScanCommand` 已由 `CoverageGapTests`、`AndroidSDKFixtureScanTests`、`ScanCommandCLITests` 补齐。App 目标的改动文件（`ResultsView`、`ItemRowView`、`CleanupView`、`ProjectRootsSettingsView`、`SettingsView`、`SettingsNavigation`、`ModuleIdentifier+UI`、两份 `Localizable.strings`、`ResultsViewModel`、`CleanupViewModel`、`ProjectRootsSettingsViewModel`）不在 SwiftPM 覆盖数据内，未统计；App 测试（xcodebuild，124 个）全部通过。
 
 ## 验收标准
 

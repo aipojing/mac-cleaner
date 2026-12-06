@@ -32,7 +32,7 @@ DevClean 帮助开发者找出 Xcode、模拟器、包管理器、Docker、AI �
 | 开发者缓存 | `dev-caches` | Gradle、Maven、npm、Yarn、pnpm store、CocoaPods spec 仓库、Dart/Flutter pub、Cargo、Go 模块缓存与构建缓存、pip、uv、SwiftPM、Homebrew 下载缓存与旧版本 |
 | iOS 模拟器 | `simulators` | CoreSimulator 运行时、设备数据和相关缓存 |
 | Xcode | `xcode` | DerivedData、Archives、DeviceSupport |
-| AI 工具缓存 | `ai-caches` | AI 编程助手和智能工具的本地缓存 |
+| AI 工具缓存 | `ai-caches` | AI 编程助手和智能工具的本地缓存；Codex 工作树、工作产出（`~/.codex/ops`）、会话记录（按月）与归档会话，Claude Code 项目会话（`~/.claude/projects`），HuggingFace 模型（`~/.cache/huggingface/hub/models--*`）逐条列出 |
 | 应用缓存 | `app-caches` | `~/Library/Caches` 中的应用缓存 |
 | Docker | `docker` | Docker Desktop / Colima / OrbStack：按 docker 上下文统计构建缓存、悬空镜像、全部未使用镜像、已停止的容器（数据卷只展示）；Docker Desktop 缓存与日志 |
 | 系统日志 | `system-logs` | 应用日志、诊断报告、崩溃日志 |
@@ -43,6 +43,8 @@ DevClean 帮助开发者找出 Xcode、模拟器、包管理器、Docker、AI �
 大文件模块跳过已识别的项目构建产物目录（交给项目构建产物模块），并把虚拟机磁盘（`vm-disk`）、数据库（`database`）、模型权重（`model-weights`）和主目录第一层隐藏目录下的工具状态（`tool-state`）单独标注（任意位置 HuggingFace 缓存 `hub/models--*`、`hub/datasets--*` 的 `blobs/` 与下载中的模型文件如 `*.safetensors.partial` 算模型权重，Android `system-images/` 与 `.avd/` 内的 `*.img` 算虚拟机磁盘）：这四类只能在桌面端逐项勾选，命令行 `clean --large-files --yes` 会跳过。`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub` 下的大文件只展示、不可勾选，删除一律被拒绝，失败信息会指向负责的模块。
 
 开发者缓存只列可重建的部分：pnpm 只列 `store`（`~/Library/pnpm` 里还有 pnpm 自身与全局包），`~/.pub-cache` 只列 `hosted`、`hosted-hashes`、`git`，`~/.cocoapods` 只列 `repos`。Go 模块缓存整目录一条（`go env GOMODCACHE`，没有 `go` 时为 `~/go/pkg/mod`），清理时优先调用 `go clean -modcache`。Homebrew 旧版本以 `<prefix>/opt/<公式>` 链接指向的版本为在用版本，其余版本才列为候选；链接缺失的公式不列。某个位置没有读取权限时，命令行在标准错误列出该路径（`--json` 的 `issues` 字段同样包含），桌面端在模块标题处显示“N 处未能读取”。
+
+AI 工具数据按真实占用结构逐条列出：`~/.codex/worktrees/<名称>` 每个工作树一条（只剩名称文件的空壳不列），扫描时对其中的 git 检出执行只读的 `git --no-optional-locks status --porcelain`（15 秒时限），有未提交改动的标 `uncommitted-changes`，无法确认的标 `git-status-unknown`；清理时先对检出执行 `git worktree remove`（不带 `--force`），git 拒绝或找不到主仓库时整个目录移入废纸篓，并在报告里提示用 `git worktree prune` 清理主仓库记录。`~/.codex/ops/<任务>`（工作产出，显示名带修改日期）、`~/.codex/sessions/<年>/<月>`、`~/.codex/archived_sessions` 与 `~/.claude/projects/<项目>` 都是数据：删除进废纸篓，只能在桌面端逐项勾选，`clean --ai-caches`、`clean --all` 与内置方案都会跳过。HuggingFace 每个模型删除整个 `models--*` 目录（含 `blobs` 与 `snapshots`），不会留下失效的符号链接。`~/.claude`、`~/.codex` 根目录与其中的配置文件不在清理范围内。
 
 项目构建产物默认扫描整个主目录（跳过 `~/Library`、废纸篓与主目录第一层隐藏目录），可在桌面端“设置 → 扫描目录”中改为指定目录，配置保存在 `~/Library/Application Support/MacCleaner/project-roots.json`；命令行用可重复的 `--project-root <绝对路径>` 覆盖本次运行。小于 10 MB 的命中不列出。清理为永久删除（内容可重建），删除前会重新核对识别证据。`clean --all` 与内置方案都不包含此模块，只能用 `--project-artifacts` 显式指定。
 
@@ -131,7 +133,9 @@ open MacCleaner.xcodeproj
    identifier，并在 `simctl delete` 前后读取 authoritative `simctl` 状态。只有命令成功且对应
    identifier 已消失才报告为 verified。
 7. **容器运行时只走 docker 命令**：扫描对每个 `docker context` 只执行只读的
-   `docker --context <名称> system df`，从不启动运行时；上下文无法连接时显示“未运行”说明条目并记入扫描问题。
+   `docker --context <名称> system df`，从不启动运行时；上下文无法连接时显示“未运行”说明条目并记入扫描问题；
+   docker 15 秒内无响应（daemon 卡住）时只跳过该上下文并记为 `timed-out` 扫描问题。“构建缓存”的显示值是
+   `system df` 的全部可回收量，而 `builder prune -f` 只清理悬空缓存，实际释放以 docker 输出为准、可能更小。
    清理只执行 `docker --context <名称> builder prune -f`、`image prune -f`、`image prune -a -f`、
    `container prune -f` 四种命令，任何代码路径都不会删除数据卷；“全部未使用镜像”和“已停止的容器”
    只能在图形界面逐项勾选。Colima 清理后会测量虚拟机磁盘文件的宿主机占用，没有下降时在该 profile
