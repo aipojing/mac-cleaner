@@ -37,7 +37,11 @@ public struct FileTraversalDiagnostics: Sendable, Equatable {
 }
 
 public final class FileTraversalExecutor: @unchecked Sendable {
-    public static let shared = FileTraversalExecutor(maxConcurrentJobs: 2)
+    /// 同时进行的遍历任务上限。M4 并发度实验（release，参考机器）：完整扫描
+    /// 2 → 129–150 秒，4 → 85–89 秒，8 → 78–82 秒；8 比 4 只快约 6%，系统态 CPU
+    /// 却多约 18%，并给磁盘更大的并发元数据压力，所以取 4。仅 dev-caches 时三档
+    /// 差异落在测量噪声内（63–84 秒）。
+    public static let shared = FileTraversalExecutor(maxConcurrentJobs: 4)
     public let maxConcurrentJobs: Int
 
     private struct PendingJob: Sendable {
