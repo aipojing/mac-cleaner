@@ -37,7 +37,10 @@ DevClean 帮助开发者找出 Xcode、模拟器、包管理器、Docker、AI �
 | Docker | `docker` | Docker Desktop 磁盘镜像与缓存候选 |
 | 系统日志 | `system-logs` | 应用日志、诊断报告、崩溃日志 |
 | Android SDK | `android-sdk` | 旧版 platforms、build-tools、NDK、system images 与 AVD |
+| 项目构建产物 | `project-artifacts` | 项目内可重建目录：Rust/Maven `target`、`node_modules`、`.venv`、`.next`、`.dart_tool`、Gradle `build`/`.gradle`、`Pods`、SwiftPM `.build`；必须有同级清单文件等证据才识别，Rust 的 `incremental` 增量缓存（≥1 GB）另列子条目 |
 | 大文件 | `large-files` | 主目录中的大文件；桌面端可选 100 / 200 / 500 MB / 1 GB 阈值（默认 100 MB） |
+
+项目构建产物默认扫描整个主目录（跳过 `~/Library`、废纸篓与主目录第一层隐藏目录），可在桌面端“设置 → 扫描目录”中改为指定目录，配置保存在 `~/Library/Application Support/MacCleaner/project-roots.json`；命令行用可重复的 `--project-root <绝对路径>` 覆盖本次运行。小于 10 MB 的命中不列出。清理为永久删除（内容可重建），删除前会重新核对识别证据。`clean --all` 与内置方案都不包含此模块，只能用 `--project-artifacts` 显式指定。
 
 桌面应用还提供应用卸载及残留扫描、重复文件查找、磁盘可视化和活动监视器。点击“大文件清理”可选择扫描阈值；阈值越高，候选越少，扫描通常更快。扫描进行时，扫描页会流式展示已发现的候选（Top 50），排名随扫描进展持续更新。
 
@@ -81,6 +84,11 @@ swift run mac-cleaner clean --dev-caches --dry-run
 # 查看内置清理方案，并预览“开发环境瘦身”方案
 swift run mac-cleaner clean --list-profiles
 swift run mac-cleaner clean --profile "开发环境瘦身" --dry-run
+
+# 预览项目构建产物：默认只纳入 7 天以上无活动的项目
+swift run mac-cleaner clean --project-artifacts --dry-run
+# 调整陈旧阈值（0 表示全部）、Rust 只清 incremental、只看指定目录
+swift run mac-cleaner clean --project-artifacts --stale-days 30 --incremental-only --project-root ~/code --dry-run
 
 # 确认预览结果无误后，再执行实际清理
 swift run mac-cleaner clean --dev-caches
@@ -139,6 +147,8 @@ open MacCleaner.xcodeproj
 | 列出可用模块（JSON） | `swift run mac-cleaner list --json` |
 | 扫描全部模块 | `swift run mac-cleaner scan` |
 | 扫描指定模块 | `swift run mac-cleaner scan --modules dev-caches,simulators,xcode` |
+| 扫描项目构建产物（指定目录） | `swift run mac-cleaner scan --modules project-artifacts --project-root ~/code` |
+| 预览项目构建产物清理 | `swift run mac-cleaner clean --project-artifacts --dry-run` |
 | 预览所有可清理候选 | `swift run mac-cleaner clean --all --dry-run` |
 | 按方案预览 | `swift run mac-cleaner clean --profile "日志清理" --dry-run` |
 | 运行测试 | `swift test` |

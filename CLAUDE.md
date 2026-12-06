@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-macOS 磁盘清理工具（中文 UI），提供 **SwiftUI 桌面应用** 和 **CLI** 两个入口。扫描开发者缓存、Xcode 产物、iOS 模拟器、AI 工具缓存、应用缓存和大文件，按风险等级分类展示，用户选择后执行删除。
+macOS 磁盘清理工具（中文 UI），提供 **SwiftUI 桌面应用** 和 **CLI** 两个入口。扫描开发者缓存、Xcode 产物、iOS 模拟器、AI 工具缓存、应用缓存、项目构建产物和大文件，按风险等级分类展示，用户选择后执行删除。
 
 ## Build & Test Commands
 
@@ -13,8 +13,10 @@ swift build                      # Build all targets (CLI + App)
 swift run mac-cleaner            # Run CLI (interactive mode)
 swift run mac-cleaner scan       # Scan all modules
 swift run mac-cleaner scan --json  # JSON output
-swift run mac-cleaner clean --dry-run --all --yes  # Preview cleanup
-swift test                       # Run all tests (129 tests)
+swift run mac-cleaner clean --dry-run --all --yes  # Preview cleanup (excludes large-files / project-artifacts)
+swift run mac-cleaner scan --modules project-artifacts --project-root ~/code  # Project build artifacts
+swift run mac-cleaner clean --project-artifacts --stale-days 7 --incremental-only --dry-run
+swift test                       # Run all Swift Testing suites
 swift test --filter RiskLevelTests  # Run a single test suite
 swift test --enable-code-coverage   # Tests with coverage
 ```
@@ -47,11 +49,13 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 **定时扫描**: `ScheduledScanService` 后台周期扫描 + `UserNotifications` 低磁盘通知。`MenuBarViewModel` 展示可回收空间。
 
+**项目构建产物**: `ProjectArtifactsModule`（`project-artifacts`）按 `ProjectArtifactRules`（目录名 + 同级清单/内部标记证据）识别 `target`、`node_modules`、`.venv` 等可重建目录；`ProjectArtifactDiscovery` 每个扫描根一次 fts，命中即 `FTS_SKIP`。扫描根由 `ProjectRootStore`（`project-roots.json`，默认主目录）提供，CLI `--project-root` 覆盖本次运行，非法根记入 `ScanResult.issues`。Rust `incremental` 以带 `sub-artifact` 标签的子条目与父 `target` 并存，覆盖规则集中在 `CandidateCoverage`（合并、统计、清理三处共用）。`CleanableItem.lastActivityDate` 供 `clean --stale-days` 筛选（`ProjectArtifactSelection`）。`--all` 与内置方案不包含本模块；删除为永久删除，删除前重新匹配规则，允许根等于生效扫描根。
+
 **用户规则包**: `RulesProvider` 加载 `~/.config/maccleaner/rules.d/*.json`，用户规则优先级最高。
 
 ### CLI Layer (`Sources/MacCleanerCLI/`)
 
-三个子命令（`scan`, `clean`, `list`）+ 默认 `InteractiveCommand`（TUI 箭头键选择列表）。TUI 组件：`ANSIStyle`、`SelectionList`、`TableRenderer`、`ProgressBar`、`ConfirmationPrompt`。
+三个子命令（`scan`, `clean`, `list`；`MAC_CLEANER_HOME` 对 `scan`/`clean` 生效）+ 默认 `InteractiveCommand`（TUI 箭头键选择列表）。TUI 组件：`ANSIStyle`、`SelectionList`、`TableRenderer`、`ProgressBar`、`ConfirmationPrompt`。
 
 ### App Layer (`Sources/MacCleanerApp/`)
 
