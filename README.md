@@ -29,7 +29,7 @@ DevClean 帮助开发者找出 Xcode、模拟器、包管理器、Docker、AI �
 
 | 模块 | 标识 | 典型内容 |
 | --- | --- | --- |
-| 开发者缓存 | `dev-caches` | Gradle、Maven、npm、Yarn、pnpm、Cargo、Go、pip、SwiftPM、Homebrew 等缓存 |
+| 开发者缓存 | `dev-caches` | Gradle、Maven、npm、Yarn、pnpm store、CocoaPods spec 仓库、Dart/Flutter pub、Cargo、Go 模块缓存与构建缓存、pip、uv、SwiftPM、Homebrew 下载缓存与旧版本 |
 | iOS 模拟器 | `simulators` | CoreSimulator 运行时、设备数据和相关缓存 |
 | Xcode | `xcode` | DerivedData、Archives、DeviceSupport |
 | AI 工具缓存 | `ai-caches` | AI 编程助手和智能工具的本地缓存 |
@@ -40,7 +40,9 @@ DevClean 帮助开发者找出 Xcode、模拟器、包管理器、Docker、AI �
 | 项目构建产物 | `project-artifacts` | 项目内可重建目录：Rust/Maven `target`、`node_modules`、`.venv`、`.next`、`.dart_tool`、Gradle `build`/`.gradle`、`Pods`、SwiftPM `.build`；必须有同级清单文件等证据才识别，Rust 的 `incremental` 增量缓存（≥1 GB）另列子条目 |
 | 大文件 | `large-files` | 主目录中的大文件；桌面端可选 100 / 200 / 500 MB / 1 GB 阈值（默认 100 MB） |
 
-大文件模块跳过已识别的项目构建产物目录（交给项目构建产物模块），并把虚拟机磁盘（`vm-disk`）、数据库（`database`）、模型权重（`model-weights`）和主目录第一层隐藏目录下的工具状态（`tool-state`）单独标注：这四类只能在桌面端逐项勾选，命令行 `clean --large-files --yes` 会跳过。`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub` 下的大文件只展示、不可勾选，删除一律被拒绝，失败信息会指向负责的模块。
+大文件模块跳过已识别的项目构建产物目录（交给项目构建产物模块），并把虚拟机磁盘（`vm-disk`）、数据库（`database`）、模型权重（`model-weights`）和主目录第一层隐藏目录下的工具状态（`tool-state`）单独标注（任意位置 HuggingFace 缓存 `hub/models--*`、`hub/datasets--*` 的 `blobs/` 与下载中的模型文件如 `*.safetensors.partial` 算模型权重，Android `system-images/` 与 `.avd/` 内的 `*.img` 算虚拟机磁盘）：这四类只能在桌面端逐项勾选，命令行 `clean --large-files --yes` 会跳过。`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub` 下的大文件只展示、不可勾选，删除一律被拒绝，失败信息会指向负责的模块。
+
+开发者缓存只列可重建的部分：pnpm 只列 `store`（`~/Library/pnpm` 里还有 pnpm 自身与全局包），`~/.pub-cache` 只列 `hosted`、`hosted-hashes`、`git`，`~/.cocoapods` 只列 `repos`。Go 模块缓存整目录一条（`go env GOMODCACHE`，没有 `go` 时为 `~/go/pkg/mod`），清理时优先调用 `go clean -modcache`。Homebrew 旧版本以 `<prefix>/opt/<公式>` 链接指向的版本为在用版本，其余版本才列为候选；链接缺失的公式不列。某个位置没有读取权限时，命令行在标准错误列出该路径（`--json` 的 `issues` 字段同样包含），桌面端在模块标题处显示“N 处未能读取”。
 
 项目构建产物默认扫描整个主目录（跳过 `~/Library`、废纸篓与主目录第一层隐藏目录），可在桌面端“设置 → 扫描目录”中改为指定目录，配置保存在 `~/Library/Application Support/MacCleaner/project-roots.json`；命令行用可重复的 `--project-root <绝对路径>` 覆盖本次运行。小于 10 MB 的命中不列出。清理为永久删除（内容可重建），删除前会重新核对识别证据。`clean --all` 与内置方案都不包含此模块，只能用 `--project-artifacts` 显式指定。
 

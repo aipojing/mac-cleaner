@@ -39,13 +39,15 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 **风险模型**: `RiskLevel` 三级分类 — `.safe`（可放心删）、`.moderate`（小心删除）、`.destructive`（不建议删除，需二次确认）。每个 `CleanableItem` 必须有 `detail`（删除后果说明），默认取自 `RiskLevel.consequenceHint`。
 
-**Services**: `DiskScanner`（文件系统遍历）、`Deleter`（删除，支持 trash/永久，删除后验证）、`ProcessRunner`（异步 shell 执行）、`ExclusionManager`（排除规则持久化与过滤）、`PermissionDiagnostic`（FDA/目录权限探测）。
+**Services**: `DiskScanner`（文件系统遍历）、`Deleter`（删除，支持 trash/永久，删除后验证）、`ProcessRunner`（异步 shell 执行；`UnavailableShellExecutor` 供隔离运行把命令一律视为不可用）、`ExclusionManager`（排除规则持久化与过滤）、`PermissionDiagnostic`（FDA/目录权限探测）。
 
 **删除验证**: `CleanupReport` 跟踪 `expectedSize`/`actualFreed` 差异，`FailedItem` 按 `FailureReason`（permissionDenied/fileInUse/notFound/diskFull/unknown）分类。`Deleter` 删除前检查文件存在性，删除后 stat 确认。
 
 **排除规则**: `ExclusionRule` 支持路径 glob、最近 N 天、最小大小、永久保留四种类型，持久化到 `~/Library/Application Support/MacCleaner/exclusions.json`。
 
-**大文件安全边界**: `LargeFileScannerModule` 与 `DiskScanner.largeFiles(under:)` 遍历时用 `ProjectArtifactRules` 跳过构建产物目录。`LargeFileClassifier` 输出 `vm-disk`/`database`/`model-weights`/`tool-state` 四类标签，`CleanupSelectionPolicy.isBulkEligible` 对其返回 false。`LargeFileProtection` 定义受保护子树（`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub`），`DeletionPolicyCatalog` 只对 `largeFiles` 加入，`Deleter` 拒绝时的失败信息指向负责模块；App 对这些条目禁用勾选。
+**大文件安全边界**: `LargeFileScannerModule` 与 `DiskScanner.largeFiles(under:)` 遍历时用 `ProjectArtifactRules` 跳过构建产物目录。`LargeFileClassifier` 输出 `vm-disk`/`database`/`model-weights`/`tool-state` 四类标签（任意位置 `hub/models--`/`hub/datasets--` 下 `blobs/` 内的文件与“模型扩展名 + `.partial`/`.incomplete`/`.part`”为 `model-weights`；`system-images/` 之下或 `.avd/` 内的 `*.img` 为 `vm-disk`），`CleanupSelectionPolicy.isBulkEligible` 对其返回 false。`LargeFileProtection` 定义受保护子树（`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub`），`DeletionPolicyCatalog` 只对 `largeFiles` 加入，`Deleter` 拒绝时的失败信息指向负责模块；App 对这些条目禁用勾选。
+
+**开发者缓存**: `DeveloperCachesModule` 以子扫描并行（`SubscanSupport`，`XcodeModule` 同样使用）：非取消错误、无读权限目录（共享遍历返回 `completed == false` 而非抛错）和不可读的列目录位置写入 `ScanResult.issues`，取消照常传播。pnpm 只列 `store`，pub 只列 `hosted`/`hosted-hashes`/`git`，CocoaPods 只列 `repos`，另含 `~/.cache/uv`；删除允许根同步收紧。`GoModuleCache`：路径取 `go env GOMODCACHE`（不可用时 `~/go/pkg/mod`），整目录一条（标签 `go-module-cache`），清理优先 `go clean -modcache`（GOMODCACHE 与条目不一致时拒绝），否则 `OwnerWritePermission` 递归补属主写权限后走 `Deleter`。模块注入 `ShellExecutor`；以替代 home 构造且未注入时按命令不可用处理。`HomebrewOldVersions` 以 `<prefix>/opt/<formula>` 链接解析出的版本为在用版本，链接缺失或无法解析的公式不产出候选（纯文件系统，不调用 `brew`）。
 
 **清理方案**: `CleaningProfile` 定义模块组合 + 风险过滤策略，内置 4 个方案（开发环境瘦身/发版前清理/仅安全项/日志清理）。`ProfileManager` 持久化用户自定义方案。CLI 支持 `--profile` 参数。
 
@@ -63,7 +65,7 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 SwiftUI macOS 14+ 应用，使用 `@Observable` ViewModels：
 - **ScanViewModel**: 状态机 idle → scanning → done/failed
-- **ResultsViewModel**: 管理选择状态，`.destructive` 项勾选时触发二次确认弹窗
+- **ResultsViewModel**: 管理选择状态，`.destructive` 项勾选时触发二次确认弹窗；`scanIssues(for:)` 供模块标题显示“N 处未能读取”
 - **CleanupViewModel**: 删除进度和结果
 
 App 流程: FDA 权限检查 → 模块选择 → 扫描 → 结果展示（sidebar + detail）→ 确认 → 执行删除。
