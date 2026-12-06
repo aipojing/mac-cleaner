@@ -69,7 +69,7 @@ public enum ContainerRuntimeItem {
         if action == .danglingImages { tags.append(CandidateCoverage.subArtifactTag) }
         return CleanableItem(
             path: path(context: context.name, action: action),
-            displayName: "\(context.name)：\(action.displayName)",
+            displayName: "\(context.name)：\(action.displayName)\(sizeNote(for: action))",
             size: size,
             category: .docker,
             subcategory: subcategoryPrefix + action.rawValue,
@@ -97,6 +97,14 @@ public enum ContainerRuntimeItem {
             subcategory: subcategoryPrefix + "stopped",
             evidenceTags: baseTags(context) + [runtimeStoppedTag, informationalTag]
         )
+    }
+
+    /// 构建缓存的显示值取 `system df` 的全部可回收量，而 `builder prune -f`
+    /// （不带 `-a`）只清理悬空缓存，实际释放可能更少。
+    static let buildCacheSizeNote = "（实际释放以 docker 输出为准，可能小于显示值）"
+
+    private static func sizeNote(for action: ContainerPruneAction) -> String {
+        action == .buildCache ? buildCacheSizeNote : ""
     }
 
     private static func baseTags(_ context: DockerContextInfo) -> [String] {
