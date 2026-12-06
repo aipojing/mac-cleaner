@@ -130,3 +130,7 @@
 "扫描时会被忽略：%@" = "Ignored during scan: %@";
 "移除" = "Remove";
 "选择要扫描项目构建产物的目录" = "Choose folders to scan for project build artifacts";
+
+/* === Large File Protection === */
+"该位置由专门模块管理，大文件模块不会删除" = "This location is managed by a dedicated module; Large Files will not delete it";
+"属于%@，请在「%@」模块中回收空间" = "Belongs to %1$@; reclaim this space in the “%2$@” module";

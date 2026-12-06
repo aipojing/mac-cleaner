@@ -14,12 +14,22 @@ struct ItemRowView: View {
     let onCancelAnalysis: () -> Void
     /// 已被选中的父条目包含：显示“已包含”并禁用勾选。
     var isIncludedByParent: Bool = false
+    /// 大文件受保护子树（~/.colima 等）：禁用勾选并显示一行说明。
+    var protectedZone: LargeFileProtectedZone? = nil
 
     @State private var showAI = false
 
+    private var isToggleDisabled: Bool { isIncludedByParent || protectedZone != nil }
+
     private var checkboxSymbol: String {
+        if protectedZone != nil { return "lock.circle" }
         if isIncludedByParent { return "checkmark.circle" }
         return isSelected ? "checkmark.circle.fill" : "circle"
+    }
+
+    private var checkboxHelp: Text {
+        if protectedZone != nil { return Text("该位置由专门模块管理，大文件模块不会删除") }
+        return isIncludedByParent ? Text("已由选中的父条目包含，清理时只删除父目录一次") : Text("")
     }
 
     var body: some View {
@@ -28,11 +38,11 @@ struct ItemRowView: View {
                 Button(action: onToggle) {
                     Image(systemName: checkboxSymbol)
                         .font(.title3)
-                        .foregroundStyle(isSelected && !isIncludedByParent ? .blue : .secondary)
+                        .foregroundStyle(isSelected && !isToggleDisabled ? .blue : .secondary)
                 }
                 .buttonStyle(.plain)
-                .disabled(isIncludedByParent)
-                .help(isIncludedByParent ? Text("已由选中的父条目包含，清理时只删除父目录一次") : Text(""))
+                .disabled(isToggleDisabled)
+                .help(checkboxHelp)
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
@@ -55,6 +65,13 @@ struct ItemRowView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(item.path)
+
+                    if let zone = protectedZone {
+                        Text("属于\(zone.contentDescription)，请在「\(zone.ownerModule.displayName)」模块中回收空间")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer()
@@ -75,7 +92,7 @@ struct ItemRowView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                guard !isIncludedByParent else { return }
+                guard !isToggleDisabled else { return }
                 onToggle()
             }
 

@@ -136,6 +136,8 @@ final class ResultsViewModel {
     private let aiService: any AIAnalysisServing
     private let subjectFactory: AIAssessmentSubjectFactory
     private var analysisGeneration: UInt64 = 0
+    /// 大文件模块的受保护子树（~/.colima 等）：条目可展示，不可勾选。
+    private let largeFileProtectedZones: [LargeFileProtectedZone]
 
     init(
         results: [ScanResult],
@@ -143,11 +145,13 @@ final class ResultsViewModel {
         subjectFactory: AIAssessmentSubjectFactory = AIAssessmentSubjectFactory(),
         searchIndex: any ResultSearchIndexServing = ResultSearchIndex(),
         searchDebouncer: any ResultSearchDebouncing = ProductionResultSearchDebouncer(),
-        searchDocumentBuilder: any ResultSearchDocumentBuilding = DefaultResultSearchDocumentBuilder()
+        searchDocumentBuilder: any ResultSearchDocumentBuilding = DefaultResultSearchDocumentBuilder(),
+        largeFileProtectedZones: [LargeFileProtectedZone] = LargeFileProtection.zones(home: DiskScanner.homeDirectory)
     ) {
         let items = results.flatMap(\.items)
         self.results = results
         self.aiService = aiService
+        self.largeFileProtectedZones = largeFileProtectedZones
         self.subjectFactory = subjectFactory
         self.allItemsStorage = items
         self.itemBySearchID = Dictionary(items.map { ($0.id.uuidString, $0) }) { first, _ in first }
@@ -667,13 +671,15 @@ final class ResultsViewModel {
 
     // MARK: - 选择操作
 
-    private static func isBulkSelectable(_ item: CleanableItem) -> Bool {
-        isLocallyExecutable(item) && CleanupSelectionPolicy.isBulkEligible(item)
+    private func isBulkSelectable(_ item: CleanableItem) -> Bool {
+        Self.isLocallyExecutable(item)
+            && CleanupSelectionPolicy.isBulkEligible(item)
+            && protectedZone(for: item) == nil
     }
 
     private func bulkEligibleItems(for moduleID: ModuleIdentifier) -> [CleanableItem] {
         let items = allItemsStorage.filter { $0.category == moduleID }
-        return items.filter(Self.isBulkSelectable)
+        return items.filter(isBulkSelectable)
     }
 
     func hasBulkEligibleItems(for moduleID: ModuleIdentifier) -> Bool {
@@ -702,6 +708,8 @@ final class ResultsViewModel {
     func toggleItem(_ item: CleanableItem) {
         // 已被选中的父条目包含的子条目禁用勾选（清理时只删父目录一次）
         guard !isIncludedBySelectedParent(item) else { return }
+        // 受保护子树下的大文件由专门模块负责，删除一定会被 guard 拒绝
+        guard protectedZone(for: item) == nil else { return }
         if selectedItemIDs.contains(item.id) {
             selectedItemIDs.remove(item.id)
         } else {
@@ -714,7 +722,7 @@ final class ResultsViewModel {
     func selectAllEligible() {
         selectedItemIDs = CleanupSelectionPolicy.selectAll(
             from: allItems,
-            isEligible: Self.isBulkSelectable
+            isEligible: isBulkSelectable
         )
     }
 
@@ -724,6 +732,14 @@ final class ResultsViewModel {
 
     func isSelected(_ item: CleanableItem) -> Bool {
         selectedItemIDs.contains(item.id)
+    }
+
+    /// 大文件条目所在的受保护子树；其他模块的条目始终返回 nil。
+    func protectedZone(for item: CleanableItem) -> LargeFileProtectedZone? {
+        guard item.category == .largeFiles else { return nil }
+        return largeFileProtectedZones.first { zone in
+            item.path == zone.path || item.path.hasPrefix(zone.path + "/")
+        }
     }
 
     /// 条目路径是否被另一已选条目覆盖（如 Rust incremental 子条目的父 target）。
