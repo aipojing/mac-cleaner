@@ -65,12 +65,14 @@ public struct InteractiveCommand {
         var selectedItems: [CleanableItem] = []
 
         for result in allResults {
-            guard !result.items.isEmpty else { continue }
+            // 只作说明的条目（容器数据卷、未运行的运行时等）不进入选择列表
+            let selectable = result.items.filter(CleanupSelectionPolicy.isSelectable)
+            guard !selectable.isEmpty else { continue }
 
             print("\n\(ANSIStyle.bold)\(result.module.displayName)\(ANSIStyle.reset)")
 
             // 初始选择为空：所有候选默认不选中
-            var items = result.items.map { item in
+            var items = selectable.map { item in
                 SelectionList.Item(
                     label: item.displayName,
                     detail: item.evidenceTags.joined(separator: ", "),
@@ -81,7 +83,7 @@ public struct InteractiveCommand {
 
             let selected = SelectionList.run(title: "选择要清理的项目:", items: &items)
             for index in selected {
-                selectedItems.append(result.items[index])
+                selectedItems.append(selectable[index])
             }
         }
 
