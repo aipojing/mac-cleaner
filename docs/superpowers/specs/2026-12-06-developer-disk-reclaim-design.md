@@ -1,0 +1,375 @@
+# 开发者磁盘回收：项目构建产物、扫描安全与遍历性能设计
+
+**日期：** 2026-12-06
+
+**状态：** 已确认设计，待实施
+
+**范围：** 2026-12-06 仓库审查发现的 11 个问题（方向 4 项、正确性 5 项、效率 2 项）
+
+## 背景与实测基线
+
+在一台以编程为主要用途的参考机器上（数据盘 926 GB，已用 733 GB），用 debug 构建跑了一次完整只读扫描，并用 `du` 独立测量做对照。
+
+| 位置 | 实际占用 | 当前是否覆盖 |
+|---|---|---|
+| 项目内 Rust/Maven `target`（28 个，其中单个 68.8 GB） | 71.4 GB | 否 |
+| 项目内 `node_modules`（484 个） | 23.2 GB | 否，被明确排除 |
+| 项目内 `.venv`（15 个） | 4.1 GB | 否 |
+| `~/.colima`（两个虚拟机数据盘） | 45 GB | 否；仅作为“大文件”出现 |
+| `~/.codex`（`ops` 15 GB、`worktrees` 13 GB、会话约 10 GB） | 43 GB | 仅 `cache` 0.14 GB |
+| `~/.claude/projects` | 9 GB | 否 |
+| `~/.cache/uv` | 5.5 GB | 否 |
+| 全局包缓存 | 42.5 GB | 是 |
+| Android SDK 与 AVD | 39.4 GB | 是 |
+
+扫描耗时基线（debug 构建，文件缓存已热）：
+
+| 测量对象 | 墙钟时间 | 用户态 CPU |
+|---|---|---|
+| 完整扫描 | 471 秒 | 173 秒 |
+| 仅 `dev-caches`（约 287 万个文件系统条目） | 353 秒 | 152 秒 |
+| 仅 `large-files` | 146 秒 | 4.7 秒 |
+| 同一批缓存目录的 `du -sk` | 97 秒 | 1.8 秒 |
+
+debug 构建会放大用户态时间，所以里程碑 M4 的第一步是用 release 构建重测并把结果记入本文件。
+
+## 决策摘要
+
+1. 新增“项目构建产物”模块，按“产物目录 + 同级清单文件”识别可重建目录，命中后不再向内遍历。
+2. 大文件模块不再把虚拟机磁盘、数据库、模型权重当作普通用户文件；容器运行时目录在大文件模块内拒绝删除。
+3. 修正开发者缓存模块的五处问题：pnpm 路径、Go 模块缓存、Homebrew 旧版本判定、子扫描错误被吞、条目粒度过粗。
+4. 重写遍历热路径：去掉逐文件的字符串规范化和身份字典，硬链接去重只对链接数大于 1 的对象生效。
+5. 容器模块支持 Colima 与 OrbStack，通过 `docker` 命令展示并回收空间，不直接删除磁盘镜像文件。
+6. AI 工具模块按真实占用结构列条目（工作树、归档会话、模型缓存），而不是只列一个 `cache` 目录。
+
+本轮明确不处理：
+
+- `dist`、`out`、`__pycache__` 这类名称有歧义或单个体积很小的目录。
+- `~/.nvm`、`~/.rustup`、`~/.pyenv` 里旧版本工具链的识别。
+- Docker 数据卷的清理（含用户数据，只展示不提供删除）。
+- 跨启动持久化索引、FSEvents 增量扫描。
+- 微信、飞书等非开发类应用数据。
+- 图形界面的整体改版；只做新模块与新标签所需的最小展示。
+
+## 一、项目构建产物模块
+
+### 标识与注册
+
+- `ModuleIdentifier` 新增 `projectArtifacts = "project-artifacts"`，显示名“项目构建产物”。
+- 在 `ModuleRegistry.allModules` 中注册，位置在 `largeFiles` 之前。
+- `CleanCommand.defaultCleanModules` 排除本模块，与大文件一致：`--all` 不包含，只能用 `--project-artifacts` 显式指定。
+- `CleaningProfile.devSlimDown` 不加入本模块，原因同上。
+
+### 识别规则
+
+规则集中放在新文件 `Services/ProjectArtifactRules.swift`，供本模块和大文件模块共用。每条规则是“目录名 + 证据”，证据不满足就不算命中。
+
+| 目录名 | 证据 | 生态标签 |
+|---|---|---|
+| `target` | 同级 `Cargo.toml`，或目录内有 `CACHEDIR.TAG` | `cargo` |
+| `target` | 同级 `pom.xml` | `maven` |
+| `node_modules` | 同级 `package.json` | `node` |
+| `.venv`、`venv` | 目录内 `pyvenv.cfg` | `python-venv` |
+| `.next`、`.nuxt`、`.turbo` | 同级 `package.json` | `node` |
+| `.dart_tool` | 同级 `pubspec.yaml` | `dart` |
+| `build` | 同级 `pubspec.yaml`、`build.gradle` 或 `build.gradle.kts` | `flutter` / `gradle` |
+| `.gradle` | 同级 `settings.gradle(.kts)` 或 `build.gradle(.kts)` | `gradle` |
+| `Pods` | 同级 `Podfile` | `cocoapods` |
+| `.build` | 同级 `Package.swift` | `swiftpm` |
+
+同一个 `target` 同时满足 `cargo` 和 `maven` 时取 `cargo`。
+
+### 扫描流程
+
+分两个阶段，都运行在现有的 `FileTraversalExecutor` 上。
+
+**扫描根**：默认是主目录，可以改成一个或多个指定目录。
+
+- 配置持久化到 `~/Library/Application Support/MacCleaner/project-roots.json`，由新的 `ProjectRootStore` 读写；文件不存在或为空数组时使用主目录。
+- 图形界面在设置页提供目录列表的增删；命令行用可重复的 `--project-root <路径>` 覆盖本次运行，不写入配置。
+- 根路径必须是已存在的绝对路径目录，且不能是 `/`、`/System`、`/usr`、`~/Library` 或它们的子路径；不合法的根在加载时被丢弃并记入 `ScanResult.issues`。
+- 多个根互相包含时只保留最外层（复用 `TraversalRootPlanner.minimalRoots`）。
+- 根可以位于外接卷上；每个根各自一次遍历，各自使用 `FTS_XDEV`。
+
+**发现阶段**：对每个扫描根做一次 `fts` 遍历。
+
+- 根是主目录时，跳过 `Library`、`.Trash` 和主目录下第一层的所有隐藏目录（这些归开发者缓存和 AI 工具模块管）。
+- 跳过 `.git`、`.svn`、`.hg`。
+- 只有目录名出现在规则表里时才做证据检查，其余目录零额外系统调用。
+- 命中后记录路径并 `FTS_SKIP`，不进入该目录；`node_modules` 内嵌套的 `node_modules` 因此不会重复出现，而同一仓库内不同子包的 `node_modules` 会各自命中。
+
+**测量阶段**：对每个命中目录调用 `context.directoryMeasurement(at:)`。本模块 `directorySizeRoots` 返回空，走已有的回退测量路径。小于 10 MB 的命中不产出条目。
+
+### 条目内容
+
+- `displayName`：`<项目目录名>/<产物目录名>`，后接陈旧提示（见下）。
+- `subcategory`：生态标签。
+- `evidenceTags`：`build-artifact`、`rebuildable`、生态标签，以及陈旧标签。
+- “项目最近活动时间”取以下三者的最大值：清单文件的修改时间、产物目录的修改时间、`.git/index` 的修改时间（存在时）。
+- `CleanableItem` 新增可选字段 `lastActivityDate: Date?`，默认 `nil`，只有本模块填写。命令行按天数筛选和界面排序都读这个字段。
+- 标签只用于展示和检索：超过 7 天加 `stale-7d`，超过 30 天加 `stale-30d`，超过 90 天加 `stale-90d`；超过 7 天时在显示名后追加“（N 天未活动）”。
+
+### Rust 增量编译缓存拆分
+
+Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出子条目，让用户可以只删这一部分（依赖产物保留，重编译代价小得多）。
+
+- 位置：`target/<profile>/incremental` 与 `target/<三元组>/<profile>/incremental`，只向下查两层，不做递归搜索。
+- 大小达到 1 GB 才产出子条目；显示名为 `<项目目录名>/target/<profile>/incremental`，标签在父条目基础上加 `cargo-incremental` 与 `sub-artifact`。
+- 子条目的 `lastActivityDate` 与父条目相同。
+
+父子条目同时存在需要改动三处现有逻辑，规则集中到新的 `Services/CandidateCoverage.swift`：
+
+1. `CandidateMerger` 第二阶段目前会删除被目录候选覆盖的后代项。改为：带 `sub-artifact` 标签、且覆盖它的目录候选属于同一模块时，保留该后代项。其余情况行为不变。
+2. 总量统计（`ScanResult.totalSize`）与可回收估算（`PhysicalSizeCalculator`）在求和前先去掉“被集合内另一条目路径覆盖”的条目，父子不重复计数。
+3. 选择与清理：选中父条目时，界面把其子条目显示为“已包含”并禁用勾选；清理前从待删列表里去掉被已选父条目覆盖的子条目，只删父目录一次。
+
+### 清理
+
+- 永久删除，不进废纸篓（内容可重建，进废纸篓不释放空间）。
+- `DeletionPolicyCatalog` 为本模块返回的 `allowedRoots` 等于当前生效的扫描根列表（默认 `[home]`）；命令行 `--project-root` 指定的根在本次运行内同样作为允许根。
+- `clean` 在调用 `Deleter` 之前对每个条目重新执行规则匹配；清单文件已消失或目录名不在规则表里的条目记为 `unsafeTarget` 失败，不删除。`incremental` 子条目按其所属 `target` 做同样的重新匹配，并要求路径形状符合上一节的两种位置。
+- 现有的文件身份核对和符号链接拒绝逻辑照常生效。
+
+### 命令行
+
+- `scan --modules project-artifacts` 可用。
+- `clean --project-artifacts` 默认只纳入 `lastActivityDate` 早于 7 天前的条目；`--stale-days N` 调整阈值，`--stale-days 0` 表示全部。`lastActivityDate` 为 `nil` 的条目不纳入。
+- `--incremental-only`：Rust 项目只纳入 `incremental` 子条目，不纳入整个 `target`；其它生态不受影响。不加该参数时纳入整个 `target`，子条目按覆盖规则自动去掉。
+- `--project-root <路径>` 可重复，覆盖本次运行的扫描根。
+- `--yes` 不改变上述筛选。
+
+## 二、大文件模块的安全边界
+
+### 跳过已识别的构建产物
+
+`LargeFileScannerModule` 遍历时对目录调用 `ProjectArtifactRules`，命中即 `FTS_SKIP`。构建产物由新模块负责，不再以零散大文件的形式出现。`DiskScanner.largeFiles(under:)` 做同样处理。
+
+### 事实分类扩充
+
+`classify` 在现有 `build-artifact`、`installer`、`archive`、`log`、`user-file` 之外增加，判断顺序在 `user-file` 之前：
+
+| 标签 | 判定 |
+|---|---|
+| `vm-disk` | 路径位于 `~/.colima`、`~/.lima`、`~/.orbstack`、`~/Library/Containers/com.docker.docker` 之下；或扩展名为 `qcow2`、`vmdk`、`vdi`；或文件名为 `datadisk`、`diffdisk`、`basedisk`、`Docker.raw` |
+| `database` | 扩展名为 `sqlite`、`sqlite3`、`db`，或同目录存在同名 `-wal` 文件 |
+| `model-weights` | 扩展名为 `safetensors`、`gguf`、`ckpt`、`pt`、`onnx`，或路径包含 `/huggingface/hub/` |
+| `tool-state` | 路径位于主目录第一层隐藏目录之下，且不属于以上三类 |
+
+### 执行层约束
+
+- `DeletionPolicyCatalog` 对 `largeFiles` 模块增加受保护子树：`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub`。这些路径下的条目可以展示，删除时由 `DeletionGuard` 拒绝，失败信息指向对应的专门模块。
+- `CleanupSelectionPolicy.isBulkEligible` 对带 `vm-disk`、`database`、`model-weights`、`tool-state` 任一标签的大文件条目返回 `false`。
+- 图形界面结果列表对受保护子树下的条目禁用勾选框，并显示一行说明。
+
+## 三、开发者缓存模块修正
+
+1. **pnpm**：`~/Library/pnpm` 改为 `~/Library/pnpm/store`，并增加 `~/.local/share/pnpm/store`。扫描根、`directorySizeRoots`、`DeletionPolicyCatalog` 三处同步修改。
+2. **Go 模块缓存**：
+   - 路径来源：`go` 可执行时取 `go env GOMODCACHE`，否则取 `~/go/pkg/mod`。
+   - 产出单个条目，覆盖整个模块缓存目录，不再只取 `cache` 子目录。
+   - 清理：`go` 可执行时调用 `go clean -modcache`；否则先递归加上属主写权限再走 `Deleter`。
+3. **Homebrew 旧版本**：以 `<prefix>/opt/<formula>` 符号链接指向的版本目录为“在用版本”，Cellar 里其余版本为候选。`opt` 链接不存在或无法解析时该公式不产出任何候选。不再按版本号排序判断。
+4. **子扫描错误**：
+   - `ScanResult` 新增 `issues: [ScanIssue]`，默认空数组；`ScanIssue` 包含路径、原因分类（权限不足、读取失败、命令不可用）和说明文字。
+   - `DeveloperCachesModule` 与 `XcodeModule` 中的 `try? ... ?? []` 改为捕获错误并写入 `issues`；取消仍按取消传播。
+   - 命令行在扫描摘要后把问题列到标准错误；`--json` 输出增加 `issues` 字段；图形界面在模块标题处显示“N 处未能读取”。
+5. **粒度**：
+   - `~/.pub-cache` 改为只列 `hosted`、`hosted-hashes`、`git` 三个子目录；`bin` 和 `global_packages` 不列。
+   - `~/.cocoapods` 改为只列 `repos`。
+   - `~/.m2/repository` 保持整目录。
+6. **新增 uv**：`~/.cache/uv`，标签 `uv`。
+
+## 四、遍历性能
+
+### 热路径改动
+
+`TraversalSnapshotBuilder.buildSynchronously`：
+
+- 不再对每个条目调用 `standardizingPath`。根路径在进入循环前规范化一次；只有目录条目需要构造路径字符串。
+- 用按 `fts_level` 索引的累加器栈代替以路径字符串为键的累加器字典；文件条目直接累加到栈顶。
+- 默认记账模式下不再把每个文件的身份写入 `identities`，只保留目录的身份。候选条目的身份已经由 `FileMetadataIndex` 在 `recordIdentities` 时单独读取。
+- `residualPhysicalObjects` 记账模式保持现状，因为 `ResidualDiscoverySnapshotBuilder` 依赖文件级记录（`ResidualDiscoverySnapshotBuilder.swift:279`）。
+- 硬链接去重只在 `st_nlink > 1` 时查集合。
+- `ScanProgress` 改为每进入一个目录上报一次。
+
+`DiskScanner.ftsDirectorySize`：
+
+- 去重键从字符串 `"dev:ino"` 改为数值结构体，同样只在 `st_nlink > 1` 时查集合。
+- 进度上报改为按目录。
+
+`LargeFileScannerModule`：只对目录条目和达到阈值的文件构造路径字符串；目录名比较使用 `fts_name`。
+
+### 并发度
+
+`FileTraversalExecutor.shared` 目前固定为 2。保留默认值，在基准程序里对 2、4、8 三档各跑一次，把结果记入本文件后再决定是否调整。
+
+### 基准
+
+`Benchmarks/MacCleanerBenchmarks` 新增两项：
+
+- 合成目录树（50 万个文件、5 万个目录、其中 1 万个硬链接）的快照构建耗时与峰值内存。
+- 同一棵树上 `du -sk` 的耗时，作为对照输出。
+
+## 五、容器运行时
+
+### 检测
+
+- `isAvailable`：`docker` 可执行，或存在 `~/.colima`、`~/.orbstack`、`~/Library/Containers/com.docker.docker` 任一目录。
+- 通过 `docker context ls --format json` 枚举上下文，逐个执行 `docker --context <名称> system df --format json`。所有命令走 `ShellExecutor`。
+- 上下文不可达（运行时未启动）时产出一条说明条目，标签 `runtime-stopped`，不可选择；不自动启动运行时。
+
+### 条目
+
+沿用 `IOSSimulatorsModule` 的虚拟条目做法（无文件身份）。每个上下文最多四条：
+
+| 条目 | 清理命令 | 批量资格 |
+|---|---|---|
+| 构建缓存 | `docker builder prune -f` | 是 |
+| 悬空镜像 | `docker image prune -f` | 是 |
+| 全部未使用镜像 | `docker image prune -a -f` | 否 |
+| 已停止的容器 | `docker container prune -f` | 否 |
+
+数据卷只在说明里给出占用，不提供删除。
+
+### 宿主机空间
+
+镜像清理后虚拟机磁盘文件不一定缩小。实施时需要在 Colima 上验证：清理前后分别测量 `datadisk` 的实际占用；如果没有下降，在清理流程末尾对该上下文执行一次虚拟机内的 `fstrim`，并把验证结果记入本文件。
+
+### 保留
+
+现有 Docker Desktop 的 `buildx`、应用缓存、日志条目保持不变。`Docker.raw` 条目改为纯说明，不再进入清理列表后再报失败。
+
+## 六、AI 工具数据
+
+清单调整（`AIToolCachesModule.makeTools`）：
+
+- **Codex**
+  - `~/.codex/worktrees/*`：每个工作树一条。扫描时执行 `git status --porcelain`，有未提交改动的加标签 `uncommitted-changes`，不具备批量资格。清理优先用 `git worktree remove`；主仓库无法定位时直接删除目录。
+  - `~/.codex/archived_sessions`：整目录一条，数据路径，进废纸篓。
+  - `~/.cache/codex-runtimes`：缓存路径。
+  - `~/.codex/ops/*`：每个任务目录一条。这是用户的工作产出（交接包、证据归档、压测数据等），不是缓存。标签 `user-work`，显示名带目录修改日期。
+  - `~/.codex/sessions/<年>/<月>`：每个月一条会话记录。标签 `session-history`。
+  - 以上两类都是数据路径：删除进废纸篓，不具备批量资格，命令行 `clean --ai-caches` 与 `--all` 都不纳入，只能在图形界面逐项勾选。
+- **Claude Code**
+  - 删除不存在的 `~/.claude/.cache`。
+  - `~/.claude/projects/*`：每个项目的会话记录一条，数据路径，进废纸篓，不具备批量资格。
+- **HuggingFace**
+  - `~/.cache/huggingface/hub/models--*`：每个模型一条，删除整个模型目录（含 `blobs` 与 `snapshots`），避免留下失效符号链接。
+
+`DeletionPolicyCatalog` 的允许根随清单自动更新（现有机制）。
+
+## 验收标准
+
+每条都要能用测试或命令直接验证。除特别说明外，文件系统相关测试使用临时目录夹具，命令行集成测试使用 `MAC_CLEANER_HOME` 隔离。
+
+### M1 项目构建产物
+
+- **A1.1** 夹具含 `proj/Cargo.toml` 与 `proj/target/`（20 MB）时，扫描产出一条 `subcategory == "cargo"` 的条目，路径为 `proj/target`。
+- **A1.2** 夹具只有 `stuff/target/`、没有任何清单文件或 `CACHEDIR.TAG` 时，不产出条目。
+- **A1.3** 规则表每一行各有一个命中用例和一个缺少证据的不命中用例。
+- **A1.4** `a/node_modules/b/node_modules` 只产出 `a/node_modules` 一条；`mono/packages/x/node_modules` 与 `mono/packages/y/node_modules` 各产出一条。
+- **A1.5** 发现阶段不读取命中目录内部：在命中目录内放一个无读权限的子目录，扫描不报错且遍历计数不包含其内部条目。
+- **A1.6** 位于 `Library/`、`.Trash/`、主目录第一层隐藏目录下的匹配目录不产出条目。
+- **A1.7** 小于 10 MB 的命中不产出条目。
+- **A1.8** 清单文件修改时间在 10 天前且无 `.git` 时，条目带 `stale-7d` 不带 `stale-30d`；45 天前时带 `stale-7d` 与 `stale-30d`；100 天前时三个都带；3 天前时都不带。四种情况下 `lastActivityDate` 都等于清单文件的修改时间。
+- **A1.9** 扫描后删掉清单文件再执行清理：该条目记为失败，原因 `unsafeTarget`，目录仍然存在。
+- **A1.10** 扫描后把产物目录替换成同名新目录再执行清理：记为失败，原因 `identityChanged`。
+- **A1.11** `clean --all --yes --dry-run` 的输出不包含本模块的任何条目。
+- **A1.12** 夹具含活动时间为 3 天前和 10 天前的两个项目时，`clean --project-artifacts --yes --dry-run` 只包含 10 天前的那个；加 `--stale-days 0` 后两个都包含；加 `--stale-days 30` 后都不包含。
+- **A1.13** 在参考机器上，`scan --modules project-artifacts` 报告的总量与 `du` 对同一批目录的合计相差不超过 2%，并且包含那个约 69 GB 的 `target` 及其约 39 GB 的 `incremental` 子条目。
+- **A1.14** 夹具 `proj/target/debug/incremental` 为 1.2 GB（稀疏文件）时，扫描同时产出 `proj/target` 与 `proj/target/debug/incremental` 两条，后者带 `cargo-incremental` 与 `sub-artifact`；为 200 MB 时只产出 `proj/target`。
+- **A1.15** `proj/target/aarch64-apple-darwin/release/incremental` 达到阈值时同样产出子条目；`proj/target/debug/build/x/incremental` 不产出。
+- **A1.16** A1.14 的夹具中，模块 `totalSize` 等于 `proj/target` 的大小，不是父子之和。
+- **A1.17** 同时选中父子两条执行清理：`Deleter` 只收到父条目，报告里成功数为 1，`proj/target` 不存在。
+- **A1.18** 只选子条目执行清理：`incremental` 目录不存在，`proj/target/debug/deps` 仍然存在。
+- **A1.19** 不带 `sub-artifact` 标签的后代项仍然被 `CandidateMerger` 第二阶段删除（现有测试不改断言即通过）。
+- **A1.20** `clean --project-artifacts --incremental-only --stale-days 0 --yes --dry-run` 对 Rust 项目只包含 `incremental` 子条目，对 Node 项目照常包含 `node_modules`。
+- **A1.21** 没有配置文件时扫描根为主目录；配置为 `[A, A/sub, B]` 时实际遍历根为 `A` 与 `B`。
+- **A1.22** 配置里含 `/`、`~/Library/x`、不存在的路径、相对路径时，这些根被丢弃，`issues` 各有一条记录，其余合法根照常扫描。
+- **A1.23** `scan --modules project-artifacts --project-root <夹具目录>` 只返回该目录下的命中，且不修改 `project-roots.json`。
+- **A1.24** 扫描根为 `B` 时，位于 `B` 之外的匹配目录在清理时被 `DeletionGuard` 以 `unsafeTarget` 拒绝。
+
+### M2 大文件安全
+
+- **A2.1** 夹具 `~/.colima/_lima/_disks/x/datadisk`（稀疏文件，超过阈值）被列出时带 `vm-disk` 标签，不带 `user-file`。
+- **A2.2** 对 A2.1 的条目执行清理：失败，原因 `unsafeTarget`，文件仍然存在。
+- **A2.3** `big.sqlite` 带 `database`；`model.safetensors` 带 `model-weights`；`~/.sometool/blob.bin` 带 `tool-state`。
+- **A2.4** 上述四类标签的条目 `isBulkEligible` 为 `false`；普通 `user-file` 条目为 `true`。
+- **A2.5** 位于已识别构建产物目录内的超阈值文件不出现在大文件结果里。
+- **A2.6** 在参考机器上，大文件结果里不再有任何可以成功删除的 `~/.colima` 下条目。
+
+### M3 开发者缓存修正
+
+- **A3.1** 夹具含 `~/Library/pnpm/store` 与 `~/Library/pnpm/global` 时，只产出指向 `store` 的条目；`DeletionGuard` 拒绝 `~/Library/pnpm/global`。
+- **A3.2** 夹具含 `~/go/pkg/mod/cache` 与 `~/go/pkg/mod/github.com/...` 时，产出一条路径为 `~/go/pkg/mod` 的条目，大小包含两部分。
+- **A3.3** `go` 可用（模拟执行器）时清理调用 `go clean -modcache` 恰好一次；不可用时，含只读目录（权限 `0555`）的夹具能被完整删除。
+- **A3.4** Cellar 夹具有版本 `1.9`、`1.10`、`2.0`，`opt/foo` 指向 `1.10` 时，候选是 `1.9` 和 `2.0`，不含 `1.10`。
+- **A3.5** `opt/foo` 不存在时，公式 `foo` 不产出任何候选。
+- **A3.6** 某个子扫描的目录无读权限时，`ScanResult.issues` 含一条原因为权限不足的记录，其余子扫描的条目照常返回。
+- **A3.7** `scan --json` 输出里每个模块都有 `issues` 数组；A3.6 的情形下命令行标准错误包含该路径。
+- **A3.8** `~/.pub-cache/bin` 与 `~/.pub-cache/global_packages` 不出现在候选里，且被 `DeletionGuard` 拒绝。
+- **A3.9** `~/.cocoapods` 只产出 `repos` 一条。
+- **A3.10** `~/.cache/uv` 存在时产出一条 `subcategory == "uv"` 的条目。
+
+### M4 遍历性能
+
+- **A4.0** 先用 release 构建在参考机器上重测本文“实测基线”的四行数据，并写回本文件。
+- **A4.1** 改动前后，对同一棵合成目录树，每个目录的 `allocatedBytes` 与 `entryCount` 完全一致（含硬链接、符号链接、不可读子目录三种情况）。
+- **A4.2** release 构建下，参考机器上仅 `dev-caches` 的热缓存扫描墙钟时间不超过同一批目录 `du -sk` 的 1.5 倍。
+- **A4.3** release 构建下，合成目录树基准的快照构建用户态 CPU 时间比改动前下降至少 60%。
+- **A4.4** 合成目录树基准的峰值常驻内存比改动前下降至少 50%，数值记入本文件。
+- **A4.5** 默认记账模式的快照中 `identities` 只含目录路径；`residualPhysicalObjects` 模式的输出与改动前逐字段一致。
+- **A4.6** 卸载残留相关的现有测试全部通过，不修改断言。
+- **A4.7** 并发度 2、4、8 的基准结果记入本文件，并写明最终取值和理由。
+- **A4.8** release 构建下，参考机器完整扫描（含新模块）的热缓存墙钟时间不超过 180 秒。
+
+### M5 容器运行时
+
+- **A5.1** 模拟执行器返回两个上下文的 `system df` 结果时，每个上下文按“可回收量大于 0”产出对应条目，大小与返回值一致。
+- **A5.2** 某上下文命令失败时，产出一条 `runtime-stopped` 说明条目，不可选择；没有任何启动运行时的命令被调用。
+- **A5.3** 清理“构建缓存”条目时，执行的命令恰好是带对应 `--context` 的 `docker builder prune -f`。
+- **A5.4** “全部未使用镜像”与“已停止的容器”条目 `isBulkEligible` 为 `false`。
+- **A5.5** 任何代码路径都不会产生含 `volume` 的 `docker` 清理命令。
+- **A5.6** 只存在 `~/.colima`、不存在 Docker Desktop 目录时，`isAvailable()` 为 `true`。
+- **A5.7** 在参考机器的 Colima 上实际清理一次构建缓存，清理前后 `datadisk` 的宿主机占用记入本文件；若需要 `fstrim` 才下降，流程中已包含该步骤。
+
+### M6 AI 工具数据
+
+- **A6.1** `~/.codex/worktrees/` 下三个夹具工作树产出三条条目；其中有未提交改动的那条带 `uncommitted-changes` 且不具备批量资格。
+- **A6.2** `~/.codex/ops/` 下三个夹具目录产出三条带 `user-work` 的条目；`~/.codex/sessions/2026/10` 与 `2026/11` 产出两条带 `session-history` 的条目。
+- **A6.6** A6.2 的条目 `isBulkEligible` 均为 `false`；`clean --ai-caches --yes --dry-run` 与 `clean --all --yes --dry-run` 的输出都不包含它们。
+- **A6.7** 清理 A6.2 的条目时使用废纸篓模式，报告里计入“移入废纸篓大小”而不是“实际释放大小”。
+- **A6.3** 清单里不再有 `~/.claude/.cache`；`~/.claude/projects/<名称>` 每个产出一条，清理方式为废纸篓。
+- **A6.4** 删除一个 `models--org--name` 条目后，该目录整体不存在，`hub` 下没有指向已删除 `blobs` 的符号链接。
+- **A6.5** `~/.claude` 根目录、`~/.claude/settings.json`、`~/.codex/config.toml` 均被 `DeletionGuard` 拒绝。
+
+### 通用
+
+- **G1** `swift build` 与 `swift test` 全部通过。
+- **G2** 新增与修改的 Core 代码行覆盖率不低于 80%。
+- **G3** 新增界面文字均为简体中文，并同步 `zh-Hans` 与 `en` 两份 `Localizable.strings`。
+- **G4** 新增模型均为 `struct` 且符合 `Sendable`；没有新增对外部进程的直接调用，全部经过 `ShellExecutor`。
+- **G5** `CLAUDE.md` 与 `README.md` 的模块列表、命令示例更新到位。
+- **G6** 新增文件不超过 800 行，函数不超过 50 行。
+
+## 实施顺序
+
+| 里程碑 | 内容 | 依赖 | 说明 |
+|---|---|---|---|
+| M1 | 项目构建产物模块 | 无 | 对磁盘回收收益最大 |
+| M2 | 大文件安全边界 | M1 的规则文件 | 目前唯一可能造成严重误删的地方 |
+| M3 | 开发者缓存修正 | 无 | 其中 pnpm 路径是一行改动，可先单独提交 |
+| M4 | 遍历性能 | 无 | 先做 A4.0 重测 |
+| M5 | 容器运行时 | 无 | 需在真实 Colima 上验证 |
+| M6 | AI 工具数据 | 无 | |
+
+每个里程碑独立提交，按“先写失败的测试，再实现”的顺序进行。
+
+## 已确认的决策（2026-12-06）
+
+| 问题 | 结论 |
+|---|---|
+| 命令行清理项目构建产物的默认陈旧阈值 | 7 天 |
+| Rust `incremental` 是否拆成独立条目 | 本轮就拆，父子条目并存 |
+| `~/.codex/ops` 与 `~/.codex/sessions` | 按条目列出，只能在图形界面手动勾选，删除进废纸篓 |
+| 项目构建产物的扫描范围 | 默认主目录，可在设置和命令行里改成指定目录 |
