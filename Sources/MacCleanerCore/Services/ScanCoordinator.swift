@@ -170,7 +170,8 @@ public struct ScanCoordinator: Sendable {
             ScanResult(
                 module: result.module,
                 items: grouped[result.module] ?? [],
-                scanDuration: result.scanDuration
+                scanDuration: result.scanDuration,
+                issues: result.issues
             )
         }
     }

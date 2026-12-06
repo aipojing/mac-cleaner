@@ -30,6 +30,9 @@ public struct CleanableItem: Identifiable, Sendable {
     public let recordedModificationNanoseconds: Int64?
     /// 记录身份时同步捕获的 lstat st_size（逻辑大小），用途同上。
     public let recordedContentSize: Int64?
+    /// 项目最近活动时间（只有项目构建产物模块填写）。
+    /// 命令行按天数筛选与界面排序读取该字段；nil 表示未知。
+    public let lastActivityDate: Date?
 
     /// 事实初始化器：扫描模块的唯一入口。只记录可验证事实，
     /// 不做风险或推荐判断。
@@ -45,7 +48,8 @@ public struct CleanableItem: Identifiable, Sendable {
         linkCount: UInt64 = 1,
         sourceModules: [ModuleIdentifier]? = nil,
         recordedModificationNanoseconds: Int64? = nil,
-        recordedContentSize: Int64? = nil
+        recordedContentSize: Int64? = nil,
+        lastActivityDate: Date? = nil
     ) {
         self.id = UUID()
         self.path = path
@@ -60,6 +64,7 @@ public struct CleanableItem: Identifiable, Sendable {
         self.sourceModules = Self.normalizedSourceModules(sourceModules ?? [category])
         self.recordedModificationNanoseconds = recordedModificationNanoseconds
         self.recordedContentSize = recordedContentSize
+        self.lastActivityDate = lastActivityDate
     }
 
     /// 内部完整初始化器：复制或合并条目时保留同一 id。
@@ -78,7 +83,8 @@ public struct CleanableItem: Identifiable, Sendable {
         linkCount: UInt64,
         sourceModules: [ModuleIdentifier],
         recordedModificationNanoseconds: Int64? = nil,
-        recordedContentSize: Int64? = nil
+        recordedContentSize: Int64? = nil,
+        lastActivityDate: Date? = nil
     ) {
         self.id = id
         self.path = path
@@ -93,6 +99,7 @@ public struct CleanableItem: Identifiable, Sendable {
         self.sourceModules = sourceModules
         self.recordedModificationNanoseconds = recordedModificationNanoseconds
         self.recordedContentSize = recordedContentSize
+        self.lastActivityDate = lastActivityDate
     }
 
     /// 返回带指定身份的副本（同一 id），保留已有内容指纹。
@@ -110,7 +117,8 @@ public struct CleanableItem: Identifiable, Sendable {
             linkCount: linkCount,
             sourceModules: sourceModules,
             recordedModificationNanoseconds: recordedModificationNanoseconds,
-            recordedContentSize: recordedContentSize
+            recordedContentSize: recordedContentSize,
+            lastActivityDate: lastActivityDate
         )
     }
 
@@ -133,7 +141,8 @@ public struct CleanableItem: Identifiable, Sendable {
             linkCount: linkCount,
             sourceModules: sourceModules,
             recordedModificationNanoseconds: modificationNanoseconds,
-            recordedContentSize: contentSize
+            recordedContentSize: contentSize,
+            lastActivityDate: lastActivityDate
         )
     }
 

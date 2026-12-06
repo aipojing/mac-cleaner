@@ -7,10 +7,11 @@ import Foundation
 public enum PhysicalSizeCalculator {
     /// 所有候选的物理占用：同一 (device, inode) 只计一次；
     /// 无身份的条目（虚拟对象或读取失败）逐项计入。
+    /// 被集合内另一条目路径覆盖的条目（父子条目）先去掉，不重复计数。
     public static func uniqueAllocatedBytes(in items: [CleanableItem]) -> Int64 {
         var seen: Set<PhysicalObjectKey> = []
         var total: Int64 = 0
-        for item in items {
+        for item in CandidateCoverage.removingCovered(items) {
             guard let identity = item.fileIdentity else {
                 total += item.allocatedSize
                 continue
@@ -56,7 +57,8 @@ public enum PhysicalSizeCalculator {
 
         var unidentifiedByModule: [ModuleIdentifier: Int64] = [:]
         var selectedByObject: [PhysicalObjectKey: [CleanableItem]] = [:]
-        for item in selected {
+        // 选中集合内被另一选中条目覆盖的子条目不重复计数
+        for item in CandidateCoverage.removingCovered(selected) {
             guard let identity = item.fileIdentity else {
                 unidentifiedByModule[item.category, default: 0] += item.allocatedSize
                 continue

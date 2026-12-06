@@ -1,0 +1,25 @@
+import Foundation
+
+/// 扫描过程中未能读取或被丢弃的位置。只记录事实，不影响其余条目的产出。
+public struct ScanIssue: Sendable, Equatable, Codable {
+    public enum Reason: String, Sendable, Equatable, Codable {
+        /// 权限不足
+        case permissionDenied = "permission-denied"
+        /// 读取失败
+        case readFailed = "read-failed"
+        /// 命令不可用
+        case commandUnavailable = "command-unavailable"
+        /// 配置的扫描根不合法（不存在、相对路径、系统目录等），已丢弃
+        case invalidScanRoot = "invalid-scan-root"
+    }
+
+    public let path: String
+    public let reason: Reason
+    public let message: String
+
+    public init(path: String, reason: Reason, message: String) {
+        self.path = path
+        self.reason = reason
+        self.message = message
+    }
+}

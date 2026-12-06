@@ -15,7 +15,8 @@ public struct ScanResultFilter: Sendable {
         return ScanResult(
             module: result.module,
             items: kept,
-            scanDuration: result.scanDuration
+            scanDuration: result.scanDuration,
+            issues: result.issues
         )
     }
 }
