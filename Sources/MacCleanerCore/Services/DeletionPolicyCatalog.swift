@@ -39,12 +39,21 @@ public struct DeletionPolicyCatalog: DeletionPolicyProviding {
     private let protectedExactPaths: [String]
     private let protectedSubtrees: [String]
     private let projectRoots: [String]
+    private let androidEnvironment: [String: String]
 
-    /// - Parameter projectRoots: 项目构建产物模块当前生效的扫描根；
-    ///   nil 时为 `[home]`（与未配置扫描根时的默认值一致）。
-    public init(home: String = DiskScanner.homeDirectory, projectRoots: [String]? = nil) {
+    /// - Parameters:
+    ///   - projectRoots: 项目构建产物模块当前生效的扫描根；
+    ///     nil 时为 `[home]`（与未配置扫描根时的默认值一致）。
+    ///   - androidEnvironment: Android SDK 根目录候选使用的环境变量
+    ///     （与 `AndroidSDKModule` 注入的环境一致）。
+    public init(
+        home: String = DiskScanner.homeDirectory,
+        projectRoots: [String]? = nil,
+        androidEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
         self.home = home
         self.projectRoots = projectRoots ?? [home]
+        self.androidEnvironment = androidEnvironment
         self.protectedExactPaths = ["/", home]
         self.protectedSubtrees = [
             "/System",
@@ -142,7 +151,7 @@ public struct DeletionPolicyCatalog: DeletionPolicyProviding {
                 "\(home)/.android/avd",
                 "\(home)/.android/cache",
             ]
-            for sdkRoot in AndroidSDKModule.sdkRootCandidates(home: home) {
+            for sdkRoot in AndroidSDKModule.sdkRootCandidates(home: home, environment: androidEnvironment) {
                 for sub in ["platforms", "build-tools", "ndk", "cmake", "system-images"] {
                     roots.append("\(sdkRoot)/\(sub)")
                 }

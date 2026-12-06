@@ -137,13 +137,28 @@ public struct AIToolCachesModule: CleanerModule {
     }
 
     private let identityProvider: any FileIdentityProviding
+    private let deletionExecutor: any SecureDeletionExecuting
 
     public init(
         homeDirectory: URL? = nil,
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
     ) {
+        self.init(
+            homeDirectory: homeDirectory,
+            identityProvider: identityProvider,
+            deletionExecutor: SecureDeletionExecutor()
+        )
+    }
+
+    /// - Parameter deletionExecutor: 删除执行器；测试注入夹具内的“废纸篓”。
+    init(
+        homeDirectory: URL?,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        deletionExecutor: any SecureDeletionExecuting
+    ) {
         self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.identityProvider = identityProvider
+        self.deletionExecutor = deletionExecutor
     }
 
     public var directorySizeRoots: [String] {
@@ -235,6 +250,10 @@ public struct AIToolCachesModule: CleanerModule {
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
         // 使用废纸篓，用户可恢复误删
-        Deleter().delete(items: items, module: .aiToolCaches, dryRun: dryRun, useTrash: true)
+        Deleter(
+            policyCatalog: DeletionPolicyCatalog(home: home),
+            identityProvider: identityProvider,
+            executor: deletionExecutor
+        ).delete(items: items, module: .aiToolCaches, dryRun: dryRun, useTrash: true)
     }
 }

@@ -19,7 +19,10 @@ public struct ApplicationCachesModule: CleanerModule {
             catalogStore: catalogStore,
             homeDirectory: homeDirectory,
             identityProvider: identityProvider,
-            deleter: Deleter()
+            deleter: Deleter(
+                policyCatalog: DeletionPolicyCatalog(home: homeDirectory?.path ?? DiskScanner.homeDirectory),
+                identityProvider: identityProvider
+            )
         )
     }
 

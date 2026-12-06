@@ -178,7 +178,10 @@ public struct DockerModule: CleanerModule {
 
         // 常规文件删除
         if !regularItems.isEmpty {
-            let report = Deleter().delete(
+            let report = Deleter(
+                policyCatalog: DeletionPolicyCatalog(home: home),
+                identityProvider: identityProvider
+            ).delete(
                 items: regularItems, module: .docker,
                 dryRun: dryRun, useTrash: false
             )

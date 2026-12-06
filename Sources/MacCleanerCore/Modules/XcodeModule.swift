@@ -201,6 +201,7 @@ public struct XcodeModule: CleanerModule {
     }
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
-        Deleter().delete(items: items, module: .xcode, dryRun: dryRun, useTrash: false)
+        Deleter(policyCatalog: DeletionPolicyCatalog(home: home), identityProvider: identityProvider)
+            .delete(items: items, module: .xcode, dryRun: dryRun, useTrash: false)
     }
 }

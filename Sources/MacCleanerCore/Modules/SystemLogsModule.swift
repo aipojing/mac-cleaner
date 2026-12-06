@@ -57,7 +57,8 @@ public struct SystemLogsModule: CleanerModule {
     }
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
-        Deleter().delete(items: items, module: .systemLogs, dryRun: dryRun, useTrash: false)
+        Deleter(policyCatalog: DeletionPolicyCatalog(home: home), identityProvider: identityProvider)
+            .delete(items: items, module: .systemLogs, dryRun: dryRun, useTrash: false)
     }
 
     /// 由专用扫描器处理的目录，scanUserLogs 跳过这些避免重复计算

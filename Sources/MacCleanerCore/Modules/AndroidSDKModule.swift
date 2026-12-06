@@ -80,7 +80,9 @@ public struct AndroidSDKModule: CleanerModule {
     }
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
-        Deleter().delete(items: items, module: .androidSDK, dryRun: dryRun, useTrash: false)
+        let catalog = DeletionPolicyCatalog(home: home, androidEnvironment: environment)
+        return Deleter(policyCatalog: catalog, identityProvider: identityProvider)
+            .delete(items: items, module: .androidSDK, dryRun: dryRun, useTrash: false)
     }
 
     // MARK: - SDK Root Discovery
