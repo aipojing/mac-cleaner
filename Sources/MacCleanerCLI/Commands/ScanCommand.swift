@@ -8,8 +8,11 @@ public struct ScanCommand: AsyncParsableCommand {
         abstract: "扫描磁盘占用"
     )
 
-    @Option(name: .long, help: "指定模块，逗号分隔 (dev-caches,simulators,xcode,ai-caches,app-caches,large-files)")
+    @Option(name: .long, help: "指定模块，逗号分隔 (dev-caches,simulators,xcode,ai-caches,app-caches,project-artifacts,large-files)")
     var modules: String?
+
+    @Option(name: .long, help: "项目构建产物扫描根（绝对路径，可重复；只覆盖本次运行，不写入配置）")
+    var projectRoot: [String] = []
 
     @Flag(name: .long, help: "JSON 格式输出")
     var json: Bool = false
@@ -34,9 +37,21 @@ public struct ScanCommand: AsyncParsableCommand {
                     "未识别的模块: \(unknown.joined(separator: ", "))。可用模块: \(ModuleIdentifier.allCases.map(\.rawValue).joined(separator: ", "))"
                 )
             }
-            selectedModules = ModuleRegistry.modules(for: ids).filter { $0.isAvailable() }
+            if !projectRoot.isEmpty, !ids.contains(.projectArtifacts) {
+                throw ValidationError("--project-root 只能用于 project-artifacts 模块")
+            }
+            selectedModules = ModuleRegistry.modules(
+                for: ids,
+                homeDirectory: CLIEnvironment.isolatedHome,
+                projectRoots: CLIEnvironment.projectRoots(projectRoot),
+                projectIncrementalMinimumSize: CLIEnvironment.projectIncrementalMinimumSize
+            ).filter { $0.isAvailable() }
         } else {
-            selectedModules = ModuleRegistry.availableModules()
+            selectedModules = ModuleRegistry.allModules(
+                homeDirectory: CLIEnvironment.isolatedHome,
+                projectRoots: CLIEnvironment.projectRoots(projectRoot),
+                projectIncrementalMinimumSize: CLIEnvironment.projectIncrementalMinimumSize
+            ).filter { $0.isAvailable() }
         }
 
         if selectedModules.isEmpty {
@@ -67,6 +82,7 @@ public struct ScanCommand: AsyncParsableCommand {
         } else {
             printTable(results: allResults)
         }
+        CLIEnvironment.printIssues(allResults)
     }
 
     private func printTable(results: [ScanResult]) {
@@ -99,18 +115,11 @@ public struct ScanCommand: AsyncParsableCommand {
                 "totalSize": result.totalSize,
                 "itemCount": result.items.count,
             ]
-            var itemsData: [[String: Any]] = []
-            for item in result.items {
-                // 只输出原始事实，不输出伪装成本地判断的 risk/recommended
-                itemsData.append([
-                    "path": item.path,
-                    "displayName": item.displayName,
-                    "size": item.size,
-                    "subcategory": item.subcategory ?? "",
-                    "evidenceTags": item.evidenceTags,
-                ])
+            // 只输出原始事实，不输出伪装成本地判断的 risk/recommended
+            moduleData["items"] = result.items.map(itemJSON)
+            moduleData["issues"] = result.issues.map { issue in
+                ["path": issue.path, "reason": issue.reason.rawValue, "message": issue.message]
             }
-            moduleData["items"] = itemsData
             output.append(moduleData)
         }
 
@@ -118,5 +127,19 @@ public struct ScanCommand: AsyncParsableCommand {
            let str = String(data: data, encoding: .utf8) {
             print(str)
         }
+    }
+
+    private func itemJSON(_ item: CleanableItem) -> [String: Any] {
+        var data: [String: Any] = [
+            "path": item.path,
+            "displayName": item.displayName,
+            "size": item.size,
+            "subcategory": item.subcategory ?? "",
+            "evidenceTags": item.evidenceTags,
+        ]
+        if let activity = item.lastActivityDate {
+            data["lastActivityDate"] = ISO8601DateFormatter().string(from: activity)
+        }
+        return data
     }
 }

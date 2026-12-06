@@ -26,7 +26,19 @@ public struct CleanCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "清理主目录大文件（用户数据，只能显式指定，--all 不包含）")
     var largeFiles: Bool = false
 
-    @Flag(name: .long, help: "扫描并清理所有候选（不含大文件等用户数据模块；执行前仍需确认）")
+    @Flag(name: .long, help: "清理项目构建产物（target/node_modules/.venv 等，只能显式指定，--all 不包含）")
+    var projectArtifacts: Bool = false
+
+    @Option(name: .long, help: "项目构建产物：只纳入最近 N 天无活动的项目（默认 7，0 表示全部）")
+    var staleDays: Int?
+
+    @Flag(name: .long, help: "项目构建产物：Rust 项目只清理 incremental 增量编译缓存，不删整个 target")
+    var incrementalOnly: Bool = false
+
+    @Option(name: .long, help: "项目构建产物扫描根（绝对路径，可重复；只覆盖本次运行，不写入配置）")
+    var projectRoot: [String] = []
+
+    @Flag(name: .long, help: "扫描并清理所有候选（不含大文件、项目构建产物等模块；执行前仍需确认）")
     var all: Bool = false
 
     @Option(name: .long, help: "使用清理方案（开发环境瘦身/发版前清理/日志清理）")
@@ -43,15 +55,24 @@ public struct CleanCommand: AsyncParsableCommand {
 
     public init() {}
 
-    /// --all 与"所有模块"方案的默认范围：排除大文件等用户数据模块。
-    /// 大文件只能由用户通过 --large-files 显式指定。
+    /// --all 与"所有模块"方案的默认范围：排除大文件等用户数据模块与项目构建产物。
+    /// 大文件只能由用户通过 --large-files、项目构建产物只能通过
+    /// --project-artifacts 显式指定。
     /// （重复文件模块未在 CLI 注册表中，天然不会被解析到。）
     static let defaultCleanModules: [ModuleIdentifier] =
-        ModuleIdentifier.allCases.filter { $0 != .largeFiles }
+        ModuleIdentifier.allCases.filter { $0 != .largeFiles && $0 != .projectArtifacts }
 
     public func validate() throws {
-        let explicitFlags = [devCaches, simulators, xcode, aiCaches, appCaches, largeFiles]
+        let explicitFlags = [devCaches, simulators, xcode, aiCaches, appCaches, largeFiles, projectArtifacts]
             .contains(true)
+
+        let usesProjectOptions = staleDays != nil || incrementalOnly || !projectRoot.isEmpty
+        if usesProjectOptions, !projectArtifacts {
+            throw ValidationError("--stale-days、--incremental-only、--project-root 只能与 --project-artifacts 一起使用")
+        }
+        if let staleDays, staleDays < 0 {
+            throw ValidationError("--stale-days 不能为负数")
+        }
 
         if listProfiles, explicitFlags || all || profile != nil || yes || dryRun {
             throw ValidationError("--list-profiles 不能与其它选项同时使用")
@@ -111,6 +132,7 @@ public struct CleanCommand: AsyncParsableCommand {
             if xcode { ids.append(.xcode) }
             if aiCaches { ids.append(.aiToolCaches) }
             if appCaches { ids.append(.applicationCaches) }
+            if projectArtifacts { ids.append(.projectArtifacts) }
             if largeFiles { ids.append(.largeFiles) }
 
             // 不再默认扫描并清理所有模块：必须显式指定
@@ -128,14 +150,11 @@ public struct CleanCommand: AsyncParsableCommand {
     /// 扫描 → 排除过滤 → 确认 → 逐模块清理 → 汇总的统一流程。
     /// 单模块清理抛错不中断批次：记录失败并继续，最终以非零退出码结束。
     private mutating func runCleaning(targetModules: [ModuleIdentifier]) async throws {
-        let isolatedHome: URL? = ProcessInfo.processInfo.environment["MAC_CLEANER_HOME"]
-            .flatMap { path in
-                guard path.hasPrefix("/") else { return nil }
-                return URL(fileURLWithPath: path).standardizedFileURL
-            }
         let modules = ModuleRegistry.modules(
             for: targetModules,
-            homeDirectory: isolatedHome
+            homeDirectory: CLIEnvironment.isolatedHome,
+            projectRoots: CLIEnvironment.projectRoots(projectRoot),
+            projectIncrementalMinimumSize: CLIEnvironment.projectIncrementalMinimumSize
         ).filter { $0.isAvailable() }
         guard !modules.isEmpty else {
             print("没有可用的清理模块")
@@ -157,19 +176,26 @@ public struct CleanCommand: AsyncParsableCommand {
             // 回到图形界面显式逐项勾选，--yes 不能绕过该边界。
             let eligibleItems = filtered.items.filter(CleanupSelectionPolicy.isBulkEligible)
             let skippedCount = filtered.items.count - eligibleItems.count
-            allItems.append(contentsOf: eligibleItems)
+            let selectedItems = selectProjectArtifacts(eligibleItems)
+            allItems.append(contentsOf: selectedItems)
             print("  扫描 \(filtered.module.displayName)... \(ANSIStyle.green)✔\(ANSIStyle.reset) \(filtered.items.count) 项候选")
             if skippedCount > 0 {
                 print("    已跳过 \(skippedCount) 项普通应用缓存（需在图形界面逐项确认）")
             }
+            if filtered.module == .projectArtifacts {
+                print("    按活动时间与范围筛选后纳入 \(selectedItems.count) 项（\(projectSelectionDescription)）")
+            }
         }
+        CLIEnvironment.printIssues(scanned)
 
         if allItems.isEmpty {
             print("\n\(ANSIStyle.green)✨ 没有需要清理的项目\(ANSIStyle.reset)")
             return
         }
 
-        let shouldProceed = yes || ConfirmationPrompt.showSummaryAndConfirm(items: allItems, dryRun: dryRun)
+        // 试运行始终打印逐条清单（--yes 只跳过确认，不隐藏预览内容）
+        let shouldProceed = (yes && !dryRun)
+            || ConfirmationPrompt.showSummaryAndConfirm(items: allItems, dryRun: dryRun)
         guard shouldProceed else {
             print("\n已取消")
             return
@@ -229,12 +255,32 @@ public struct CleanCommand: AsyncParsableCommand {
         }
     }
 
+    // MARK: - 项目构建产物筛选
+
+    private var effectiveStaleDays: Int {
+        staleDays ?? ProjectArtifactSelection.defaultStaleDays
+    }
+
+    private var projectSelectionDescription: String {
+        let scope = effectiveStaleDays == 0 ? "全部" : "\(effectiveStaleDays) 天以上无活动"
+        return incrementalOnly ? "\(scope)，Rust 仅 incremental" : scope
+    }
+
+    /// 项目构建产物条目按 --stale-days / --incremental-only 筛选；其它模块原样通过。
+    private func selectProjectArtifacts(_ items: [CleanableItem]) -> [CleanableItem] {
+        ProjectArtifactSelection.select(
+            items,
+            staleDays: effectiveStaleDays,
+            incrementalOnly: incrementalOnly
+        )
+    }
+
     // MARK: - 清理方案
 
     private func printProfiles() {
         print("\(ANSIStyle.bold)可用清理方案:\(ANSIStyle.reset)\n")
         for p in CleaningProfile.builtInProfiles {
-            let modules = p.moduleIDs?.joined(separator: ", ") ?? "所有模块（不含大文件）"
+            let modules = p.moduleIDs?.joined(separator: ", ") ?? "所有模块（不含大文件、项目构建产物）"
             print("  \(ANSIStyle.bold)\(p.name)\(ANSIStyle.reset)")
             print("    \(p.description)")
             print("    模块: \(modules)")
