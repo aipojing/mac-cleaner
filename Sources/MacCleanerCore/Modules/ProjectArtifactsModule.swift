@@ -4,7 +4,7 @@ import Foundation
 /// （Rust/Maven `target`、`node_modules`、`.venv` 等），命中后不再向内遍历。
 ///
 /// 两个阶段：发现阶段对每个扫描根做一次 fts 遍历（`ProjectArtifactDiscovery`），
-/// 测量阶段对每个命中目录调用 `context.directoryMeasurement(at:)`。
+/// 测量阶段对每个命中目录调用 `context.directoryMeasurements(at:including:)`（Rust `target` 连同其 `incremental` 子目录一次遍历测完）。
 /// Rust `target` 另外为达到阈值的 `incremental` 目录产出子条目。
 ///
 /// 清理为永久删除（内容可重建，进废纸篓不释放空间）；删除前对每个条目
@@ -110,15 +110,23 @@ public struct ProjectArtifactsModule: CleanerModule {
         factory: ProjectArtifactItemFactory,
         context: ScanContext
     ) async throws -> [CleanableItem] {
-        let size = try await context.directoryMeasurement(at: match.artifactPath).allocatedBytes
+        // Rust target 与其 incremental 子目录在同一次遍历中测量，不再对子目录单独遍历一次
+        let incrementalPaths = match.ecosystem == ProjectArtifactRules.cargoEcosystem
+            ? ProjectArtifactItemFactory.incrementalDirectories(in: match.artifactPath)
+            : []
+        let measured = try await context.directoryMeasurements(
+            at: match.artifactPath,
+            including: incrementalPaths
+        )
+        let size = measured[match.artifactPath]?.allocatedBytes ?? 0
         guard size >= minimumArtifactSize else { return [] }
         let activity = ProjectArtifactItemFactory.activityDate(for: match, scanRoot: root)
         let parent = factory.parentItem(match: match, size: size, activity: activity)
         guard match.ecosystem == ProjectArtifactRules.cargoEcosystem else { return [parent] }
 
         var children: [CleanableItem] = []
-        for path in ProjectArtifactItemFactory.incrementalDirectories(in: match.artifactPath) {
-            let childSize = try await context.directoryMeasurement(at: path).allocatedBytes
+        for path in incrementalPaths {
+            let childSize = measured[path]?.allocatedBytes ?? 0
             guard childSize >= minimumIncrementalSize else { continue }
             children.append(factory.incrementalItem(
                 match: match, incrementalPath: path, size: childSize, activity: activity

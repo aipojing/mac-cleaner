@@ -41,6 +41,21 @@ public struct ScanContext: Sendable {
         )
     }
 
+    /// 测量目录，并在同一次遍历中得到若干后代目录的测量（例如 Rust `target`
+    /// 与其 `incremental`）。未记录的路径以不完整的零值表示。
+    public func directoryMeasurements(
+        at path: String,
+        including subtrees: [String]
+    ) async throws -> [String: DirectorySizeMeasurement] {
+        let measured = try await traversalStore.measurements(at: path, including: subtrees)
+        let missing = DirectorySizeMeasurement(allocatedBytes: 0, entryCount: 0, completed: false)
+        var result: [String: DirectorySizeMeasurement] = [:]
+        for requested in [path] + subtrees {
+            result[requested] = measured[requested] ?? missing
+        }
+        return result
+    }
+
     public init(
         metadataIndex: FileMetadataIndex = FileMetadataIndex(),
         traversalStore: TraversalSnapshotStore = TraversalSnapshotStore(roots: []),
