@@ -742,6 +742,11 @@ final class ResultsViewModel {
         }
     }
 
+    /// 模块扫描中未能读取的位置；模块标题据此显示“N 处未能读取”。
+    func scanIssues(for module: ModuleIdentifier) -> [ScanIssue] {
+        results.first { $0.module == module }?.issues ?? []
+    }
+
     /// 条目路径是否被另一已选条目覆盖（如 Rust incremental 子条目的父 target）。
     func isIncludedBySelectedParent(_ item: CleanableItem) -> Bool {
         CandidateCoverage.coveringItem(of: item, in: selectedItems) != nil

@@ -515,6 +515,8 @@ struct ResultsView: View {
                     .foregroundStyle(.blue)
             }
 
+            scanIssuesBadge(viewModel.scanIssues(for: result.module))
+
             Spacer()
 
             Button {
@@ -539,6 +541,17 @@ struct ResultsView: View {
                     collapsedModules.insert(result.module)
                 }
             }
+        }
+    }
+
+    /// 模块标题处的“N 处未能读取”提示；悬停显示具体路径与原因。
+    @ViewBuilder
+    private func scanIssuesBadge(_ issues: [ScanIssue]) -> some View {
+        if !issues.isEmpty {
+            Label("\(issues.count) 处未能读取", systemImage: "exclamationmark.triangle")
+                .font(.subheadline)
+                .foregroundStyle(.orange)
+                .help(Text(verbatim: issues.map { "\($0.path) — \($0.message)" }.joined(separator: "\n")))
         }
     }
 
