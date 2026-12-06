@@ -5,6 +5,7 @@ private enum BenchmarkSuite: String {
     case search
     case traversal
     case applications
+    case syntheticTree = "synthetic-tree"
 }
 
 private enum BenchmarkArgumentError: Error, CustomStringConvertible {
@@ -14,7 +15,7 @@ private enum BenchmarkArgumentError: Error, CustomStringConvertible {
     var description: String {
         switch self {
         case .invalidArguments:
-            return "用法: MacCleanerBenchmarks [--suite search|traversal|applications]"
+            return "用法: MacCleanerBenchmarks [--suite search|traversal|applications|synthetic-tree ...]"
         case .unknownSuite(let value):
             return "未知 benchmark suite: \(value)"
         }
@@ -23,11 +24,15 @@ private enum BenchmarkArgumentError: Error, CustomStringConvertible {
 
 private func requestedSuite(arguments: [String]) throws -> BenchmarkSuite {
     guard !arguments.isEmpty else { return .search }
-    guard arguments.count == 2, arguments[0] == "--suite" else {
+    guard arguments.count >= 2, arguments[0] == "--suite" else {
         throw BenchmarkArgumentError.invalidArguments
     }
     guard let suite = BenchmarkSuite(rawValue: arguments[1]) else {
         throw BenchmarkArgumentError.unknownSuite(arguments[1])
+    }
+    // 只有 synthetic-tree 接受额外参数（模式、根目录、并发度）
+    guard arguments.count == 2 || suite == .syntheticTree else {
+        throw BenchmarkArgumentError.invalidArguments
     }
     return suite
 }
@@ -941,6 +946,8 @@ do {
         exitCode = await runTraversalBenchmark()
     case .applications:
         exitCode = await runApplicationsBenchmark()
+    case .syntheticTree:
+        exitCode = await runSyntheticTreeBenchmark(arguments: Array(CommandLine.arguments.dropFirst(3)))
     }
 } catch {
     fputs("\(error)\n", stderr)
