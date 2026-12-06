@@ -46,7 +46,7 @@ struct DeveloperCachesExtendedTests {
         let home = try TemporaryHome.fixture(files: [
             ".gradle/caches/8.0/cache.bin": "candidate",
             ".gradle/caches/modules-2/huge.bin": "must-not-be-traversed",
-            "go/pkg/mod/cache/download.bin": "candidate",
+            "go/pkg/mod/cache/download/v1.0.0.zip": "candidate",
             // A3.2：解压后的模块属于模块缓存条目的一部分
             "go/pkg/mod/github.com/huge-module/source.bin": "candidate",
             "Cellar/tool/1.0/old.bin": "candidate",

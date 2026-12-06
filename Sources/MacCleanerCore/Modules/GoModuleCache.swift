@@ -28,11 +28,56 @@ struct GoModuleCache: Sendable {
         await reportedPath() ?? defaultPath
     }
 
+    /// 模块缓存位置的安全校验。`go clean -modcache` 会删除 GOMODCACHE 指向的整个目录，
+    /// 而且不经过 `DeletionGuard`，所以扫描与清理前都要确认它确实是一个 Go 模块缓存：
+    /// - 不能是 `/`、主目录本身或主目录的祖先；
+    /// - 不能是主目录第一层的非隐藏目录本身（`~/Documents`、`~/Desktop` 等）；
+    /// - 不能落在 `DeletionPolicyCatalog` 的受保护路径或受保护子树内；
+    /// - 目录内必须有 `cache/download`（Go 模块缓存的结构特征）。
+    ///
+    /// 返回 nil 表示通过；否则返回拒绝原因。比较在 realpath 空间进行。
+    func unsafeReason(for path: String) -> String? {
+        let resolved = identityProvider.resolvedPath(path)
+        let resolvedHome = identityProvider.resolvedPath(home)
+        if resolved == "/" || resolved == resolvedHome || resolvedHome.hasPrefix(resolved + "/") {
+            return "GOMODCACHE 指向根目录、主目录或其上级目录"
+        }
+        let parent = (resolved as NSString).deletingLastPathComponent
+        if parent == resolvedHome, !(resolved as NSString).lastPathComponent.hasPrefix(".") {
+            return "GOMODCACHE 指向主目录下的普通目录"
+        }
+        let policy = DeletionPolicyCatalog(home: home).policy(for: .developerCaches)
+        let protectedExact = policy.protectedExactPaths.map(identityProvider.resolvedPath)
+        let protectedSubtrees = policy.protectedSubtrees.map(identityProvider.resolvedPath)
+        if protectedExact.contains(resolved)
+            || protectedSubtrees.contains(where: { resolved == $0 || resolved.hasPrefix($0 + "/") }) {
+            return "GOMODCACHE 位于受保护的系统路径"
+        }
+        var isDirectory: ObjCBool = false
+        let download = (resolved as NSString).appendingPathComponent("cache/download")
+        guard FileManager.default.fileExists(atPath: download, isDirectory: &isDirectory), isDirectory.boolValue else {
+            return "GOMODCACHE 下没有 cache/download，不像 Go 模块缓存"
+        }
+        return nil
+    }
+
     func clean(_ item: CleanableItem, dryRun: Bool) async -> CleanupReport {
+        if let reason = unsafeReason(for: item.path) {
+            return report(failed: unsafeFailure(item, reason: reason), dryRun: dryRun)
+        }
         if let reported = await reportedPath() {
             return await cleanWithGo(item, reportedPath: reported, dryRun: dryRun)
         }
         return cleanWithoutGo(item, dryRun: dryRun)
+    }
+
+    private func unsafeFailure(_ item: CleanableItem, reason: String) -> FailedItem {
+        FailedItem(
+            path: item.path,
+            error: "\(reason)，已拒绝清理",
+            reason: .unsafeTarget,
+            expectedSize: item.size
+        )
     }
 
     private func cleanWithGo(_ item: CleanableItem, reportedPath: String, dryRun: Bool) async -> CleanupReport {
@@ -44,6 +89,10 @@ struct GoModuleCache: Sendable {
                 reason: .unsafeTarget,
                 expectedSize: item.size
             ), dryRun: dryRun)
+        }
+        // 删除的是 go 当前报告的位置：它本身也必须通过安全校验
+        if let reason = unsafeReason(for: reportedPath) {
+            return report(failed: unsafeFailure(item, reason: reason), dryRun: dryRun)
         }
         if dryRun {
             return report(deleted: .previewed(path: item.path, expectedSize: item.size), dryRun: true)

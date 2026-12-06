@@ -276,7 +276,14 @@ public struct DeveloperCachesModule: CleanerModule {
     private func scanGo(context: ScanContext) async throws -> SubscanOutcome {
         // 模块缓存整目录一条：下载缓存（cache/）与解压后的模块都在其中
         let moduleCachePath = await goModuleCache.resolvedPath()
-        let moduleCache = try await SubscanSupport.measuredItems([moduleCachePath], context: context) { path, size in
+        // 位置不安全（例如 GOMODCACHE 指向主目录）时不产出条目，只记一条问题
+        var unsafeIssues: [ScanIssue] = []
+        if scanner.directoryExists(at: moduleCachePath),
+           let reason = goModuleCache.unsafeReason(for: moduleCachePath) {
+            unsafeIssues.append(ScanIssue(path: moduleCachePath, reason: .unsafeLocation, message: "\(reason)，未列入清理候选"))
+        }
+        let safePaths = unsafeIssues.isEmpty ? [moduleCachePath] : []
+        let moduleCache = try await SubscanSupport.measuredItems(safePaths, context: context) { path, size in
             cacheItem(
                 path: path, displayName: "Go 模块缓存", size: size,
                 subcategory: "go", extraTags: [GoModuleCache.evidenceTag]
@@ -287,6 +294,6 @@ public struct DeveloperCachesModule: CleanerModule {
         ) { path, size in
             cacheItem(path: path, displayName: "Go 构建缓存", size: size, subcategory: "go")
         }
-        return moduleCache.appending(buildCache)
+        return SubscanOutcome(issues: unsafeIssues).appending(moduleCache).appending(buildCache)
     }
 }

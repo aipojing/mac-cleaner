@@ -11,6 +11,8 @@ public struct ScanIssue: Sendable, Equatable, Codable {
         case commandUnavailable = "command-unavailable"
         /// 配置的扫描根不合法（不存在、相对路径、系统目录等），已丢弃
         case invalidScanRoot = "invalid-scan-root"
+        /// 工具报告的位置不安全（例如 GOMODCACHE 指向主目录），不产出条目
+        case unsafeLocation = "unsafe-location"
     }
 
     public let path: String

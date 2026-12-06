@@ -71,9 +71,9 @@ struct GoModuleCacheTests {
     func pathComesFromGoEnv() async throws {
         let home = try makeGoHome(readOnlyModules: false)
         defer { removeRestoringPermissions(home) }
-        let custom = home.path("custom-modcache")
-        try FileManager.default.createDirectory(atPath: "\(custom)/cache", withIntermediateDirectories: true)
-        try Self.payload.write(to: URL(fileURLWithPath: "\(custom)/cache/blob"))
+        let custom = home.path("tools/custom-modcache")
+        try FileManager.default.createDirectory(atPath: "\(custom)/cache/download", withIntermediateDirectories: true)
+        try Self.payload.write(to: URL(fileURLWithPath: "\(custom)/cache/download/blob"))
         let shell = MockShellExecutor()
         shell.setResponse(for: "go env GOMODCACHE", stdout: "\(custom)\n")
         let module = DeveloperCachesModule(homeDirectory: home.url, homebrewCellarPaths: [], shell: shell)
