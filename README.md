@@ -40,6 +40,8 @@ DevClean 帮助开发者找出 Xcode、模拟器、包管理器、Docker、AI �
 | 项目构建产物 | `project-artifacts` | 项目内可重建目录：Rust/Maven `target`、`node_modules`、`.venv`、`.next`、`.dart_tool`、Gradle `build`/`.gradle`、`Pods`、SwiftPM `.build`；必须有同级清单文件等证据才识别，Rust 的 `incremental` 增量缓存（≥1 GB）另列子条目 |
 | 大文件 | `large-files` | 主目录中的大文件；桌面端可选 100 / 200 / 500 MB / 1 GB 阈值（默认 100 MB） |
 
+大文件模块跳过已识别的项目构建产物目录（交给项目构建产物模块），并把虚拟机磁盘（`vm-disk`）、数据库（`database`）、模型权重（`model-weights`）和主目录第一层隐藏目录下的工具状态（`tool-state`）单独标注：这四类只能在桌面端逐项勾选，命令行 `clean --large-files --yes` 会跳过。`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub` 下的大文件只展示、不可勾选，删除一律被拒绝，失败信息会指向负责的模块。
+
 项目构建产物默认扫描整个主目录（跳过 `~/Library`、废纸篓与主目录第一层隐藏目录），可在桌面端“设置 → 扫描目录”中改为指定目录，配置保存在 `~/Library/Application Support/MacCleaner/project-roots.json`；命令行用可重复的 `--project-root <绝对路径>` 覆盖本次运行。小于 10 MB 的命中不列出。清理为永久删除（内容可重建），删除前会重新核对识别证据。`clean --all` 与内置方案都不包含此模块，只能用 `--project-artifacts` 显式指定。
 
 桌面应用还提供应用卸载及残留扫描、重复文件查找、磁盘可视化和活动监视器。点击“大文件清理”可选择扫描阈值；阈值越高，候选越少，扫描通常更快。扫描进行时，扫描页会流式展示已发现的候选（Top 50），排名随扫描进展持续更新。

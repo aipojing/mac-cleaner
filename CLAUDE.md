@@ -45,6 +45,8 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 **排除规则**: `ExclusionRule` 支持路径 glob、最近 N 天、最小大小、永久保留四种类型，持久化到 `~/Library/Application Support/MacCleaner/exclusions.json`。
 
+**大文件安全边界**: `LargeFileScannerModule` 与 `DiskScanner.largeFiles(under:)` 遍历时用 `ProjectArtifactRules` 跳过构建产物目录。`LargeFileClassifier` 输出 `vm-disk`/`database`/`model-weights`/`tool-state` 四类标签，`CleanupSelectionPolicy.isBulkEligible` 对其返回 false。`LargeFileProtection` 定义受保护子树（`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub`），`DeletionPolicyCatalog` 只对 `largeFiles` 加入，`Deleter` 拒绝时的失败信息指向负责模块；App 对这些条目禁用勾选。
+
 **清理方案**: `CleaningProfile` 定义模块组合 + 风险过滤策略，内置 4 个方案（开发环境瘦身/发版前清理/仅安全项/日志清理）。`ProfileManager` 持久化用户自定义方案。CLI 支持 `--profile` 参数。
 
 **定时扫描**: `ScheduledScanService` 后台周期扫描 + `UserNotifications` 低磁盘通知。`MenuBarViewModel` 展示可回收空间。
