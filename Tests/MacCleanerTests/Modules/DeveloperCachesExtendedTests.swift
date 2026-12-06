@@ -47,7 +47,8 @@ struct DeveloperCachesExtendedTests {
             ".gradle/caches/8.0/cache.bin": "candidate",
             ".gradle/caches/modules-2/huge.bin": "must-not-be-traversed",
             "go/pkg/mod/cache/download.bin": "candidate",
-            "go/pkg/mod/github.com/huge-module/source.bin": "must-not-be-traversed",
+            // A3.2：解压后的模块属于模块缓存条目的一部分
+            "go/pkg/mod/github.com/huge-module/source.bin": "candidate",
             "Cellar/tool/1.0/old.bin": "candidate",
             "Cellar/tool/2.0/current.bin": "must-not-be-traversed",
         ])
@@ -69,8 +70,9 @@ struct DeveloperCachesExtendedTests {
         #expect(module.directorySizeRoots.contains(gradleCandidate))
         #expect(!module.directorySizeRoots.contains(gradleParent))
         #expect(!module.directorySizeRoots.contains(gradleModules))
-        #expect(module.directorySizeRoots.contains(goDownloadCache))
-        #expect(!module.directorySizeRoots.contains(goModuleRepository))
+        // A3.2：Go 条目覆盖整个 ~/go/pkg/mod，不再只取 cache 子目录
+        #expect(!module.directorySizeRoots.contains(goDownloadCache))
+        #expect(module.directorySizeRoots.contains(goModuleRepository))
         #expect(module.directorySizeRoots.contains(oldVersion))
         #expect(!module.directorySizeRoots.contains(cellar))
         #expect(!module.directorySizeRoots.contains(currentVersion))
@@ -80,7 +82,7 @@ struct DeveloperCachesExtendedTests {
             roots: module.directorySizeRoots,
             builder: ModuleSnapshotBuilder(snapshots: [
                 gradleCandidate: [gradleCandidate: moduleMeasurement(10)],
-                goDownloadCache: [goDownloadCache: moduleMeasurement(20)],
+                goModuleRepository: [goModuleRepository: moduleMeasurement(20)],
                 oldVersion: [oldVersion: moduleMeasurement(30)],
             ]),
             fallback: fallback
@@ -88,7 +90,7 @@ struct DeveloperCachesExtendedTests {
         let result = try await module.scan(context: ScanContext(traversalStore: store))
 
         #expect(result.items.first { $0.path == gradleCandidate }?.size == 10)
-        #expect(result.items.first { $0.path == goDownloadCache }?.size == 20)
+        #expect(result.items.first { $0.path == goModuleRepository }?.size == 20)
         #expect(result.items.first { $0.path == oldVersion }?.size == 30)
         #expect(await fallback.requestedPaths.isEmpty)
     }

@@ -21,11 +21,12 @@ public struct ModuleRegistry {
         let developerModule: any CleanerModule
         let androidModule: any CleanerModule
         if let homeDirectory {
-            // 隔离运行（例如 CLI 集成测试）不应触达系统 Cellar
-            // 或继承的 Android SDK 环境根。
+            // 隔离运行（例如 CLI 集成测试）不应触达系统 Cellar、
+            // 真实 go 环境（GOMODCACHE）或继承的 Android SDK 环境根。
             developerModule = DeveloperCachesModule(
                 homeDirectory: homeDirectory,
-                homebrewCellarPaths: []
+                homebrewCellarPaths: [],
+                shell: UnavailableShellExecutor()
             )
             androidModule = AndroidSDKModule(homeDirectory: homeDirectory, environment: [:])
         } else {

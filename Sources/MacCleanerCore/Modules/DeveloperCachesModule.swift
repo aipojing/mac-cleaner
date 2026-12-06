@@ -9,15 +9,25 @@ public struct DeveloperCachesModule: CleanerModule {
     private let home: String
     private let homebrewCellarPaths: [String]
     private let identityProvider: any FileIdentityProviding
+    private let shell: any ShellExecutor
 
+    /// - Parameter shell: 外部命令执行器（`go env` / `go clean`）。nil 时：
+    ///   使用真实主目录则为 `ProcessRunner`；使用替代主目录（隔离运行）则
+    ///   一律按命令不可用处理，避免真实命令读到真实主目录的环境。
     public init(
         homeDirectory: URL? = nil,
         homebrewCellarPaths: [String] = ["/usr/local/Cellar", "/opt/homebrew/Cellar"],
-        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        shell: (any ShellExecutor)? = nil
     ) {
         self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.homebrewCellarPaths = homebrewCellarPaths
         self.identityProvider = identityProvider
+        self.shell = shell ?? (homeDirectory == nil ? ProcessRunner() : UnavailableShellExecutor())
+    }
+
+    private var goModuleCache: GoModuleCache {
+        GoModuleCache(home: home, shell: shell, identityProvider: identityProvider)
     }
 
     public var directorySizeRoots: [String] {
@@ -44,8 +54,10 @@ public struct DeveloperCachesModule: CleanerModule {
         roots.append(contentsOf: gradleCacheDirectories())
         roots.append(contentsOf: gradleWrapperDirectories())
         roots.append(contentsOf: oldHomebrewVersionDirectories())
-        if let goModuleCache = goModuleCachePath() {
-            roots.append(goModuleCache)
+        // go env GOMODCACHE 需要异步执行，这里只声明默认位置；
+        // 自定义位置在扫描时走回退测量。
+        if scanner.directoryExists(at: goModuleCache.defaultPath) {
+            roots.append(goModuleCache.defaultPath)
         }
         return roots
     }
@@ -104,7 +116,21 @@ public struct DeveloperCachesModule: CleanerModule {
     }
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
-        Deleter().delete(items: items, module: .developerCaches, dryRun: dryRun, useTrash: false)
+        let goItems = items.filter { $0.evidenceTags.contains(GoModuleCache.evidenceTag) }
+        let otherItems = items.filter { !$0.evidenceTags.contains(GoModuleCache.evidenceTag) }
+        var reports = [
+            Deleter(policyCatalog: DeletionPolicyCatalog(home: home), identityProvider: identityProvider)
+                .delete(items: otherItems, module: .developerCaches, dryRun: dryRun, useTrash: false),
+        ]
+        for item in goItems {
+            reports.append(await goModuleCache.clean(item, dryRun: dryRun))
+        }
+        return CleanupReport(
+            module: .developerCaches,
+            deletedItems: reports.flatMap(\.deletedItems),
+            failedItems: reports.flatMap(\.failedItems),
+            dryRun: dryRun
+        )
     }
 
     // MARK: - Gradle
@@ -347,16 +373,15 @@ public struct DeveloperCachesModule: CleanerModule {
     private func scanGo(context: ScanContext) async throws -> [CleanableItem] {
         var items: [CleanableItem] = []
 
-        // GOPATH/pkg/mod/cache 是 go get 下载缓存
-        // 只取最具体的存在路径，避免重复计算
-        if let path = goModuleCachePath() {
+        // 模块缓存整目录一条：下载缓存（cache/）与解压后的模块都在其中
+        let path = await goModuleCache.resolvedPath()
+        if scanner.directoryExists(at: path) {
             let size = try await context.directoryMeasurement(at: path).allocatedBytes
             if size > 0 {
-                let name = path.hasSuffix("cache") ? "Go 模块下载缓存" : "Go 模块缓存"
                 items.append(CleanableItem(
-                    path: path, displayName: name, size: size,
+                    path: path, displayName: "Go 模块缓存", size: size,
                     category: .developerCaches, subcategory: "go",
-                    evidenceTags: ["cache", "developer-tool", "go"]
+                    evidenceTags: ["cache", "developer-tool", "go", GoModuleCache.evidenceTag]
                 ))
             }
         }
@@ -375,13 +400,6 @@ public struct DeveloperCachesModule: CleanerModule {
         }
 
         return items
-    }
-
-    private func goModuleCachePath() -> String? {
-        [
-            "\(home)/go/pkg/mod/cache",
-            "\(home)/go/pkg/mod",
-        ].first { scanner.directoryExists(at: $0) }
     }
 
     // MARK: - pip (Python)
