@@ -220,6 +220,20 @@ struct AppUninstallerView: View {
                 Divider()
             }
 
+            if viewModel.isApplicationListUnavailable {
+                VStack(spacing: 8) {
+                    Text("未能读取应用列表")
+                        .font(.callout)
+                    Text("扫描被中断或没有找到应用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("重新扫描") { viewModel.refreshApps() }
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            }
+
             // 列表
             ScrollView {
                 LazyVStack(spacing: 0) {

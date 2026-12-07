@@ -103,6 +103,11 @@ final class AppUninstallerViewModel {
         return "正在扫描应用关联资源"
     }
 
+    /// 扫描已结束但一个应用也没有：给出说明和重试入口，而不是空白列表。
+    var isApplicationListUnavailable: Bool {
+        phase == .ready && apps.isEmpty
+    }
+
     var isUninstalling: Bool {
         phase == .uninstalling
     }

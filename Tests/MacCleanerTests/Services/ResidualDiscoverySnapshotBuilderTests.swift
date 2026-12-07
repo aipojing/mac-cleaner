@@ -1107,8 +1107,8 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(await measurements.callCount == 1)
     }
 
-    @Test("root changes during a build reject stale publication")
-    func rootSignatureRaceDoesNotPublishStaleSnapshot() async throws {
+    @Test("root changes during a build return the result once without caching it")
+    func rootSignatureRaceReturnsUncachedSnapshot() async throws {
         let roots = fixtureRoots(prefix: "/stale-residual-build")
         let app = fixtureApp(
             name: "Foo",
@@ -1134,9 +1134,9 @@ struct ResidualDiscoverySnapshotBuilderTests {
 
         fileSystem.setModificationNanoseconds(2, at: roots[.caches]!.path)
         await measurements.releaseFirstCall()
-        await #expect(throws: CancellationError.self) {
-            _ = try await stale.value
-        }
+        let delivered = try await stale.value
+        #expect(delivered.catalogGeneration == catalog.generation)
+        #expect(delivered.residuals(for: app.catalogKey) != nil)
         _ = try await store.snapshot(for: catalog)
 
         #expect(counter.value == 2)

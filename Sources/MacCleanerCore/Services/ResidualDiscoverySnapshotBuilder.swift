@@ -1585,13 +1585,23 @@ public actor ResidualDiscoverySnapshotStore {
         do {
             let snapshot = try await Self.waitForSharedBuild(task)
             try Task.checkCancellation()
-            guard snapshot.catalogGeneration == generation,
-                  builder.signaturesMatch(snapshot) else {
+            guard snapshot.catalogGeneration == generation else {
                 if building?.id == buildID {
                     building = nil
                     cached = nil
                 }
                 throw CancellationError()
+            }
+            // Association roots such as ~/Library/Preferences change constantly. A root that
+            // moved during the build makes the snapshot unfit for caching, not unfit for
+            // display: hand it to this caller and rebuild on the next request. Deletion
+            // re-validates every target on its own.
+            guard builder.signaturesMatch(snapshot) else {
+                if building?.id == buildID {
+                    building = nil
+                    cached = nil
+                }
+                return snapshot
             }
             let isCurrentBuild = building?.id == buildID
             let isCommittedBuild = cached?.catalogGeneration == snapshot.catalogGeneration
