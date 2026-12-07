@@ -147,7 +147,7 @@ public struct ResultSearchEngine: Sendable {
     }
 
     /// delete > inspect > keep > unknown > 无结果
-    static func recommendationRank(_ recommendation: AIRecommendation?) -> Int {
+    public static func recommendationRank(_ recommendation: AIRecommendation?) -> Int {
         switch recommendation {
         case .delete: return 5
         case .inspect: return 4
@@ -158,7 +158,7 @@ public struct ResultSearchEngine: Sendable {
     }
 
     /// low > medium > high > critical > unknown > 无结果
-    static func riskRank(_ risk: AIRiskLevel?) -> Int {
+    public static func riskRank(_ risk: AIRiskLevel?) -> Int {
         switch risk {
         case .low: return 6
         case .medium: return 5

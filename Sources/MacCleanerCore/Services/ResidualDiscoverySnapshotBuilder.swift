@@ -141,7 +141,7 @@ package protocol ResidualPathMeasurementProviding: Sendable {
     ) async -> ResidualMeasurementBatch
 }
 
-private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementProviding {
+struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementProviding {
     func measurements(
         for facts: [ResidualCandidateFact],
         plannedRoots: [String]
@@ -255,18 +255,13 @@ private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementPro
                 device: record.device,
                 inode: record.inode
             )
-            var ancestor = record.path
-            while TraversalRootPlanner.contains(snapshot.root, path: ancestor) {
-                if candidatePaths.contains(ancestor) {
-                    objectSizesByPath[ancestor, default: [:]][objectKey] = max(
-                        objectSizesByPath[ancestor]?[objectKey] ?? 0,
-                        record.allocatedBytes
-                    )
-                }
-                if ancestor == snapshot.root { break }
-                let parent = (ancestor as NSString).deletingLastPathComponent
-                guard parent != ancestor, !parent.isEmpty else { break }
-                ancestor = parent
+            for ancestor in candidateAncestors(
+                of: record.path,
+                root: snapshot.root,
+                candidatePaths: candidatePaths
+            ) {
+                let known = objectSizesByPath[ancestor]?[objectKey] ?? 0
+                objectSizesByPath[ancestor, default: [:]][objectKey] = max(known, record.allocatedBytes)
             }
         }
 
@@ -283,6 +278,59 @@ private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementPro
         })
     }
 
+    /// Candidate directories that are `path` itself or one of its ancestors, up to `root`.
+    /// Traversal records are already spelled under the snapshot root, so the common case is a
+    /// plain prefix walk; only paths spelled differently pay for path normalization.
+    static func candidateAncestors(
+        of path: String,
+        root: String,
+        candidatePaths: Set<String>
+    ) -> [String] {
+        // Traversal paths arrive as bridged NSStrings; byte views of native copies keep the walk
+        // free of per-character bridging and Unicode normalization.
+        var nativePath = path
+        nativePath.makeContiguousUTF8()
+        var nativeRoot = root
+        nativeRoot.makeContiguousUTF8()
+        let rootLength = nativeRoot.utf8.count
+        let pathBytes = nativePath.utf8
+        let slashByte = UInt8(ascii: "/")
+        let isUnderRoot = pathBytes.starts(with: nativeRoot.utf8)
+            && (pathBytes.count == rootLength
+                || pathBytes[pathBytes.index(pathBytes.startIndex, offsetBy: rootLength)] == slashByte)
+        guard nativeRoot != "/", !nativeRoot.hasSuffix("/"), isUnderRoot else {
+            return normalizedCandidateAncestors(of: path, root: root, candidatePaths: candidatePaths)
+        }
+        var matches: [String] = []
+        var ancestor = nativePath[...]
+        while true {
+            let spelled = String(ancestor)
+            if candidatePaths.contains(spelled) { matches.append(spelled) }
+            guard ancestor.utf8.count > rootLength,
+                  let slash = ancestor.utf8.lastIndex(of: slashByte)
+            else { break }
+            ancestor = ancestor[..<slash]
+        }
+        return matches
+    }
+
+    private static func normalizedCandidateAncestors(
+        of path: String,
+        root: String,
+        candidatePaths: Set<String>
+    ) -> [String] {
+        var matches: [String] = []
+        var ancestor = path
+        while TraversalRootPlanner.contains(root, path: ancestor) {
+            if candidatePaths.contains(ancestor) { matches.append(ancestor) }
+            if ancestor == root { break }
+            let parent = (ancestor as NSString).deletingLastPathComponent
+            guard parent != ancestor, !parent.isEmpty else { break }
+            ancestor = parent
+        }
+        return matches
+    }
+
     private static func coveringRoot(for path: String, roots: Set<String>) -> String? {
         var candidate = TraversalRootPlanner.normalized(path)
         while true {
@@ -293,6 +341,68 @@ private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementPro
         }
     }
 
+}
+
+/// Union of the values attached to a path and to every ancestor of it.
+/// Results are cached per directory, so objects sharing a directory cost two lookups each
+/// instead of one lookup per path component.
+struct ResidualAncestorLookup<Value: Hashable> {
+    private let valuesByPath: [String: Set<Value>]
+    private var inheritedByDirectory: [String: Set<Value>] = [:]
+
+    init(valuesByPath: [String: Set<Value>]) {
+        self.valuesByPath = valuesByPath
+    }
+
+    mutating func values(coveringObjectAt path: String) -> Set<Value> {
+        let normalized = Self.normalized(path)
+        let inherited = inheritedValues(forDirectory: Self.parent(of: normalized))
+        guard let own = valuesByPath[normalized] else { return inherited }
+        return inherited.union(own)
+    }
+
+    private mutating func inheritedValues(forDirectory directory: String?) -> Set<Value> {
+        guard let directory else { return [] }
+        if let cached = inheritedByDirectory[directory] { return cached }
+        var result = inheritedValues(forDirectory: Self.parent(of: directory))
+        if let own = valuesByPath[directory] { result.formUnion(own) }
+        inheritedByDirectory[directory] = result
+        return result
+    }
+
+    /// `standardizingPath` only when the spelling could actually change.
+    static func normalized(_ path: String) -> String {
+        var native = path
+        native.makeContiguousUTF8()
+        return isCanonicalSpelling(native) ? native : TraversalRootPlanner.normalized(native)
+    }
+
+    static func isCanonicalSpelling(_ path: String) -> Bool {
+        let bytes = path.utf8
+        let slash = UInt8(ascii: "/")
+        let dot = UInt8(ascii: ".")
+        guard bytes.first == slash, !path.hasPrefix("/private/") else { return false }
+        guard bytes.count > 1 else { return true }
+        var componentLength = 0
+        var componentIsDots = true
+        for byte in bytes.dropFirst() {
+            if byte == slash {
+                if componentLength == 0 || (componentIsDots && componentLength <= 2) { return false }
+                componentLength = 0
+                componentIsDots = true
+            } else {
+                componentLength += 1
+                componentIsDots = componentIsDots && byte == dot
+            }
+        }
+        return componentLength > 0 && !(componentIsDots && componentLength <= 2)
+    }
+
+    static func parent(of path: String) -> String? {
+        let bytes = path.utf8
+        guard bytes.count > 1, let slash = bytes.lastIndex(of: UInt8(ascii: "/")) else { return nil }
+        return slash == bytes.startIndex ? "/" : String(path[..<slash])
+    }
 }
 
 public struct ResidualDiscoverySnapshotBuilder: Sendable {
@@ -366,6 +476,12 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         let vendor: [String: [ApplicationCatalogKey]]
         let product: [String: [ApplicationCatalogKey]]
         let appPaths: [String: [ApplicationCatalogKey]]
+        /// Compact name / executable / product spellings, for versioned vendor subdirectories.
+        let compactProductNames: [String: Set<ApplicationCatalogKey>]
+        /// Compact app names only.
+        let compactNames: [String: Set<ApplicationCatalogKey>]
+        /// Compact executable names and product tokens.
+        let compactIdentifiers: [String: Set<ApplicationCatalogKey>]
     }
 
     private let rootURLs: [ApplicationAssociationRoot: URL]
@@ -909,6 +1025,9 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         var vendor: [String: [ApplicationCatalogKey]] = [:]
         var product: [String: [ApplicationCatalogKey]] = [:]
         var appPaths: [String: [ApplicationCatalogKey]] = [:]
+        var compactProductNames: [String: Set<ApplicationCatalogKey>] = [:]
+        var compactNames: [String: Set<ApplicationCatalogKey>] = [:]
+        var compactIdentifiers: [String: Set<ApplicationCatalogKey>] = [:]
         for app in catalog.applications {
             bundle[normalizedBundleIdentifier(app.bundleID), default: []].append(app.catalogKey)
             if let token = app.vendorToken.map(InstalledApplicationCatalog.normalizedToken),
@@ -923,6 +1042,23 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                 TraversalRootPlanner.normalized(canonicalize(app.catalogKey.canonicalPath))
             )
             appPaths[appPath, default: []].append(app.catalogKey)
+            for organization in InstalledApp.organizationTokens(bundleIdentifier: app.bundleID) {
+                vendor[organization, default: []].append(app.catalogKey)
+            }
+            let compactName = ResidualVersionedProductName.compact(app.name)
+            if compactName.count >= ResidualVersionedProductName.minimumLength {
+                compactNames[compactName, default: []].insert(app.catalogKey)
+            }
+            for identifier in [app.executableName, app.productToken].compactMap({ $0 })
+                .map(ResidualVersionedProductName.compact)
+            where identifier.count >= ResidualVersionedProductName.minimumLength {
+                compactIdentifiers[identifier, default: []].insert(app.catalogKey)
+            }
+            for spelling in [app.name, app.executableName, app.productToken].compactMap({ $0 }) {
+                let compact = ResidualVersionedProductName.compact(spelling)
+                guard compact.count >= ResidualVersionedProductName.minimumLength else { continue }
+                compactProductNames[compact, default: []].insert(app.catalogKey)
+            }
         }
         return ReverseCatalog(
             bundle: bundle,
@@ -930,7 +1066,10 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             executable: catalog.byExecutableName,
             vendor: vendor,
             product: product,
-            appPaths: appPaths
+            appPaths: appPaths,
+            compactProductNames: compactProductNames,
+            compactNames: compactNames,
+            compactIdentifiers: compactIdentifiers
         )
     }
 
@@ -992,29 +1131,12 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             }
         }
 
-        var heuristicTokens = [InstalledApplicationCatalog.normalizedToken(stem)]
-        if fact.root == .userDiagnosticReports || fact.root == .systemDiagnosticReports,
-           let separator = stem.firstIndex(of: "_") {
-            heuristicTokens.append(InstalledApplicationCatalog.normalizedToken(
-                String(stem[..<separator])
-            ))
-        }
-        heuristicTokens = Array(Set(heuristicTokens.filter(isReliableHeuristicToken)))
-        var heuristicKeys: Set<ApplicationCatalogKey> = []
-        for token in heuristicTokens {
-            heuristicKeys.formUnion(reverseCatalog.name[token] ?? [])
-            heuristicKeys.formUnion(reverseCatalog.executable[token] ?? [])
-            heuristicKeys.formUnion(reverseCatalog.product[token] ?? [])
-        }
-        if fact.depth == .vendorProduct {
-            let vendorName = (fact.path as NSString).deletingLastPathComponent
-                as NSString
-            let vendorToken = InstalledApplicationCatalog.normalizedToken(vendorName.lastPathComponent)
-            let vendorKeys = Set(reverseCatalog.vendor[vendorToken] ?? [])
-            if !vendorKeys.isEmpty {
-                heuristicKeys = heuristicKeys.intersection(vendorKeys)
-            }
-        }
+        let heuristicKeys = Self.heuristicKeys(
+            for: fact,
+            stem: stem,
+            reverseCatalog: reverseCatalog,
+            alreadyIdentified: Set(result.map(\.key))
+        )
         result.append(contentsOf: heuristicKeys.map {
             AssociationEvidence(
                 key: $0,
@@ -1026,6 +1148,61 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             )
         })
         return result
+    }
+
+    private static func heuristicKeys(
+        for fact: ResidualCandidateFact,
+        stem: String,
+        reverseCatalog: ReverseCatalog,
+        alreadyIdentified: Set<ApplicationCatalogKey>
+    ) -> Set<ApplicationCatalogKey> {
+        var heuristicTokens = [InstalledApplicationCatalog.normalizedToken(stem)]
+        if fact.root == .userDiagnosticReports || fact.root == .systemDiagnosticReports,
+           let separator = stem.firstIndex(of: "_") {
+            heuristicTokens.append(InstalledApplicationCatalog.normalizedToken(
+                String(stem[..<separator])
+            ))
+        }
+        heuristicTokens = Array(Set(heuristicTokens.filter(isReliableHeuristicToken)))
+        var nameKeys: Set<ApplicationCatalogKey> = []
+        var otherKeys: Set<ApplicationCatalogKey> = []
+        for token in heuristicTokens {
+            nameKeys.formUnion(reverseCatalog.name[token] ?? [])
+            otherKeys.formUnion(reverseCatalog.executable[token] ?? [])
+            otherKeys.formUnion(reverseCatalog.product[token] ?? [])
+        }
+        // "HBuilder X" for HBuilderX, "t3code-v2" for an app whose executable is t3code.
+        let compactSpellings = [
+            ResidualVersionedProductName.compact(stem),
+            ResidualVersionedProductName.compactStemWithoutVersion(stem),
+        ].compactMap { $0 }.filter { $0.count >= ResidualVersionedProductName.minimumLength }
+        for spelling in compactSpellings {
+            nameKeys.formUnion(reverseCatalog.compactNames[spelling] ?? [])
+            otherKeys.formUnion(reverseCatalog.compactIdentifiers[spelling] ?? [])
+        }
+        // `com.prect.NavicatPremium.Launcher`: another vendor prefix, the app's name as a component.
+        for component in stem.split(separator: ".").map({ ResidualVersionedProductName.compact(String($0)) })
+        where component.count >= ResidualVersionedProductName.minimumComponentLength {
+            // Weaker than bundle-identifier evidence: never added on top of it.
+            otherKeys.formUnion((reverseCatalog.compactNames[component] ?? []).subtracting(alreadyIdentified))
+        }
+        // An app actually named like the directory outranks apps that merely ship an
+        // executable or product token with that spelling (a URL-handler helper named `claude`).
+        var heuristicKeys = nameKeys.isEmpty ? otherKeys : nameKeys
+
+        guard fact.depth == .vendorProduct else { return heuristicKeys }
+        let vendorName = ((fact.path as NSString).deletingLastPathComponent as NSString).lastPathComponent
+        let vendorToken = InstalledApplicationCatalog.normalizedToken(vendorName)
+        let vendorKeys = Set(reverseCatalog.vendor[vendorToken] ?? [])
+        guard !vendorKeys.isEmpty else { return heuristicKeys }
+        heuristicKeys = nameKeys.union(otherKeys).intersection(vendorKeys)
+        // `JetBrains/IntelliJIdea2026.1`: a per-version directory of one of this vendor's apps.
+        if let versionless = ResidualVersionedProductName.compactStemWithoutVersion(fact.name) {
+            heuristicKeys.formUnion(
+                (reverseCatalog.compactProductNames[versionless] ?? []).intersection(vendorKeys)
+            )
+        }
+        return heuristicKeys
     }
 
     private static func associationStem(for fact: ResidualCandidateFact) -> String {
@@ -1307,16 +1484,9 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         }
 
         var coverageByObject: [ObjectKey: ObjectCoverage] = [:]
+        var resolver = ResidualAncestorLookup(valuesByPath: membershipsByCandidatePath)
         for object in objects {
-            var memberships: Set<PhysicalMembership> = []
-            var ancestor = TraversalRootPlanner.normalized(object.path)
-            while true {
-                memberships.formUnion(membershipsByCandidatePath[ancestor] ?? [])
-                if ancestor == "/" { break }
-                let parent = (ancestor as NSString).deletingLastPathComponent
-                guard parent != ancestor, !parent.isEmpty else { break }
-                ancestor = parent
-            }
+            let memberships = resolver.values(coveringObjectAt: object.path)
             guard !memberships.isEmpty else { continue }
 
             let key = ObjectKey(device: object.device, inode: object.inode)
@@ -1482,13 +1652,23 @@ public actor ResidualDiscoverySnapshotStore {
         do {
             let snapshot = try await Self.waitForSharedBuild(task)
             try Task.checkCancellation()
-            guard snapshot.catalogGeneration == generation,
-                  builder.signaturesMatch(snapshot) else {
+            guard snapshot.catalogGeneration == generation else {
                 if building?.id == buildID {
                     building = nil
                     cached = nil
                 }
                 throw CancellationError()
+            }
+            // Association roots such as ~/Library/Preferences change constantly. A root that
+            // moved during the build makes the snapshot unfit for caching, not unfit for
+            // display: hand it to this caller and rebuild on the next request. Deletion
+            // re-validates every target on its own.
+            guard builder.signaturesMatch(snapshot) else {
+                if building?.id == buildID {
+                    building = nil
+                    cached = nil
+                }
+                return snapshot
             }
             let isCurrentBuild = building?.id == buildID
             let isCommittedBuild = cached?.catalogGeneration == snapshot.catalogGeneration

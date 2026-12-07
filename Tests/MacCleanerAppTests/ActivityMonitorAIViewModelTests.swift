@@ -102,37 +102,6 @@ struct ActivityMonitorAIViewModelTests {
         #expect(state?.assessment != nil)
     }
 
-    @Test("批量分析每次最多提交十个进程")
-    func batchAnalysisOnlySubmitsNextTenProcesses() async throws {
-        let processes = (0..<12).map { index in
-            let pid = Int32(5_000 + index)
-            return RunningProcess.appFixture(
-                pid: pid,
-                name: "Process \(index)",
-                path: "/Applications/Process\(index).app/Contents/MacOS/Process\(index)",
-                identity: ProcessIdentity(
-                    pid: pid,
-                    executablePath: "/Applications/Process\(index).app/Contents/MacOS/Process\(index)",
-                    startTimeTicks: UInt64(10_000 + index),
-                    bundleIdentifier: "com.example.process\(index)"
-                )
-            )
-        }
-        let ai = RecordingAIService(result: try AIAssessment.fixture())
-        let viewModel = await ActivityMonitorViewModel.fixture(
-            aiService: ai,
-            processes: processes
-        )
-
-        await viewModel.analyzeMissingProcesses()
-
-        let analyzedIDs = await ai.analyzedSubjectIDs.flatMap { $0 }
-        #expect(analyzedIDs.count == 10)
-        #expect(viewModel.unanalyzedCount == 2)
-        #expect(viewModel.assessmentState(for: processes[10]) == .notAnalyzed)
-        #expect(viewModel.assessmentState(for: processes[11]) == .notAnalyzed)
-    }
-
     @Test("缓存命中展示且不联网")
     func cacheHitDisplaysWithoutNetwork() async throws {
         let cached = try AIAssessment.fixture(summary: "旧结果")

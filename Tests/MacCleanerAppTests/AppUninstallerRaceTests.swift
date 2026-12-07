@@ -160,6 +160,41 @@ private struct ImmediateTestApplicationIconProvider: ApplicationIconProviding {
     }
 }
 
+private final class InMemorySnapshotCache: ApplicationScanSnapshotCaching, @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: ApplicationScanSnapshot?
+    private var saves: [ApplicationScanSnapshot] = []
+
+    init(initial: ApplicationScanSnapshot?) { stored = initial }
+
+    var savedResidualLabels: [String] {
+        lock.withLock {
+            saves.flatMap { snapshot in
+                snapshot.catalog.applications.flatMap {
+                    snapshot.residuals.residuals(for: $0.catalogKey).groups.map(\.id)
+                }
+            }
+        }
+    }
+
+    func load() -> ApplicationScanSnapshot? { lock.withLock { stored } }
+
+    func save(_ snapshot: ApplicationScanSnapshot) {
+        lock.withLock {
+            stored = snapshot
+            saves.append(snapshot)
+        }
+    }
+
+    func clear() { lock.withLock { stored = nil } }
+
+    func waitUntilSaveCount(_ count: Int) async {
+        while lock.withLock({ saves.count }) < count {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
 private actor ControlledApplicationScanService: AppUninstalling {
     private struct Request {
         let handler: (@Sendable (ApplicationScanEvent) -> Void)?
@@ -447,7 +482,7 @@ struct AppUninstallerRaceTests {
 
         await service.emit(.associationProgress(completed: 0, total: 1), request: 1)
         await recorder.waitUntil { $0.contains(.associationProgress(completed: 0, total: 1)) }
-        #expect(viewModel.associationProgressText == "正在扫描应用关联资源 0/1")
+        #expect(viewModel.associationProgressText == "正在统计 1 个应用的关联资源，约需一分钟")
 
         await service.finish(
             makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: residuals]),
@@ -854,6 +889,88 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.residuals == nil)
         #expect(viewModel.selectedResidualPaths.isEmpty)
         #expect(viewModel.displaySize(for: survivor) == 150)
+    }
+
+    @Test("再次进入页面时先显示上次结果，后台扫描完成后替换，期间不能卸载")
+    func reentryShowsCachedResultsWhileRescanning() async {
+        let app = makeApp("com.example.cached")
+        let residuals = makeResiduals(label: "cached-residual")
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        #expect(!viewModel.isShowingCachedResults)
+        await service.finish(
+            makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: residuals]),
+            request: 1
+        )
+        await waitForCompletion(recorder)
+
+        await viewModel.endSession().value
+        #expect(viewModel.apps.isEmpty)
+
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(2)
+        #expect(viewModel.apps.map(\.catalogKey) == [app.catalogKey])
+        #expect(viewModel.isShowingCachedResults)
+        #expect(viewModel.associationProgressText == "显示的是上次扫描结果，正在后台更新")
+        viewModel.selectApp(app)
+        #expect(viewModel.residuals?.groups.first?.id == "cached-residual")
+        #expect(viewModel.uninstall() == nil)
+
+        let fresh = makeResiduals(label: "fresh-residual")
+        await service.finish(
+            makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: fresh]),
+            request: 2
+        )
+        await waitForCompletion(recorder, count: 2)
+        #expect(!viewModel.isShowingCachedResults)
+        #expect(viewModel.residuals?.groups.first?.id == "fresh-residual")
+        #expect(viewModel.phase == .ready)
+    }
+
+    @Test("启动后第一次进入：先显示磁盘上的上次结果，扫描完成后写回磁盘")
+    func firstEntryShowsDiskCacheAndSavesFreshResult() async {
+        let app = makeApp("com.example.disk")
+        let cache = InMemorySnapshotCache(
+            initial: makeSnapshot(
+                apps: [app],
+                residualsByKey: [app.catalogKey: makeResiduals(label: "disk-residual")]
+            )
+        )
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            iconProvider: ImmediateTestApplicationIconProvider(),
+            snapshotCache: cache
+        ) { event in
+            await recorder.record(event)
+        }
+
+        viewModel.loadApps()
+        await recorder.waitUntil { $0.contains(.diskCacheShown) }
+        #expect(viewModel.apps.map(\.catalogKey) == [app.catalogKey])
+        #expect(viewModel.isShowingCachedResults)
+        viewModel.selectApp(app)
+        #expect(viewModel.residuals?.groups.first?.id == "disk-residual")
+        #expect(viewModel.uninstall() == nil)
+
+        await service.waitUntilRequestCount(1)
+        await service.finish(
+            makeSnapshot(
+                apps: [app],
+                residualsByKey: [app.catalogKey: makeResiduals(label: "fresh-residual")]
+            ),
+            request: 1
+        )
+        await waitForCompletion(recorder)
+        #expect(!viewModel.isShowingCachedResults)
+        #expect(viewModel.residuals?.groups.first?.id == "fresh-residual")
+        await cache.waitUntilSaveCount(1)
+        #expect(cache.savedResidualLabels == ["fresh-residual"])
     }
 
     private func makeViewModel(

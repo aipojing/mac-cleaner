@@ -208,6 +208,19 @@ struct AppUninstallerView: View {
             .padding(8)
             .background(.bar)
 
+            Picker("排序", selection: $viewModel.sortMode) {
+                ForEach(AppUninstallerViewModel.AppListSortMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 6)
+            .background(.bar)
+            .help("按名称或按应用及其关联资源的总大小排序")
+
             Divider()
 
             if let progressText = viewModel.associationProgressText {
@@ -218,6 +231,20 @@ struct AppUninstallerView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 4)
                 Divider()
+            }
+
+            if viewModel.isApplicationListUnavailable {
+                VStack(spacing: 8) {
+                    Text("未能读取应用列表")
+                        .font(.callout)
+                    Text("扫描被中断或没有找到应用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("重新扫描") { viewModel.refreshApps() }
+                        .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
             }
 
             // 列表
@@ -468,7 +495,8 @@ struct AppUninstallerView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
-            .disabled(viewModel.isUninstalling)
+            .disabled(viewModel.isUninstalling || viewModel.isShowingCachedResults)
+            .help(viewModel.isShowingCachedResults ? "正在后台更新关联资源，更新完成后才能卸载" : "")
             .confirmationDialog("确认卸载", isPresented: $showConfirm) {
                 Button("卸载并清理残留", role: .destructive) {
                     showConfirm = false

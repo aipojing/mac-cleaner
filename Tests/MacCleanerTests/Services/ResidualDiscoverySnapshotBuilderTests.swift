@@ -1107,8 +1107,8 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(await measurements.callCount == 1)
     }
 
-    @Test("root changes during a build reject stale publication")
-    func rootSignatureRaceDoesNotPublishStaleSnapshot() async throws {
+    @Test("root changes during a build return the result once without caching it")
+    func rootSignatureRaceReturnsUncachedSnapshot() async throws {
         let roots = fixtureRoots(prefix: "/stale-residual-build")
         let app = fixtureApp(
             name: "Foo",
@@ -1134,12 +1134,96 @@ struct ResidualDiscoverySnapshotBuilderTests {
 
         fileSystem.setModificationNanoseconds(2, at: roots[.caches]!.path)
         await measurements.releaseFirstCall()
-        await #expect(throws: CancellationError.self) {
-            _ = try await stale.value
-        }
+        let delivered = try await stale.value
+        #expect(delivered.catalogGeneration == catalog.generation)
+        #expect(delivered.residuals(for: app.catalogKey) != nil)
         _ = try await store.snapshot(for: catalog)
 
         #expect(counter.value == 2)
+    }
+
+    @Test("versioned product directories under a vendor directory belong to that vendor's app")
+    func versionedVendorProductDirectoryIsAssociated() async throws {
+        let roots = fixtureRoots(prefix: "/versioned-product")
+        let idea = fixtureApp(
+            name: "IntelliJ IDEA",
+            bundleID: "com.jetbrains.intellij",
+            path: "/Applications/IntelliJ IDEA.app"
+        )
+        let other = fixtureApp(
+            name: "Idea Board",
+            bundleID: "com.acme.ideaboard",
+            path: "/Applications/Idea Board.app"
+        )
+        let vendor = roots[.applicationSupport]!.appendingPathComponent("JetBrains", isDirectory: true).path
+        let versioned = "\(vendor)/IntelliJIdea2026.1"
+        let shared = "\(vendor)/consentOptions"
+        let foreign = "\(vendor)/IdeaBoard3"
+        var entries = emptyEntries(roots: roots)
+        entries[roots[.applicationSupport]!.path] = [entry(vendor, directory: true)]
+        entries[vendor] = [
+            entry(versioned, directory: true),
+            entry(shared, directory: true),
+            entry(foreign, directory: true),
+        ]
+        let store = ResidualDiscoverySnapshotStore(builder: ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider()
+        ))
+        let snapshot = try await store.snapshot(
+            for: InstalledApplicationCatalog(applications: [idea, other])
+        )
+
+        let ideaPaths = snapshot.residuals(for: idea.catalogKey).groups.flatMap(\.items).map(\.path)
+        let otherPaths = snapshot.residuals(for: other.catalogKey).groups.flatMap(\.items).map(\.path)
+        #expect(ideaPaths.contains(versioned))
+        #expect(!ideaPaths.contains(shared))
+        #expect(!ideaPaths.contains(foreign))
+        #expect(!otherPaths.contains(foreign))
+    }
+
+    @Test("spacing, version markers, foreign prefixes and helper executables resolve to the right app")
+    func looseSpellingsAssociateWithTheNamedApp() async throws {
+        let roots = fixtureRoots(prefix: "/loose-spelling")
+        let builderX = fixtureApp(name: "HBuilderX", bundleID: "io.dcloud.HBuilderX", path: "/Applications/HBuilderX.app")
+        let t3 = fixtureApp(name: "T3 Code (Beta)", bundleID: "com.t3tools.t3code", path: "/Applications/T3 Code.app")
+        let navicat = fixtureApp(name: "Navicat Premium", bundleID: "com.navicat.NavicatPremium", path: "/Applications/Navicat Premium.app")
+        let studio = fixtureApp(name: "Android Studio", bundleID: "com.google.android.studio", path: "/Applications/Android Studio.app")
+        let claude = fixtureApp(name: "Claude", bundleID: "com.anthropic.claudefordesktop", path: "/Applications/Claude.app", executableName: "Claude")
+        let handler = fixtureApp(name: "Claude Code URL Handler", bundleID: "com.anthropic.claude-code-url-handler", path: "/Applications/Claude Code URL Handler.app", executableName: "claude")
+        let support = roots[.applicationSupport]!.path
+        let containers = roots[.containers]!.path
+        let google = "\(support)/Google"
+        var entries = emptyEntries(roots: roots)
+        entries[support] = [
+            entry("\(support)/HBuilder X", directory: true),
+            entry("\(support)/t3code-v2", directory: true),
+            entry("\(support)/Claude", directory: true),
+            entry(google, directory: true),
+        ]
+        entries[google] = [entry("\(google)/AndroidStudio2025.3.3", directory: true)]
+        entries[containers] = [entry("\(containers)/com.prect.NavicatPremium.Launcher", directory: true)]
+        let store = ResidualDiscoverySnapshotStore(builder: ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider()
+        ))
+        let snapshot = try await store.snapshot(for: InstalledApplicationCatalog(
+            applications: [builderX, t3, navicat, studio, claude, handler]
+        ))
+        func paths(_ app: InstalledApp) -> [String] {
+            snapshot.residuals(for: app.catalogKey).groups.flatMap(\.items).map(\.path)
+        }
+
+        #expect(paths(builderX) == ["\(support)/HBuilder X"])
+        #expect(paths(t3) == ["\(support)/t3code-v2"])
+        #expect(paths(navicat) == ["\(containers)/com.prect.NavicatPremium.Launcher"])
+        #expect(paths(studio) == ["\(google)/AndroidStudio2025.3.3"])
+        #expect(paths(claude) == ["\(support)/Claude"])
+        #expect(paths(handler).isEmpty)
     }
 
     @Test("enumerated vendor directory signatures invalidate cached snapshots")

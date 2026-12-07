@@ -12,7 +12,9 @@ struct ContentView: View {
     @State private var showCleanup = false
     @State private var showCleanConfirm = false
     @State private var pendingCleanItems: [CleanableItem] = []
-    @State private var appUninstallerVM = AppUninstallerViewModel()
+    @State private var appUninstallerVM = AppUninstallerViewModel(
+        snapshotCache: ApplicationScanSnapshotCacheStore()
+    )
     @State private var duplicateFinderVM = DuplicateFinderViewModel()
     @State private var diskVizVM = DiskVisualizationViewModel()
     @State private var activityMonitorVM: ActivityMonitorViewModel

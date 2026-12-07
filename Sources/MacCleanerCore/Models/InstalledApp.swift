@@ -95,6 +95,21 @@ public struct InstalledApp: Identifiable, Sendable, Hashable {
         return (components.dropLast().last, product)
     }
 
+    /// The organization component of a reverse-DNS identifier (`google` in
+    /// `com.google.android.studio`), when it is not already the vendor token.
+    static func organizationTokens(bundleIdentifier: String) -> [String] {
+        let components = bundleIdentifier
+            .split(separator: ".")
+            .map { String($0).lowercased() }
+            .filter { !$0.isEmpty }
+        guard components.count >= 4,
+              components[0].count <= 4,
+              components[0].allSatisfy(\.isLetter),
+              components[1].count >= 3
+        else { return [] }
+        return [components[1]]
+    }
+
     public func hash(into hasher: inout Hasher) {
         hasher.combine(id)
     }

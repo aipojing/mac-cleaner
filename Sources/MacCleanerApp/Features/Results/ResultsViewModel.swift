@@ -115,6 +115,35 @@ final class ResultsViewModel {
     private let itemLookupBuildCount: Int
     private(set) var isSearchIndexReady = false
 
+    /// 分组列表（未搜索时）中某个模块的条目顺序，跟随所选排序方式；相同键保持扫描顺序。
+    func orderedItems(for result: ScanResult) -> [CleanableItem] {
+        switch sortMode {
+        case .relevance:
+            return result.items
+        case .size:
+            return stableSorted(result.items) { $0.allocatedSize > $1.allocatedSize }
+        case .actionability:
+            return stableSorted(result.items) { actionabilityKey($0) > actionabilityKey($1) }
+        }
+    }
+
+    private func actionabilityKey(_ item: CleanableItem) -> Int {
+        let assessment = assessmentStates[item.id]?.assessment
+        return ResultSearchEngine.recommendationRank(assessment?.recommendation) * 10
+            + ResultSearchEngine.riskRank(assessment?.risk)
+    }
+
+    private func stableSorted(
+        _ items: [CleanableItem],
+        by areInIncreasingOrder: (CleanableItem, CleanableItem) -> Bool
+    ) -> [CleanableItem] {
+        items.enumerated().sorted { lhs, rhs in
+            if areInIncreasingOrder(lhs.element, rhs.element) { return true }
+            if areInIncreasingOrder(rhs.element, lhs.element) { return false }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
+    }
+
     /// 搜索或任意筛选处于激活状态。
     var isSearchActive: Bool {
         !searchText.trimmingCharacters(in: .whitespaces).isEmpty

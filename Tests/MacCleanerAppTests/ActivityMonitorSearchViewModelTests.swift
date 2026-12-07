@@ -81,6 +81,12 @@ struct ActivityMonitorSearchViewModelTests {
         viewModel.selectedAssessmentStatuses = [.cached]
         await viewModel.updateSearchResultsImmediatelyForTesting()
         #expect(viewModel.filteredProcesses.map(\.name) == ["Cached"])
+        #expect(viewModel.isFiltered)
         #expect(await ai.analysisCallCount == 0)
+
+        viewModel.selectedAssessmentStatuses = []
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        #expect(viewModel.filteredProcesses.count == 2)
+        #expect(!viewModel.isFiltered)
     }
 }

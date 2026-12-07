@@ -78,4 +78,18 @@ struct ResultsContainerRuntimeTests {
         #expect(!ItemRowView.canReveal(path: ContainerRuntimeItem.path(context: "colima", action: .buildCache)))
         #expect(ItemRowView.canReveal(path: "/Users/someone/.docker/buildx"))
     }
+
+    @Test("分组列表按所选排序方式排列：大小降序，相关度保持扫描顺序")
+    func groupedItemsFollowSortMode() {
+        let small = CleanableItem(path: "/tmp/a", displayName: "a", size: 10, category: .docker)
+        let large = CleanableItem(path: "/tmp/b", displayName: "b", size: 30, category: .docker)
+        let middle = CleanableItem(path: "/tmp/c", displayName: "c", size: 20, category: .docker)
+        let result = ScanResult(module: .docker, items: [small, large, middle])
+        let viewModel = ResultsViewModel(results: [result], aiService: RecordingAIService())
+
+        #expect(viewModel.orderedItems(for: result).map(\.path) == ["/tmp/a", "/tmp/b", "/tmp/c"])
+
+        viewModel.sortMode = .size
+        #expect(viewModel.orderedItems(for: result).map(\.path) == ["/tmp/b", "/tmp/c", "/tmp/a"])
+    }
 }

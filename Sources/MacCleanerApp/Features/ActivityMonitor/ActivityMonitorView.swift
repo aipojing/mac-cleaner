@@ -97,7 +97,7 @@ struct ActivityMonitorView: View {
                 .frame(width: 220)
                 .labelsHidden()
 
-                // AI 状态/风险/建议筛选（只读已有状态，不触发分析）
+                // AI 分析状态筛选（只读已有状态，不触发分析）
                 Menu {
                     Section("分析状态") {
                         ForEach(AssessmentStatus.allCases, id: \.self) { status in
@@ -113,51 +113,19 @@ struct ActivityMonitorView: View {
                             )
                         }
                     }
-                    Section("AI 风险") {
-                        ForEach(AIRiskLevel.allCases, id: \.self) { risk in
-                            Toggle(
-                                AIAssessmentCard.riskLabel(risk),
-                                isOn: Binding(
-                                    get: { viewModel.selectedRisks.contains(risk) },
-                                    set: { isOn in
-                                        if isOn { viewModel.selectedRisks.insert(risk) }
-                                        else { viewModel.selectedRisks.remove(risk) }
-                                    }
-                                )
-                            )
-                        }
-                    }
-                    Section("能否结束") {
-                        ForEach(AIRecommendation.allCases, id: \.self) { recommendation in
-                            Toggle(
-                                AIAssessmentCard.recommendationLabel(recommendation, context: .process),
-                                isOn: Binding(
-                                    get: { viewModel.selectedRecommendations.contains(recommendation) },
-                                    set: { isOn in
-                                        if isOn { viewModel.selectedRecommendations.insert(recommendation) }
-                                        else { viewModel.selectedRecommendations.remove(recommendation) }
-                                    }
-                                )
-                            )
-                        }
-                    }
                 } label: {
                     let activeCount = viewModel.selectedAssessmentStatuses.count
-                        + viewModel.selectedRisks.count
-                        + viewModel.selectedRecommendations.count
                     Label(
                         activeCount > 0 ? "筛选 \(activeCount)" : "筛选",
                         systemImage: "line.3.horizontal.decrease.circle"
                     )
                 }
-                .help("按 AI 分析状态、结束风险和结论筛选（不触发分析）")
+                .help("按 AI 分析状态筛选（不触发分析）")
 
                 if viewModel.isFiltered {
                     Button {
                         viewModel.searchText = ""
                         viewModel.selectedAssessmentStatuses = []
-                        viewModel.selectedRisks = []
-                        viewModel.selectedRecommendations = []
                     } label: {
                         Image(systemName: "xmark.circle")
                     }
@@ -170,27 +138,6 @@ struct ActivityMonitorView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .help("手动刷新")
-
-                if viewModel.isBatchAnalyzing {
-                    HStack(spacing: 6) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("正在分析 \(viewModel.batchAnalyzingProcessIDs.count) 个进程")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("取消") {
-                            Task { await viewModel.cancelAIAnalysis() }
-                        }
-                        .controlSize(.small)
-                    }
-                } else {
-                    Button("AI 分析下一批（\(viewModel.nextAnalysisBatchCount)/\(viewModel.unanalyzedCount)）") {
-                        Task { await viewModel.analyzeMissingProcesses() }
-                    }
-                    .controlSize(.small)
-                    .disabled(viewModel.unanalyzedCount == 0)
-                    .help("每次最多分析 10 个进程；也可在右侧对当前进程单独分析")
-                }
             }
         }
         .padding(.horizontal, 16)
@@ -239,15 +186,33 @@ struct ActivityMonitorView: View {
 
     // MARK: - Process List
 
+    /// 按应用聚合的进程列表：单进程组直接显示进程行，多进程组可展开。
+    /// 选中始终落在具体进程（PID）上，分组标题行不可选中。
     private var processList: some View {
-        List(viewModel.filteredProcesses, selection: Binding(
+        List(selection: Binding(
             get: { viewModel.selectedProcess?.id },
             set: { pid in
                 viewModel.selectedProcess = viewModel.processes.first { $0.id == pid }
             }
-        )) { proc in
-            ProcessRowView(process: proc)
-                .tag(proc.id)
+        )) {
+            ForEach(viewModel.filteredGroups) { group in
+                if group.isSingleProcess, let proc = group.processes.first {
+                    ProcessRowView(process: proc)
+                        .tag(proc.id)
+                } else {
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { viewModel.isExpanded(groupID: group.id) },
+                        set: { viewModel.setExpanded($0, groupID: group.id) }
+                    )) {
+                        ForEach(group.processes) { proc in
+                            ProcessRowView(process: proc)
+                                .tag(proc.id)
+                        }
+                    } label: {
+                        ProcessGroupRowView(group: group)
+                    }
+                }
+            }
         }
         .listStyle(.inset(alternatesRowBackgrounds: true))
         .frame(minWidth: 420)
@@ -491,5 +456,46 @@ struct ProcessRowView: View {
         let formatter = ByteCountFormatter()
         formatter.countStyle = .memory
         return formatter.string(fromByteCount: Int64(process.residentMemoryBytes))
+    }
+}
+
+// MARK: - Process Group Row
+
+/// 多进程分组标题：应用名、进程数、合计内存与合计 CPU。
+struct ProcessGroupRowView: View {
+    let group: ProcessGroup
+
+    var body: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(group.displayName)
+                    .font(.body)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                Text("\(group.processes.count) 个进程")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            VStack(alignment: .trailing, spacing: 2) {
+                Text(formatMemory)
+                    .font(.callout)
+                    .fontWeight(.medium)
+                    .monospacedDigit()
+                Text(String(format: "%.1f%% CPU", group.totalCPUPercent))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var formatMemory: String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .memory
+        return formatter.string(fromByteCount: Int64(group.totalMemoryBytes))
     }
 }
