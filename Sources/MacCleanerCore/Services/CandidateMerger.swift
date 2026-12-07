@@ -30,14 +30,16 @@ public struct CandidateMerger: Sendable {
             return mergeGroup(group, normalizedPath: key)
         }
 
-        // 第二阶段：删除被目录候选完整覆盖的后代项
-        let directoryPaths = merged
-            .filter { Self.isDirectoryCandidate($0) }
-            .map(\.path)
-        if !directoryPaths.isEmpty {
+        // 第二阶段：删除被目录候选完整覆盖的后代项。
+        // 例外（CandidateCoverage）：带 sub-artifact 标签、且覆盖它的
+        // 目录候选属于同一模块时保留该后代项（父子条目并存）。
+        let directories = merged.filter { Self.isDirectoryCandidate($0) }
+        if !directories.isEmpty {
             merged.removeAll { item in
-                directoryPaths.contains { dir in
-                    dir != item.path && item.path.hasPrefix(dir + "/")
+                directories.contains { dir in
+                    dir.path != item.path
+                        && item.path.hasPrefix(dir.path + "/")
+                        && !CandidateCoverage.keepsDescendant(item, coveredBy: dir)
                 }
             }
         }
@@ -72,7 +74,8 @@ public struct CandidateMerger: Sendable {
             evidenceTags: tags,
             fileIdentity: identity,
             linkCount: group.map(\.linkCount).max() ?? 1,
-            sourceModules: sources
+            sourceModules: sources,
+            lastActivityDate: group.compactMap(\.lastActivityDate).max()
         )
     }
 

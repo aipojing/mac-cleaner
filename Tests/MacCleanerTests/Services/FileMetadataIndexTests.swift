@@ -135,9 +135,9 @@ struct ScanContextIdentityTests {
     }
 }
 
-@Suite("Disk scanner bounded batch")
+@Suite("Disk scanner bounded batch", .serialized)
 struct DiskScannerBatchTests {
-    @Test("批量结果在全局并发限制下仍然正确")
+    @Test("批量结果正确且整个 batch 只提交一个遍历 job")
     func boundedBatchStaysCorrect() throws {
         let root = NSTemporaryDirectory().appending("diskscan-batch-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(atPath: root) }
@@ -149,14 +149,17 @@ struct DiskScannerBatchTests {
             paths.append(dir)
         }
 
-        let sizes = DiskScanner().directorySizesBatch(paths: paths)
+        let executor = FileTraversalExecutor(maxConcurrentJobs: 2)
+        let sizes = DiskScanner(executor: executor).directorySizesBatch(paths: paths)
 
         #expect(sizes.count == 12)
         #expect(sizes.values.allSatisfy { $0 > 0 })
+        #expect(executor.diagnostics.totalStartedJobs == 1,
+                "批量路径必须在同一个 worker job 内顺序遍历")
     }
 }
 
-@Suite("FTS traversal global limit")
+@Suite("FTS traversal global limit", .serialized)
 struct FTSGlobalLimitTests {
     /// 构造若干含大量文件的临时目录，让 fts 遍历足够慢以产生并发重叠
     private func makeFixtureDirs(count: Int, filesPerDir: Int) throws -> (root: String, dirs: [String]) {
@@ -181,22 +184,25 @@ struct FTSGlobalLimitTests {
         let (root, dirs) = try makeFixtureDirs(count: 24, filesPerDir: 400)
         defer { try? FileManager.default.removeItem(atPath: root) }
 
-        DiskScanner.ftsConcurrencyTracker.reset()
-        let scanner = DiskScanner()
+        let executor = FileTraversalExecutor(maxConcurrentJobs: 2)
+        let scanner = DiskScanner(executor: executor)
 
-        await withTaskGroup(of: Void.self) { group in
-            // GCD 批量（两个并发批次）
-            group.addTask { _ = scanner.directorySizesBatch(paths: Array(dirs.prefix(12))) }
-            group.addTask { _ = scanner.directorySizesBatch(paths: Array(dirs.suffix(12))) }
-            // async 批量
-            group.addTask { _ = await scanner.directorySizes(at: dirs) }
-            // 单目录入口
-            for dir in dirs {
-                group.addTask { _ = scanner.directorySize(at: dir) }
+        async let asyncSizes = scanner.directorySizes(at: dirs)
+        // 遗留同步 API 会阻塞调用线程；放在一个 GCD 调用线程上顺序发起，
+        // 不占满 Swift cooperative pool。
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                _ = scanner.directorySizesBatch(paths: Array(dirs.prefix(12)))
+                _ = scanner.directorySizesBatch(paths: Array(dirs.suffix(12)))
+                for dir in dirs {
+                    _ = scanner.directorySize(at: dir)
+                }
+                continuation.resume()
             }
         }
+        _ = await asyncSizes
 
-        let peak = DiskScanner.ftsConcurrencyTracker.peak
+        let peak = executor.diagnostics.peakConcurrentJobs
         #expect(peak > 0)
         #expect(
             peak <= FTSTraversalGate.maximumConcurrentTraversals,
@@ -204,38 +210,106 @@ struct FTSGlobalLimitTests {
         )
     }
 
-    @Test("目录大小与原始模块遍历都经过同一个全局许可")
+    @Test("四类直接 FTS 扫描同时运行时共用全局并发限制")
     func rawTraversalCallSitesShareGlobalPermit() async throws {
         let (root, dirs) = try makeFixtureDirs(count: 6, filesPerDir: 40)
         defer { try? FileManager.default.removeItem(atPath: root) }
 
-        let tracker = FTSTraversalGate.tracker
-        let entriesBefore = tracker.snapshot().totalEntries
-        let scanner = DiskScanner()
+        let executor = FileTraversalExecutor(maxConcurrentJobs: 2)
+        let scanner = DiskScanner(executor: executor)
         let context = ScanContext()
 
         async let directorySizes = scanner.directorySizes(at: dirs)
-        async let directLargeFiles = scanner.largeFiles(under: root, minSize: 1, limit: 20)
+        async let diskTree = DiskTreeBuilder(executor: executor).buildTree(at: root, maxDepth: 2)
         async let largeFileResult = LargeFileScannerModule(
             scanRoot: root,
             minAllocatedSize: 1,
-            limit: 20
+            limit: 20,
+            traversalExecutor: executor
         ).scan(context: context)
         async let duplicateResult = DuplicateFilesModule(
             scanRoot: root,
-            minSize: 1,
-            skipDirectories: []
+            minSize: 1_024,
+            skipDirectories: [],
+            traversalExecutor: executor
         ).scan(context: context)
 
-        _ = try await (directorySizes, directLargeFiles, largeFileResult, duplicateResult)
+        _ = try await (directorySizes, diskTree, largeFileResult, duplicateResult)
 
-        let snapshot = tracker.snapshot()
-        #expect(
-            snapshot.totalEntries - entriesBefore >= dirs.count + 3,
-            "所有直接 fts_open 调用都必须进入统一 gate"
-        )
-        #expect(snapshot.peak <= FTSTraversalGate.maximumConcurrentTraversals)
+        let diagnostics = executor.diagnostics
+        #expect(diagnostics.totalStartedJobs >= 4)
+        #expect(diagnostics.peakConcurrentJobs <= executor.maxConcurrentJobs)
+        #expect(diagnostics.activeJobs == 0)
+        #expect(diagnostics.pendingJobs == 0)
     }
+
+    @Test("目录大小扫描运行中取消后 worker 立即归还")
+    func directorySizeCancellationDrainsExecutor() async throws {
+        let root = try makeCancellationFixture(fileCount: 1)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let gate = TraversalEntryGate()
+        let executor = FileTraversalExecutor(
+            maxConcurrentJobs: 2,
+            traversalEntryDidRead: { token in gate.didReadEntry(token) }
+        )
+        let task = Task {
+            await DiskScanner(executor: executor).directorySizes(at: [root])
+        }
+        await gate.waitUntilEntryRead()
+        #expect(gate.observedEntryCount >= 1)
+
+        task.cancel()
+        gate.release()
+        let sizes = await task.value
+
+        #expect(sizes[root] == 0, "运行中的目录大小扫描必须观察父任务取消")
+        #expect(executor.diagnostics.activeJobs == 0)
+        #expect(executor.diagnostics.pendingJobs == 0)
+    }
+
+    @Test("重复文件扫描运行中取消后 worker 立即归还")
+    func duplicateScanCancellationDrainsExecutor() async throws {
+        let root = try makeCancellationFixture(fileCount: 1)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+
+        let gate = TraversalEntryGate()
+        let executor = FileTraversalExecutor(
+            maxConcurrentJobs: 2,
+            traversalEntryDidRead: { token in gate.didReadEntry(token) }
+        )
+        let task = Task {
+            try await DuplicateFilesModule(
+                scanRoot: root,
+                minSize: 1,
+                skipDirectories: [],
+                traversalExecutor: executor
+            ).scan(context: ScanContext())
+        }
+        await gate.waitUntilEntryRead()
+        #expect(gate.observedEntryCount >= 1)
+
+        task.cancel()
+        gate.release()
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(executor.diagnostics.activeJobs == 0)
+        #expect(executor.diagnostics.pendingJobs == 0)
+    }
+
+    private func makeCancellationFixture(fileCount: Int) throws -> String {
+        let root = NSTemporaryDirectory().appending("fts-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        for index in 0..<fileCount {
+            FileManager.default.createFile(
+                atPath: (root as NSString).appendingPathComponent("f\(index)"),
+                contents: Data([0x01])
+            )
+        }
+        return root
+    }
+
 }
 
 extension PhysicalSpaceAccountingTests {

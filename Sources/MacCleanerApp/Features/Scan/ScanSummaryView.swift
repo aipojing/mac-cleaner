@@ -137,6 +137,12 @@ struct ScanSummaryView: View {
 
     // MARK: - 权限诊断横幅
 
+    /// 横幅副标题；没有可归属的模块时不拼接空的模块名。
+    static func permissionSubtitle(affectedModuleNames: [String]) -> String {
+        guard !affectedModuleNames.isEmpty else { return "扫描结果可能不完整" }
+        return "扫描结果可能不完整，\(affectedModuleNames.joined(separator: "、")) 模块受影响"
+    }
+
     private func permissionBanner(report: PermissionDiagnosticReport) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -149,7 +155,11 @@ struct ScanSummaryView: View {
                          : "完全磁盘访问未开启")
                         .font(.caption)
                         .fontWeight(.medium)
-                    Text("扫描结果可能不完整，\(report.affectedModules.map(\.displayName).joined(separator: "、")) 模块受影响")
+                    Text(Self.permissionSubtitle(
+                        affectedModuleNames: ModuleIdentifier.allCases
+                            .filter(report.affectedModules.contains)
+                            .map(\.displayName)
+                    ))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .lineLimit(2)

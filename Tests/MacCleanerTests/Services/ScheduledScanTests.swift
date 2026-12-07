@@ -84,10 +84,10 @@ struct ScheduledScanServiceTests {
         let tempPath = NSTemporaryDirectory() + "sched-test-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tempPath) }
 
-        let service1 = ScheduledScanService(storePath: tempPath)
+        let service1 = ScheduledScanService(storePath: tempPath, schedulingEnabled: false)
         await service1.updateConfig(.daily)
 
-        let service2 = ScheduledScanService(storePath: tempPath)
+        let service2 = ScheduledScanService(storePath: tempPath, schedulingEnabled: false)
         let loaded = await service2.currentConfig
         #expect(loaded.enabled)
         #expect(loaded.intervalSeconds == 86400)

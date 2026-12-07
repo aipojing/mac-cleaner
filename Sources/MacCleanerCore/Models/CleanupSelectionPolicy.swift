@@ -12,14 +12,61 @@ public enum CleanupSelectionPolicy {
         return []
     }
 
-    /// 用户主动触发“全选”时，只选择通过本地可执行性检查的项。
+    /// 是否允许条目进入模块全选、全局全选或无逐项确认界面的自动清理。
+    ///
+    /// 普通应用缓存只有 catalog 已明确关联到一个已安装应用时才具备批量资格。
+    /// 系统管理、共享归属和未知缓存仍可展示并由图形界面逐项选择；其它模块
+    /// 保持既有批量行为。事实标签本身不编码策略，本函数负责解释这些事实。
+    ///
+    /// 大文件中的虚拟机磁盘、数据库、模型权重与工具状态删除后果难以预估，
+    /// 只能在图形界面逐项确认。AI 工具数据中的工作产出、会话记录与
+    /// 有改动或状态未知的工作树同样如此。
+    public static func isBulkEligible(_ item: CleanableItem) -> Bool {
+        guard isSelectable(item) else { return false }
+        switch item.category {
+        case .applicationCaches:
+            return item.evidenceTags.contains("installed-application")
+        case .largeFiles:
+            return LargeFileClassifier.restrictedTags.isDisjoint(with: item.evidenceTags)
+        case .docker:
+            // 容器运行时条目按动作判断：全部未使用镜像与已停止的容器只能逐项确认。
+            return ContainerRuntimeItem.reference(of: item)?.action.isBulkEligible ?? true
+        case .aiToolCaches:
+            // 工作产出、会话记录与有改动（或状态未知）的工作树只能逐项确认。
+            return AIToolDataTags.restricted.isDisjoint(with: item.evidenceTags)
+        default:
+            return true
+        }
+    }
+
+    /// 是否允许勾选。只作说明的条目（容器数据卷、未运行的运行时、
+    /// Docker Desktop 虚拟磁盘）可以展示，但任何入口都不能选中。
+    public static func isSelectable(_ item: CleanableItem) -> Bool {
+        !item.evidenceTags.contains(ContainerRuntimeItem.informationalTag)
+    }
+
+    /// 不具备批量资格、只能在图形界面逐项确认的条目说明（命令行跳过提示用）。
+    public static func guiOnlyItemsDescription(for module: ModuleIdentifier) -> String {
+        switch module {
+        case .largeFiles:
+            return "虚拟机磁盘、数据库、模型权重或工具状态文件"
+        case .docker:
+            return "容器镜像、已停止的容器或仅供说明的条目"
+        case .aiToolCaches:
+            return "工作产出、会话记录或可能有未提交改动的 Codex 工作树"
+        default:
+            return "普通应用缓存"
+        }
+    }
+
+    /// 用户主动触发“全选”时，只选择通过批量资格与本地可执行性检查的项。
     ///
     /// `isEligible` 由调用方注入（例如排除本地安全 guard 判定为不可执行的目标），
-    /// 本策略不做任何风险或推荐判断。
+    /// 本策略不读取 AI 风险或推荐判断。
     public static func selectAll(
         from items: [CleanableItem],
         isEligible: (CleanableItem) -> Bool
     ) -> Set<UUID> {
-        Set(items.lazy.filter(isEligible).map(\.id))
+        Set(items.filter { isBulkEligible($0) && isEligible($0) }.map(\.id))
     }
 }

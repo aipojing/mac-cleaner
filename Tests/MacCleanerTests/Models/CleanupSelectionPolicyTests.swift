@@ -47,4 +47,55 @@ struct CleanupSelectionPolicyTests {
 
         #expect(ids == Set([items[0].id]))
     }
+
+    @Test("普通应用缓存只有明确安装归属可批量选择")
+    func applicationCachesRequireInstalledOwnershipForBulkSelection() {
+        let installed = CleanableItem(
+            path: "/tmp/installed",
+            displayName: "Installed",
+            size: 10,
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "installed-application"]
+        )
+        let systemManaged = CleanableItem(
+            path: "/tmp/system",
+            displayName: "System",
+            size: 20,
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "system-managed"]
+        )
+        let shared = CleanableItem(
+            path: "/tmp/shared",
+            displayName: "Shared",
+            size: 30,
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "shared-association"]
+        )
+        let unknown = CleanableItem(
+            path: "/tmp/unknown",
+            displayName: "Unknown",
+            size: 40,
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "unknown"]
+        )
+        let developer = CleanableItem(
+            path: "/tmp/developer",
+            displayName: "Developer",
+            size: 50,
+            category: .developerCaches,
+            evidenceTags: ["cache", "developer-tool"]
+        )
+
+        #expect(CleanupSelectionPolicy.isBulkEligible(installed))
+        #expect(!CleanupSelectionPolicy.isBulkEligible(systemManaged))
+        #expect(!CleanupSelectionPolicy.isBulkEligible(shared))
+        #expect(!CleanupSelectionPolicy.isBulkEligible(unknown))
+        #expect(CleanupSelectionPolicy.isBulkEligible(developer))
+
+        let selected = CleanupSelectionPolicy.selectAll(
+            from: [installed, systemManaged, shared, unknown, developer],
+            isEligible: { _ in true }
+        )
+        #expect(selected == Set([installed.id, developer.id]))
+    }
 }

@@ -3,6 +3,7 @@ import MacCleanerCore
 
 /// 清理完成后的验证报告
 struct CleanupSummary: Equatable {
+    let dryRun: Bool
     let expectedSize: Int64
     let actualFreed: Int64
     /// 移到废纸篓的大小（磁盘空间未真正释放）
@@ -11,9 +12,11 @@ struct CleanupSummary: Equatable {
     let failureCount: Int
     let failedItems: [FailedItem]
     let hasPermissionIssues: Bool
+    /// 模块报告的补充说明（例如容器虚拟机磁盘清理前后的宿主机占用）。
+    let notes: [String]
 
     var discrepancy: Int64 { expectedSize - actualFreed - trashedSize }
-    var hasDiscrepancy: Bool { discrepancy != 0 && !failedItems.isEmpty }
+    var hasDiscrepancy: Bool { !dryRun && discrepancy != 0 && !failedItems.isEmpty }
     var hasTrashedItems: Bool { trashedSize > 0 }
 
     /// 按失败原因分组
@@ -21,11 +24,77 @@ struct CleanupSummary: Equatable {
         Dictionary(grouping: failedItems, by: \.reason)
     }
 
+    var completionTitle: String { dryRun ? "预览完成" : "清理完成" }
+    var primarySizeLabel: String { dryRun ? "预计可处理" : "实际释放" }
+
+    init(reports: [CleanupReport], dryRun: Bool) {
+        let facts = CleanupRunFacts(reports: reports, dryRun: dryRun)
+        self.dryRun = facts.dryRun
+        self.expectedSize = facts.expectedSize
+        self.actualFreed = facts.actualFreed
+        self.trashedSize = facts.trashedSize
+        self.successCount = facts.successCount
+        self.failureCount = facts.failureCount
+        self.failedItems = facts.failedItems
+        self.hasPermissionIssues = reports.contains { $0.hasPermissionFailures }
+        self.notes = facts.notes
+    }
+
     static func == (lhs: CleanupSummary, rhs: CleanupSummary) -> Bool {
-        lhs.expectedSize == rhs.expectedSize
+        lhs.dryRun == rhs.dryRun
+            && lhs.expectedSize == rhs.expectedSize
             && lhs.actualFreed == rhs.actualFreed
+            && lhs.trashedSize == rhs.trashedSize
             && lhs.successCount == rhs.successCount
             && lhs.failureCount == rhs.failureCount
+            && lhs.hasPermissionIssues == rhs.hasPermissionIssues
+            && lhs.notes == rhs.notes
+    }
+}
+
+enum CleanupFailurePresentation {
+    static func icon(for reason: FailureReason) -> String {
+        switch reason {
+        case .permissionDenied: return "lock.fill"
+        case .fileInUse: return "person.fill"
+        case .notFound: return "questionmark.circle"
+        case .diskFull: return "externaldrive.fill"
+        case .unsafeTarget, .identityChanged, .identityUnavailable, .contentModified:
+            return "shield.slash.fill"
+        case .stagingFailed: return "shippingbox.fill"
+        case .recoveryRequired: return "lifepreserver.fill"
+        case .unknown: return "exclamationmark.circle"
+        }
+    }
+}
+
+struct CleanupFailureDetailsPresentation {
+    struct Detail {
+        let item: FailedItem
+        var finderRevealPath: String? { item.recoveryPath }
+    }
+
+    let visibleDetails: [Detail]
+    let hiddenOrdinaryCount: Int
+
+    init(items: [FailedItem]) {
+        var visibleDetails: [Detail] = []
+        var visibleOrdinaryCount = 0
+        var hiddenOrdinaryCount = 0
+
+        for item in items {
+            if item.recoveryPath != nil || visibleOrdinaryCount < 20 {
+                visibleDetails.append(Detail(item: item))
+                if item.recoveryPath == nil {
+                    visibleOrdinaryCount += 1
+                }
+            } else {
+                hiddenOrdinaryCount += 1
+            }
+        }
+
+        self.visibleDetails = visibleDetails
+        self.hiddenOrdinaryCount = hiddenOrdinaryCount
     }
 }
 
@@ -63,13 +132,6 @@ final class CleanupViewModel {
             }
 
             let moduleIDs = Array(grouped.keys)
-            var totalExpected: Int64 = 0
-            var totalActualFreed: Int64 = 0
-            var totalTrashed: Int64 = 0
-            var totalSuccess = 0
-            var totalFailed = 0
-            var allFailedItems: [FailedItem] = []
-            var hasPermissionIssues = false
             var allReports: [CleanupReport] = []
 
             for (index, moduleID) in moduleIDs.enumerated() {
@@ -77,23 +139,12 @@ final class CleanupViewModel {
                       let batch = grouped[moduleID]
                 else { continue }
 
-                let batchExpected = batch.reduce(Int64(0)) { $0 + $1.size }
-                totalExpected += batchExpected
-
                 let progress = Double(index + 1) / Double(moduleIDs.count)
                 state = .cleaning(progress: progress, current: module.displayName)
 
                 do {
                     let report = try await module.clean(items: batch, dryRun: dryRun)
                     allReports.append(report)
-                    totalActualFreed += report.actualFreed
-                    totalTrashed += report.trashedSize
-                    totalSuccess += report.successCount
-                    totalFailed += report.failureCount
-                    allFailedItems.append(contentsOf: report.failedItems)
-                    if report.hasPermissionFailures {
-                        hasPermissionIssues = true
-                    }
                 } catch {
                     state = .failed("清理 \(module.displayName) 失败: \(error.localizedDescription)")
                     return
@@ -103,15 +154,7 @@ final class CleanupViewModel {
             // 持久化清理记录
             await CleanupHistoryStore.shared.record(reports: allReports, dryRun: dryRun)
 
-            let summary = CleanupSummary(
-                expectedSize: totalExpected,
-                actualFreed: totalActualFreed,
-                trashedSize: totalTrashed,
-                successCount: totalSuccess,
-                failureCount: totalFailed,
-                failedItems: allFailedItems,
-                hasPermissionIssues: hasPermissionIssues
-            )
+            let summary = CleanupSummary(reports: allReports, dryRun: dryRun)
             state = .done(summary: summary)
         }
     }

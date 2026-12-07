@@ -41,6 +41,31 @@ struct ScanViewModelPathPollingTests {
         #expect(viewModel.pathPollTask == nil, "失败后不得残留永久 100ms 轮询任务")
     }
 
+    @Test("路径超过阈值未变化才判定为停滞，路径变化后重新计时")
+    func stallDetectorTracksPathChanges() {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let threshold = ScanStallDetector.threshold
+        let detector = ScanStallDetector(now: start).observing(path: "/a", now: start)
+
+        #expect(!detector.isStalled(now: start.addingTimeInterval(threshold - 1)))
+        #expect(detector.isStalled(now: start.addingTimeInterval(threshold)))
+
+        let same = detector.observing(path: "/a", now: start.addingTimeInterval(threshold - 1))
+        #expect(same.isStalled(now: start.addingTimeInterval(threshold)), "相同路径不得重置计时")
+
+        let moved = detector.observing(path: "/b", now: start.addingTimeInterval(threshold - 1))
+        #expect(!moved.isStalled(now: start.addingTimeInterval(threshold)))
+    }
+
+    @Test("权限横幅在没有受影响模块时不输出空的模块名")
+    func permissionBannerSubtitleHandlesEmptyModules() {
+        #expect(ScanSummaryView.permissionSubtitle(affectedModuleNames: []) == "扫描结果可能不完整")
+        #expect(
+            ScanSummaryView.permissionSubtitle(affectedModuleNames: ["Xcode", "应用缓存"])
+                == "扫描结果可能不完整，Xcode、应用缓存 模块受影响"
+        )
+    }
+
     private func waitForFailure(_ viewModel: ScanViewModel) async {
         for _ in 0..<200 {
             if case .failed = viewModel.phase { return }

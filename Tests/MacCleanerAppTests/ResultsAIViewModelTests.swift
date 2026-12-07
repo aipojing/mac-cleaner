@@ -189,3 +189,102 @@ struct ResultsAIViewModelTests {
         #expect(viewModel.assessmentStates[item.id] == .notAnalyzed)
     }
 }
+
+@MainActor
+@Suite("Results bulk selection")
+struct ResultsBulkSelectionTests {
+    @Test("模块与全局批量选择排除非明确归属应用缓存但保留逐项选择")
+    func bulkSelectionExcludesUnownedApplicationCaches() {
+        let installed = CleanableItem.appFixture(
+            path: "/tmp/installed",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "installed-application"],
+            fileIdentity: FileIdentity(device: 1, inode: 11, kind: .directory)
+        )
+        let unknown = CleanableItem.appFixture(
+            path: "/tmp/unknown",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "unknown"],
+            fileIdentity: FileIdentity(device: 1, inode: 12, kind: .directory)
+        )
+        let systemManaged = CleanableItem.appFixture(
+            path: "/tmp/system",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "system-managed"],
+            fileIdentity: FileIdentity(device: 1, inode: 13, kind: .directory)
+        )
+        let shared = CleanableItem.appFixture(
+            path: "/tmp/shared",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "shared-association"],
+            fileIdentity: FileIdentity(device: 1, inode: 14, kind: .directory)
+        )
+        let developer = CleanableItem.appFixture(
+            path: "/tmp/developer",
+            category: .developerCaches,
+            evidenceTags: ["cache", "developer-tool"],
+            fileIdentity: FileIdentity(device: 1, inode: 15, kind: .directory)
+        )
+        let viewModel = ResultsViewModel(
+            results: [
+                ScanResult(
+                    module: .applicationCaches,
+                    items: [installed, unknown, systemManaged, shared]
+                ),
+                ScanResult(module: .developerCaches, items: [developer]),
+            ],
+            aiService: RecordingAIService()
+        )
+
+        viewModel.selectAllEligible()
+        #expect(viewModel.selectedItemIDs == Set([installed.id, developer.id]))
+        #expect(viewModel.hasBulkEligibleItems(for: .applicationCaches))
+        #expect(viewModel.allBulkEligibleSelected(for: .applicationCaches))
+
+        viewModel.deselectAll()
+        #expect(!viewModel.allBulkEligibleSelected(for: .applicationCaches))
+        viewModel.toggleModule(.applicationCaches)
+        #expect(viewModel.selectedItemIDs == Set([installed.id]))
+        #expect(viewModel.allBulkEligibleSelected(for: .applicationCaches))
+
+        viewModel.toggleItem(unknown)
+        #expect(viewModel.selectedItemIDs == Set([installed.id, unknown.id]))
+        #expect(viewModel.allBulkEligibleSelected(for: .applicationCaches))
+
+        viewModel.toggleModule(.applicationCaches)
+        #expect(viewModel.selectedItemIDs == Set([unknown.id]))
+        #expect(!viewModel.allBulkEligibleSelected(for: .applicationCaches))
+    }
+
+    @Test("模块没有批量资格项时按钮状态禁用且点击无动作")
+    func moduleWithoutBulkEligibleItemsCannotToggle() {
+        let unknown = CleanableItem.appFixture(
+            path: "/tmp/unknown-only",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "unknown"],
+            fileIdentity: FileIdentity(device: 1, inode: 21, kind: .directory)
+        )
+        let systemManaged = CleanableItem.appFixture(
+            path: "/tmp/system-only",
+            category: .applicationCaches,
+            evidenceTags: ["application-cache", "system-managed"],
+            fileIdentity: FileIdentity(device: 1, inode: 22, kind: .directory)
+        )
+        let viewModel = ResultsViewModel(
+            results: [ScanResult(
+                module: .applicationCaches,
+                items: [unknown, systemManaged]
+            )],
+            aiService: RecordingAIService()
+        )
+
+        #expect(!viewModel.hasBulkEligibleItems(for: .applicationCaches))
+        #expect(!viewModel.allBulkEligibleSelected(for: .applicationCaches))
+        viewModel.toggleModule(.applicationCaches)
+        #expect(viewModel.selectedItemIDs.isEmpty)
+
+        viewModel.toggleItem(unknown)
+        viewModel.toggleModule(.applicationCaches)
+        #expect(viewModel.selectedItemIDs == Set([unknown.id]))
+    }
+}

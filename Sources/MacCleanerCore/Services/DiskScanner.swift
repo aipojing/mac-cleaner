@@ -1,18 +1,29 @@
 import Foundation
 
 public struct DiskScanner: Sendable {
+    private let executor: FileTraversalExecutor
+
     /// 兼容现有测试入口；实际探针归统一的 FTSTraversalGate 所有。
     static var ftsConcurrencyTracker: FTSConcurrencyTracker {
         FTSTraversalGate.tracker
     }
 
-    public init() {}
+    public init() {
+        self.executor = .shared
+    }
 
-    /// 同步入口（遗留调用点）：许可等待与遍历都在调用线程上完成，
-    /// 不会把等待转嫁到 Swift 协作线程池。async 代码请使用
-    /// `directorySizeAsync(at:)`（等待挂起、可取消）。
+    package init(executor: FileTraversalExecutor) {
+        self.executor = executor
+    }
+
+    var usesSharedTraversalExecutor: Bool { executor === FileTraversalExecutor.shared }
+
+    /// 同步入口（遗留调用点）：遍历在专用 worker 上执行，但调用线程仍会
+    /// 阻塞等待结果。async 代码请使用 `directorySizeAsync(at:)`（等待挂起、可取消）。
     public func directorySize(at path: String) -> Int64 {
-        FTSTraversalGate.withPermitBlocking { ftsDirectorySize(at: path) }
+        (try? executor.runBlocking { cancellation in
+            try ftsDirectorySize(at: path, cancellation: cancellation)
+        }) ?? 0
     }
 
     public func directorySize(at url: URL) -> Int64 {
@@ -21,37 +32,69 @@ public struct DiskScanner: Sendable {
 
     /// async 入口：许可等待挂起而非阻塞线程，等待中被取消立即生效（返回 0）。
     public func directorySizeAsync(at path: String) async -> Int64 {
-        (try? await FTSTraversalGate.withPermit { self.ftsDirectorySize(at: path) }) ?? 0
+        (try? await executor.run { cancellation in
+            try self.ftsDirectorySize(at: path, cancellation: cancellation)
+        }) ?? 0
+    }
+
+    /// async 入口：一次遍历 `path`，同时得到若干后代目录各自的大小。
+    /// 后代目录的结果与单独调用 `directorySizeAsync(at:)` 一致（各自做硬链接去重）。
+    package func directorySizesAsync(at path: String, including subtrees: Set<String>) async -> DirectorySubtreeSizes {
+        (try? await executor.run { cancellation in
+            try self.ftsMeasure(at: path, subtrees: subtrees, cancellation: cancellation)
+        }) ?? DirectorySubtreeSizes(total: 0, subtrees: Dictionary(uniqueKeysWithValues: subtrees.map { ($0, 0) }))
+    }
+
+    private func ftsDirectorySize(
+        at path: String,
+        cancellation: TraversalCancellationToken
+    ) throws -> Int64 {
+        try ftsMeasure(at: path, subtrees: [], cancellation: cancellation).total
     }
 
     /// 使用 POSIX fts 快速计算目录实际占用（st_blocks * 512，比 FileManager.enumerator 快 5-10 倍）。
     /// 同一 device/inode 的硬链接只计一次；符号链接只统计链接对象自身，不跟随目标。
     /// 许可由调用方（sync/async 入口）持有，此处只负责遍历。
-    private func ftsDirectorySize(at path: String) -> Int64 {
+    ///
+    /// 热路径：文件条目不构造路径字符串；硬链接去重只对 `st_nlink > 1` 的对象查集合；
+    /// 进度按目录上报。
+    private func ftsMeasure(
+        at path: String,
+        subtrees: Set<String>,
+        cancellation: TraversalCancellationToken
+    ) throws -> DirectorySubtreeSizes {
+        var tracker = SubtreeSizeTracker(paths: subtrees)
         let cPath = path.withCString { strdup($0) }
-        guard let cPath else { return 0 }
+        guard let cPath else { return DirectorySubtreeSizes(total: 0, subtrees: tracker.sizes()) }
         defer { free(cPath) }
 
         var paths: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
         guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else {
-            return 0
+            return DirectorySubtreeSizes(total: 0, subtrees: tracker.sizes())
         }
         defer { fts_close(fts) }
 
         let progress = ScanProgress.shared
         var totalSize: Int64 = 0
-        var seenObjects: Set<String> = []
+        var ledger = HardLinkLedger()
         while let entry = fts_read(fts) {
-            if Task.isCancelled { break }
-            let info = entry.pointee.fts_info
-            guard info == FTS_F || info == FTS_SL || info == FTS_SLNONE else { continue }
-            let st = entry.pointee.fts_statp.pointee
-            let objectKey = "\(st.st_dev):\(st.st_ino)"
-            guard seenObjects.insert(objectKey).inserted else { continue }
-            totalSize += max(0, Int64(st.st_blocks)) * 512
-            progress.report(path: String(cString: entry.pointee.fts_path))
+            executor.didReadTraversalEntry(cancellation)
+            try cancellation.checkCancellation()
+            switch Int32(entry.pointee.fts_info) {
+            case FTS_D:
+                progress.report(pathPointer: entry.pointee.fts_path)
+                tracker.enterDirectory(entry)
+            case FTS_DP, FTS_DNR:
+                tracker.leaveDirectory(entry)
+            case FTS_F, FTS_SL, FTS_SLNONE:
+                let st = entry.pointee.fts_statp.pointee
+                totalSize += ledger.countedBytes(st)
+                tracker.addObject(st)
+            default:
+                continue
+            }
         }
-        return totalSize
+        return DirectorySubtreeSizes(total: totalSize, subtrees: tracker.sizes())
     }
 
     /// 并发计算多个目录的大小。许可等待挂起（不阻塞协作线程），可取消。
@@ -70,29 +113,19 @@ public struct DiskScanner: Sendable {
         }
     }
 
-    /// 同步并发计算多个目录大小（使用 GCD，适合在非 async 上下文中使用）。
-    /// worker 是 GCD 线程（非 Swift 协作线程），许可等待与遍历都在同一
-    /// worker 线程完成，许可持有者独立推进，不会饥饿协作线程池。
+    /// 同步批量计算多个目录大小。整个 batch 只提交一个专用 worker job，
+    /// job 内顺序遍历路径；遗留同步调用方会阻塞等待该 job 完成。
     public func directorySizesBatch(paths: [String]) -> [String: Int64] {
         guard !paths.isEmpty else { return [:] }
-        // 各线程写不同 index，但 Swift 内存安全模型下并发写数组仍需同步。
-        // 用 NSLock 保护写入，避免 UnsafeMutableBufferPointer 的 UB 风险。
-        let lock = NSLock()
-        var sizes = [Int64](repeating: 0, count: paths.count)
-
-        DispatchQueue.concurrentPerform(iterations: paths.count) { index in
-            let size = directorySize(at: paths[index])
-            lock.lock()
-            sizes[index] = size
-            lock.unlock()
-        }
-
-        var results: [String: Int64] = [:]
-        results.reserveCapacity(paths.count)
-        for i in 0..<paths.count {
-            results[paths[i]] = sizes[i]
-        }
-        return results
+        return (try? executor.runBlocking { cancellation in
+            var results: [String: Int64] = [:]
+            results.reserveCapacity(paths.count)
+            for path in paths {
+                try cancellation.checkCancellation()
+                results[path] = try ftsDirectorySize(at: path, cancellation: cancellation)
+            }
+            return results
+        }) ?? [:]
     }
 
     public func directoryExists(at path: String) -> Bool {
@@ -120,7 +153,7 @@ public struct DiskScanner: Sendable {
     }
 
     public func largeFiles(under path: String, minSize: Int64 = 100 * 1024 * 1024, limit: Int = 50) -> [(path: String, size: Int64)] {
-        FTSTraversalGate.withPermitBlocking {
+        (try? executor.runBlocking { cancellation in
             let cPath = path.withCString { strdup($0) }
             guard let cPath else { return [] }
             defer { free(cPath) }
@@ -138,12 +171,14 @@ public struct DiskScanner: Sendable {
             var results: [(path: String, size: Int64)] = []
 
             while let entry = fts_read(fts) {
-                if Task.isCancelled { break }
+                executor.didReadTraversalEntry(cancellation)
+                try cancellation.checkCancellation()
                 let filePath = String(cString: entry.pointee.fts_path)
                 let name = (filePath as NSString).lastPathComponent
 
-                // 跳过指定目录
-                if entry.pointee.fts_info == FTS_D && skipDirs.contains(name) {
+                // 跳过指定目录与已识别的项目构建产物目录
+                if entry.pointee.fts_info == FTS_D
+                    && (skipDirs.contains(name) || ScanTraversalExclusions.isProjectArtifact(path: filePath, name: name)) {
                     fts_set(fts, entry, FTS_SKIP)
                     continue
                 }
@@ -160,7 +195,7 @@ public struct DiskScanner: Sendable {
                 .sorted { $0.size > $1.size }
                 .prefix(limit)
                 .map { $0 }
-        }
+        }) ?? []
     }
 
     public static let homeDirectory: String = {

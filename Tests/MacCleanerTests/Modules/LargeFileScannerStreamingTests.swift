@@ -20,7 +20,7 @@ final class LargeFileUpdateCollector: @unchecked Sendable {
     }
 }
 
-@Suite("Large file scanner streaming")
+@Suite("Large file scanner streaming", .serialized)
 struct LargeFileScannerStreamingTests {
     private func makeFixture(files: [(String, Int)]) throws -> String {
         let root = NSTemporaryDirectory().appending("large-stream-\(UUID().uuidString)")
@@ -120,5 +120,40 @@ struct LargeFileScannerStreamingTests {
             #expect(update.items.allSatisfy { $0.path == "\(root)/regular.bin" })
         }
         #expect(collector.snapshot().last?.matchedFileCount == 1)
+    }
+
+    @Test("运行中取消大文件扫描会抛取消并归还 worker")
+    func cancellationStopsTraversalAndDrainsExecutor() async throws {
+        let root = NSTemporaryDirectory().appending("large-cancel-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        FileManager.default.createFile(
+            atPath: (root as NSString).appendingPathComponent("fixture"),
+            contents: Data([0x01])
+        )
+
+        let gate = TraversalEntryGate()
+        let executor = FileTraversalExecutor(
+            maxConcurrentJobs: 2,
+            traversalEntryDidRead: { token in gate.didReadEntry(token) }
+        )
+        let task = Task {
+            try await LargeFileScannerModule(
+                scanRoot: root,
+                minAllocatedSize: 1,
+                limit: 50,
+                traversalExecutor: executor
+            ).scan(context: ScanContext())
+        }
+        await gate.waitUntilEntryRead()
+        #expect(gate.observedEntryCount >= 1)
+
+        task.cancel()
+        gate.release()
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(executor.diagnostics.activeJobs == 0)
+        #expect(executor.diagnostics.pendingJobs == 0)
     }
 }

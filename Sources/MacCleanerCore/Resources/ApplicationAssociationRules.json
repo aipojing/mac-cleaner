@@ -1,0 +1,116 @@
+{
+  "version": 1,
+  "applications": [
+    {
+      "bundleIdentifier": "com.google.Chrome",
+      "aliases": ["Google Chrome", "Chrome"],
+      "paths": [
+        {
+          "root": "applicationSupport",
+          "template": "Google/Chrome",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "preferences",
+          "template": "${bundleID}.plist",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "webKit",
+          "template": "${bundleID}",
+          "ownership": "exclusive"
+        }
+      ]
+    },
+    {
+      "bundleIdentifier": "org.mozilla.firefox",
+      "aliases": ["Firefox", "Mozilla Firefox"],
+      "paths": [
+        {
+          "root": "applicationSupport",
+          "template": "Firefox",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "caches",
+          "template": "Firefox",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "preferences",
+          "template": "${bundleID}.plist",
+          "ownership": "exclusive"
+        }
+      ]
+    },
+    {
+      "bundleIdentifier": "com.microsoft.VSCode",
+      "aliases": ["Visual Studio Code", "VS Code"],
+      "paths": [
+        {
+          "root": "applicationSupport",
+          "template": "Code",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "caches",
+          "template": "${bundleID}",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "preferences",
+          "template": "${bundleID}.plist",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "httpStorages",
+          "template": "${bundleID}",
+          "ownership": "exclusive"
+        }
+      ]
+    },
+    {
+      "bundleIdentifier": "com.tencent.xinWeChat",
+      "aliases": ["微信", "WeChat"],
+      "paths": [
+        {
+          "root": "containers",
+          "template": "${bundleID}",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "groupContainers",
+          "template": "5A4RE8SF68.com.tencent.xinWeChat",
+          "ownership": "shared"
+        }
+      ]
+    },
+    {
+      "bundleIdentifier": "com.electron.lark",
+      "aliases": ["飞书", "Lark"],
+      "paths": [
+        {
+          "root": "preferences",
+          "template": "${bundleID}.plist",
+          "ownership": "exclusive"
+        }
+      ]
+    },
+    {
+      "bundleIdentifier": "5ZSL2CJU2T.com.dingtalk.mac",
+      "aliases": ["钉钉", "DingTalk"],
+      "paths": [
+        {
+          "root": "containers",
+          "template": "${bundleID}",
+          "ownership": "exclusive"
+        },
+        {
+          "root": "groupContainers",
+          "template": "${bundleID}",
+          "ownership": "shared"
+        }
+      ]
+    }
+  ]
+}

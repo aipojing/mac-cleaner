@@ -1,11 +1,21 @@
 import Foundation
 
 public struct DiskTreeBuilder: Sendable {
-    public init() {}
+    private let executor: FileTraversalExecutor
+
+    public init() {
+        self.executor = .shared
+    }
+
+    package init(executor: FileTraversalExecutor) {
+        self.executor = executor
+    }
+
+    var usesSharedTraversalExecutor: Bool { executor === FileTraversalExecutor.shared }
 
     /// 用 fts 构建深度有限的目录树。
-    /// 在调用任务上下文中执行（继承取消与优先级）：页面关闭取消任务后，
-    /// 许可等待立即抛 CancellationError，遍历循环也会在下一轮中止。
+    /// 遍历在专用 worker 上执行：页面关闭取消任务后，许可等待立即抛
+    /// CancellationError，运行中的遍历通过共享 token 在下一轮中止。
     /// 取消或失败时返回空根节点（调用方是正在关闭的页面，无需错误细节）。
     public func buildTree(at path: String, maxDepth: Int = 3) async -> DirectoryNode {
         do {
@@ -22,7 +32,7 @@ public struct DiskTreeBuilder: Sendable {
 
     /// 单次 fts 遍历构建目录树：自底向上累计每个目录的 allocated size，
     /// 不再对每个子目录重复遍历其子树（旧实现是 O(深度) 次全树遍历）。
-    /// 整个遍历只占用一个 FTSTraversalGate 许可；可取消。
+    /// 整个遍历只占用一个共享遍历执行器许可；可取消。
     private func buildTreeFTS(at rootPath: String, maxDepth: Int) async throws -> DirectoryNode {
         let skipNames: Set<String> = [".Trash", ".Spotlight-V100", ".fseventsd"]
         let rootName = (rootPath as NSString).lastPathComponent
@@ -33,7 +43,7 @@ public struct DiskTreeBuilder: Sendable {
             var childRecords: [String: [(name: String, path: String, isDir: Bool, size: Int64)]] = [:]
         }
 
-        let traversal = try await FTSTraversalGate.withPermit { () throws -> TraversalResult in
+        let traversal = try await executor.run { cancellation in
             var result = TraversalResult()
 
             let cPath = rootPath.withCString { strdup($0) }
@@ -50,7 +60,8 @@ public struct DiskTreeBuilder: Sendable {
             let progress = ScanProgress.shared
 
             while let entry = fts_read(fts) {
-                if Task.isCancelled { throw CancellationError() }
+                executor.didReadTraversalEntry(cancellation)
+                try cancellation.checkCancellation()
 
                 let info = entry.pointee.fts_info
                 let path = String(cString: entry.pointee.fts_path)

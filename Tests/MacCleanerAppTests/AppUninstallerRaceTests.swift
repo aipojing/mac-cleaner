@@ -1,317 +1,886 @@
+import AppKit
 import Foundation
-import Testing
 import MacCleanerCore
+import Testing
 @testable import DevClean
 
-private func makeApp(_ bundleID: String) -> InstalledApp {
-    InstalledApp(
-        name: bundleID, bundleID: bundleID, version: "1.0",
-        path: "/Applications/\(bundleID).app", bundleSize: 100, fileIdentity: nil
+private func makeApp(_ bundleID: String, suffix: String = "") -> InstalledApp {
+    let path = "/Applications/\(bundleID)\(suffix).app"
+    return InstalledApp(
+        catalogKey: ApplicationCatalogKey(bundleIdentifier: bundleID, canonicalPath: path),
+        name: bundleID + suffix,
+        executableName: "\(bundleID)\(suffix)",
+        bundleID: bundleID,
+        version: "1.0",
+        path: path,
+        bundleSize: 100,
+        iconPath: nil,
+        vendorToken: "example",
+        productToken: suffix.isEmpty ? "app" : suffix,
+        fileIdentity: nil
     )
 }
 
-private func makeResiduals(label: String) -> AppResidualFiles {
-    let identity = FileIdentity(device: 1, inode: 2, kind: .regularFile)
+private func makeResiduals(label: String, size: Int64 = 10) -> AppResidualFiles {
+    let inode = label.utf8.reduce(UInt64(1)) { $0 &* 31 &+ UInt64($1) }
     return AppResidualFiles(groups: [
         ResidualGroup(id: label, label: label, items: [
             ResidualItem(
-                path: "/tmp/\(label).plist", name: "\(label).plist",
-                size: 10, fileIdentity: identity
+                path: "/tmp/\(label).plist",
+                name: "\(label).plist",
+                size: size,
+                fileIdentity: FileIdentity(device: 1, inode: inode, kind: .regularFile),
+                ownership: .exclusive,
+                associatedApplicationKeys: [],
+                evidence: []
             ),
         ]),
     ])
 }
 
-/// 闸门控制的卸载服务 double：findResiduals 挂起直到测试显式放行，
-/// 用于确定性地模拟 A/B 残留扫描乱序返回。
-private actor GatedAppUninstalling: AppUninstalling {
-    private var gates: [String: CheckedContinuation<AppResidualFiles, Never>] = [:]
-    private let residualsByBundleID: [String: AppResidualFiles]
-    private let scanDelayNanoseconds: UInt64
-    private(set) var scanApplicationsCallCount = 0
+private func makeSnapshot(
+    apps: [InstalledApp],
+    residualsByKey: [ApplicationCatalogKey: AppResidualFiles] = [:]
+) -> ApplicationScanSnapshot {
+    let catalog = InstalledApplicationCatalog(applications: apps)
+    let residuals = ResidualDiscoverySnapshot(
+        residualsByApplicationKey: residualsByKey,
+        rootSignatures: [:],
+        catalogGeneration: catalog.generation,
+        scannedAt: .now,
+        enumerationMetrics: ResidualDiscoveryEnumerationMetrics(
+            rootEnumerationCounts: [:],
+            vendorEnumerationCounts: [:],
+            launchPlistParseCount: 0,
+            candidateAssociationCount: 0,
+            plannedTraversalRootCount: 0
+        ),
+        candidateFacts: [],
+        diagnostics: []
+    )
+    return ApplicationScanSnapshot(
+        catalog: catalog,
+        residuals: residuals,
+        startedAt: .now,
+        completedAt: .now
+    )
+}
 
-    init(
-        residualsByBundleID: [String: AppResidualFiles] = [:],
-        scanDelayNanoseconds: UInt64 = 0
-    ) {
-        self.residualsByBundleID = residualsByBundleID
-        self.scanDelayNanoseconds = scanDelayNanoseconds
+private actor ScanStateRecorder {
+    private var events: [AppUninstallerScanStateEvent] = []
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func record(_ event: AppUninstallerScanStateEvent) {
+        events.append(event)
+        let continuations = waiters
+        waiters.removeAll()
+        continuations.forEach { $0.resume() }
     }
 
-    func scanApplications() async -> [InstalledApp] {
-        scanApplicationsCallCount += 1
-        if scanDelayNanoseconds > 0 {
-            try? await Task.sleep(nanoseconds: scanDelayNanoseconds)
+    func waitUntil(_ predicate: @escaping @Sendable ([AppUninstallerScanStateEvent]) -> Bool) async {
+        while !predicate(events) {
+            await withCheckedContinuation { waiters.append($0) }
         }
-        return []
+    }
+}
+
+private final class GatedAsyncApplicationIconProvider: ApplicationIconProviding, @unchecked Sendable {
+    private let lock = NSLock()
+    private let images: [NSImage]
+    private var calls = 0
+    private var active = 0
+    private var maximumActive = 0
+    private var continuations: [Int: CheckedContinuation<NSImage, Never>] = [:]
+    private var releasedCalls: Set<Int> = []
+    private var callWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    init(images: [NSImage]) {
+        self.images = images
     }
 
-    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+    var callCount: Int { lock.withLock { calls } }
+    var maximumActiveCount: Int { lock.withLock { maximumActive } }
+
+    func icon(for app: InstalledApp) async -> NSImage {
+        _ = app
+        let call = lock.withLock { () -> Int in
+            calls += 1
+            active += 1
+            maximumActive = max(maximumActive, active)
+            let ready = callWaiters.filter { calls >= $0.0 }
+            callWaiters.removeAll { calls >= $0.0 }
+            ready.forEach { $0.1.resume() }
+            return calls
+        }
+        return await withCheckedContinuation { continuation in
+            let immediate = lock.withLock { () -> NSImage? in
+                if releasedCalls.remove(call) != nil {
+                    active -= 1
+                    return images[call - 1]
+                }
+                continuations[call] = continuation
+                return nil
+            }
+            if let immediate { continuation.resume(returning: immediate) }
+        }
+    }
+
+    func waitUntilCallCount(_ count: Int) async {
+        if callCount >= count { return }
         await withCheckedContinuation { continuation in
-            gates[app.bundleID] = continuation
-        }
-    }
-
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
-        UninstallReport(
-            appName: app.name, appRemoved: false,
-            residualsRemoved: 0, failures: 0, bytesMovedToTrash: 0
-        )
-    }
-
-    /// 等待指定应用的残留扫描进入挂起状态。
-    func waitForGate(_ bundleID: String) async {
-        while gates[bundleID] == nil {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
-    }
-
-    /// 放行指定应用的残留扫描。
-    func release(_ bundleID: String) {
-        gates.removeValue(forKey: bundleID)?
-            .resume(returning: residualsByBundleID[bundleID] ?? AppResidualFiles(groups: []))
-    }
-}
-
-/// 按应用延迟返回的卸载服务 double：模拟慢扫描后返回。
-private struct DelayedAppUninstalling: AppUninstalling {
-    let delays: [String: UInt64]
-    let residualsByBundleID: [String: AppResidualFiles]
-
-    func scanApplications() async -> [InstalledApp] { [] }
-
-    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
-        if let delay = delays[app.bundleID] {
-            try? await Task.sleep(nanoseconds: delay)
-        }
-        return residualsByBundleID[app.bundleID] ?? AppResidualFiles(groups: [])
-    }
-
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
-        UninstallReport(
-            appName: app.name, appRemoved: false,
-            residualsRemoved: 0, failures: 0, bytesMovedToTrash: 0
-        )
-    }
-}
-
-/// 立即返回的计数服务：验证应用列表进入就绪态后会在后台补全残留总计，
-/// 且用户随后点开同一应用会复用该结果。
-private actor PrefetchingAppUninstalling: AppUninstalling {
-    let apps: [InstalledApp]
-    let residualsByBundleID: [String: AppResidualFiles]
-    private(set) var residualScanCallCount = 0
-
-    init(apps: [InstalledApp], residualsByBundleID: [String: AppResidualFiles]) {
-        self.apps = apps
-        self.residualsByBundleID = residualsByBundleID
-    }
-
-    func scanApplications() async -> [InstalledApp] { apps }
-
-    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
-        residualScanCallCount += 1
-        return residualsByBundleID[app.bundleID] ?? AppResidualFiles(groups: [])
-    }
-
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
-        UninstallReport(
-            appName: app.name, appRemoved: false,
-            residualsRemoved: 0, failures: 0, bytesMovedToTrash: 0
-        )
-    }
-}
-
-/// 首个应用的关联文件扫描长时间运行时，验证它不能阻塞后续应用的总计补全。
-private actor SlowFirstPrefetchingAppUninstalling: AppUninstalling {
-    let apps: [InstalledApp]
-    private let slowBundleID: String
-    private var slowGate: CheckedContinuation<Void, Never>?
-
-    init(apps: [InstalledApp], slowBundleID: String) {
-        self.apps = apps
-        self.slowBundleID = slowBundleID
-    }
-
-    func scanApplications() async -> [InstalledApp] { apps }
-
-    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
-        if app.bundleID == slowBundleID {
-            await withCheckedContinuation { continuation in
-                slowGate = continuation
+            lock.withLock {
+                if calls >= count {
+                    continuation.resume()
+                } else {
+                    callWaiters.append((count, continuation))
+                }
             }
         }
-        return makeResiduals(label: app.bundleID)
+    }
+
+    func release(call: Int) {
+        let result = lock.withLock { () -> (CheckedContinuation<NSImage, Never>, NSImage)? in
+            if let continuation = continuations.removeValue(forKey: call) {
+                active -= 1
+                return (continuation, images[call - 1])
+            }
+            releasedCalls.insert(call)
+            return nil
+        }
+        if let (continuation, image) = result {
+            continuation.resume(returning: image)
+        }
+    }
+}
+
+private struct ImmediateTestApplicationIconProvider: ApplicationIconProviding {
+    func icon(for app: InstalledApp) async -> NSImage {
+        _ = app
+        return NSImage(size: NSSize(width: 32, height: 32))
+    }
+}
+
+private actor ControlledApplicationScanService: AppUninstalling {
+    private struct Request {
+        let handler: (@Sendable (ApplicationScanEvent) -> Void)?
+        let continuation: CheckedContinuation<ApplicationScanSnapshot, Never>
+    }
+
+    private var requests: [Int: Request] = [:]
+    private var requestWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private(set) var scanCallCount = 0
+    private(set) var findResidualsCallCount = 0
+
+    func refreshApplications() async {}
+
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        scanCallCount += 1
+        let requestNumber = scanCallCount
+        let ready = requestWaiters.filter { requestNumber >= $0.0 }
+        requestWaiters.removeAll { requestNumber >= $0.0 }
+        ready.forEach { $0.1.resume() }
+        return await withCheckedContinuation { continuation in
+            requests[requestNumber] = Request(handler: onEvent, continuation: continuation)
+        }
+    }
+
+    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        findResidualsCallCount += 1
+        return AppResidualFiles(groups: [])
     }
 
     func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
         UninstallReport(
-            appName: app.name, appRemoved: false,
-            residualsRemoved: 0, failures: 0, bytesMovedToTrash: 0
+            appName: app.name,
+            appRemoved: false,
+            residualsRemoved: 0,
+            failures: 1,
+            bytesMovedToTrash: 0
         )
     }
 
-    func waitForSlowScan() async {
-        while slowGate == nil {
-            try? await Task.sleep(nanoseconds: 5_000_000)
-        }
+    func waitUntilRequestCount(_ count: Int) async {
+        guard scanCallCount < count else { return }
+        await withCheckedContinuation { requestWaiters.append((count, $0)) }
     }
 
-    func releaseSlowScan() {
-        slowGate?.resume()
-        slowGate = nil
+    func emit(_ event: ApplicationScanEvent, request: Int) {
+        requests[request]?.handler?(event)
+    }
+
+    func finish(_ snapshot: ApplicationScanSnapshot, request: Int) {
+        requests.removeValue(forKey: request)?.continuation.resume(returning: snapshot)
+    }
+}
+
+private actor StatefulApplicationScanService: AppUninstalling {
+    private var currentSnapshot: ApplicationScanSnapshot
+    private let nextSnapshot: ApplicationScanSnapshot
+    private let reportToReturn: UninstallReport
+    private(set) var scanCallCount = 0
+    private(set) var findResidualsCallCount = 0
+
+    init(
+        initial: ApplicationScanSnapshot,
+        next: ApplicationScanSnapshot? = nil,
+        report: UninstallReport
+    ) {
+        currentSnapshot = initial
+        nextSnapshot = next ?? initial
+        reportToReturn = report
+    }
+
+    func refreshApplications() async {}
+
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        scanCallCount += 1
+        currentSnapshot.catalog.applications.forEach { onEvent?(.discovered($0)) }
+        let total = currentSnapshot.catalog.applications.count
+        onEvent?(.associationProgress(completed: total, total: total))
+        return currentSnapshot
+    }
+
+    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        findResidualsCallCount += 1
+        return currentSnapshot.residuals.residuals(for: app.catalogKey)
+    }
+
+    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+        if reportToReturn.appRemoved || reportToReturn.residualsRemoved > 0 {
+            currentSnapshot = nextSnapshot
+        }
+        return reportToReturn
+    }
+}
+
+private actor RefreshOrderingApplicationScanService: AppUninstalling {
+    private let initialSnapshot: ApplicationScanSnapshot
+    private let refreshedSnapshot: ApplicationScanSnapshot
+    private var hasRefreshed = false
+    private(set) var refreshCallCount = 0
+    private(set) var scanCallCount = 0
+
+    init(initial: ApplicationScanSnapshot, refreshed: ApplicationScanSnapshot) {
+        initialSnapshot = initial
+        refreshedSnapshot = refreshed
+    }
+
+    func refreshApplications() async {
+        refreshCallCount += 1
+        hasRefreshed = true
+    }
+
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        scanCallCount += 1
+        let snapshot = hasRefreshed ? refreshedSnapshot : initialSnapshot
+        snapshot.catalog.applications.forEach { onEvent?(.discovered($0)) }
+        return snapshot
+    }
+
+    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        AppResidualFiles(groups: [])
+    }
+
+    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+        UninstallReport(
+            appName: app.name,
+            appRemoved: false,
+            residualsRemoved: 0,
+            failures: 1,
+            bytesMovedToTrash: 0
+        )
+    }
+}
+
+private actor GatedUninstallApplicationScanService: AppUninstalling {
+    private let initialSnapshot: ApplicationScanSnapshot
+    private let refreshedSnapshot: ApplicationScanSnapshot
+    private let uninstallReport: UninstallReport
+    private var hasRefreshed = false
+    private var uninstallContinuation: CheckedContinuation<Void, Never>?
+    private var uninstallWaiters: [CheckedContinuation<Void, Never>] = []
+    private var unexpectedScanContinuation: CheckedContinuation<ApplicationScanSnapshot, Never>?
+    private(set) var scanCallCount = 0
+    private(set) var refreshCallCount = 0
+
+    init(
+        initial: ApplicationScanSnapshot,
+        refreshed: ApplicationScanSnapshot? = nil,
+        report: UninstallReport
+    ) {
+        initialSnapshot = initial
+        refreshedSnapshot = refreshed ?? initial
+        uninstallReport = report
+    }
+
+    func refreshApplications() async {
+        refreshCallCount += 1
+        hasRefreshed = true
+    }
+
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        scanCallCount += 1
+        if scanCallCount >= 3 {
+            return await withCheckedContinuation {
+                unexpectedScanContinuation = $0
+            }
+        }
+        let snapshot = hasRefreshed ? refreshedSnapshot : initialSnapshot
+        snapshot.catalog.applications.forEach { onEvent?(.discovered($0)) }
+        return snapshot
+    }
+
+    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        AppResidualFiles(groups: [])
+    }
+
+    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+        let waiters = uninstallWaiters
+        uninstallWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        await withCheckedContinuation { uninstallContinuation = $0 }
+        return uninstallReport
+    }
+
+    func waitUntilUninstallStarted() async {
+        guard uninstallContinuation == nil else { return }
+        await withCheckedContinuation { uninstallWaiters.append($0) }
+    }
+
+    func releaseUninstall() {
+        uninstallContinuation?.resume()
+        uninstallContinuation = nil
+    }
+
+    func releaseUnexpectedScan() {
+        unexpectedScanContinuation?.resume(returning: refreshedSnapshot)
+        unexpectedScanContinuation = nil
+    }
+}
+
+private actor PageSessionLifecycleApplicationScanService: AppUninstalling {
+    private let initialSnapshot: ApplicationScanSnapshot
+    private let refreshedSnapshot: ApplicationScanSnapshot
+    private var refreshContinuation: CheckedContinuation<Void, Never>?
+    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
+    private var isRefreshed = false
+    private(set) var scanCallCount = 0
+    private(set) var refreshCallCount = 0
+
+    init(initial: ApplicationScanSnapshot, refreshed: ApplicationScanSnapshot) {
+        initialSnapshot = initial
+        refreshedSnapshot = refreshed
+    }
+
+    func refreshApplications() async {
+        refreshCallCount += 1
+        let waiters = refreshWaiters
+        refreshWaiters.removeAll()
+        waiters.forEach { $0.resume() }
+        await withCheckedContinuation { refreshContinuation = $0 }
+        isRefreshed = true
+    }
+
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        scanCallCount += 1
+        let snapshot = isRefreshed ? refreshedSnapshot : initialSnapshot
+        snapshot.catalog.applications.forEach { onEvent?(.discovered($0)) }
+        return snapshot
+    }
+
+    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        AppResidualFiles(groups: [])
+    }
+
+    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+        UninstallReport(
+            appName: app.name,
+            appRemoved: false,
+            residualsRemoved: 0,
+            failures: 1,
+            bytesMovedToTrash: 0
+        )
+    }
+
+    func waitUntilRefreshStarted() async {
+        guard refreshContinuation == nil else { return }
+        await withCheckedContinuation { refreshWaiters.append($0) }
+    }
+
+    func releaseRefresh() {
+        refreshContinuation?.resume()
+        refreshContinuation = nil
     }
 }
 
 @MainActor
-@Suite("App uninstaller residual scan race")
+@Suite("App uninstaller snapshot race")
 struct AppUninstallerRaceTests {
-    @Test("快速切换应用时，后返回的旧扫描结果不得覆盖新选择")
-    func staleResidualsDoNotOverrideNewSelection() async {
-        let appA = makeApp("com.example.a")
-        let appB = makeApp("com.example.b")
-        let service = GatedAppUninstalling(residualsByBundleID: [
-            "com.example.a": makeResiduals(label: "A-residual"),
-            "com.example.b": makeResiduals(label: "B-residual"),
-        ])
-        let viewModel = AppUninstallerViewModel(service: service)
+    @Test("discovered 立即显示，完整快照随后补齐当前应用关联详情")
+    func discoveredAppearsBeforeSnapshotAndSelectionFillsAtCompletion() async {
+        let app = makeApp("com.example.early")
+        let residuals = makeResiduals(label: "early-residual")
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
 
-        viewModel.selectApp(appA)
-        await service.waitForGate("com.example.a")
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        await service.emit(.discovered(app), request: 1)
+        await recorder.waitUntil { $0.contains(.discovered(app.catalogKey)) }
 
-        // A 扫描在途时改选 B：A 的任务应被取消，B 开始扫描
-        viewModel.selectApp(appB)
-        await service.waitForGate("com.example.b")
+        #expect(viewModel.apps.map(\.catalogKey) == [app.catalogKey])
+        viewModel.selectApp(app)
+        #expect(viewModel.selectedApp?.catalogKey == app.catalogKey)
+        #expect(viewModel.residuals == nil)
+        #expect(viewModel.phase == .loadingApps)
 
-        // B 先返回并写回；A 后返回（乱序），其结果必须被丢弃
-        await service.release("com.example.b")
-        await service.release("com.example.a")
+        await service.emit(.associationProgress(completed: 0, total: 1), request: 1)
+        await recorder.waitUntil { $0.contains(.associationProgress(completed: 0, total: 1)) }
+        #expect(viewModel.associationProgressText == "正在扫描应用关联资源 0/1")
 
-        // 等待两个任务收尾
-        try? await Task.sleep(nanoseconds: 100_000_000)
-
-        #expect(viewModel.selectedApp == appB)
-        #expect(
-            viewModel.residuals?.groups.first?.label == "B-residual",
-            "A 的残留列表不得覆盖 B 的状态，否则 uninstall 会用 B + A 的路径删错文件"
+        await service.finish(
+            makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: residuals]),
+            request: 1
         )
+        await waitForCompletion(recorder)
+
         #expect(viewModel.phase == .ready)
+        #expect(viewModel.selectedApp?.catalogKey == app.catalogKey)
+        #expect(viewModel.residuals?.groups.first?.label == "early-residual")
+        #expect(viewModel.selectedResidualPaths.isEmpty)
     }
 
-    @Test("直接等待的测试入口下，乱序返回同样被身份校验拦截")
-    func staleResidualsDroppedViaIdentityCheck() async {
-        let appA = makeApp("com.example.a")
-        let appB = makeApp("com.example.b")
-        let service = DelayedAppUninstalling(
-            delays: ["com.example.a": 300_000_000],
-            residualsByBundleID: [
-                "com.example.a": makeResiduals(label: "A-residual"),
-                "com.example.b": makeResiduals(label: "B-residual"),
-            ]
-        )
-        let viewModel = AppUninstallerViewModel(service: service)
-
-        async let staleScan: Void = viewModel.selectAppForTesting(appA)
-        // 让 A 的扫描进入等待后再改选 B
-        try? await Task.sleep(nanoseconds: 50_000_000)
-        await viewModel.selectAppForTesting(appB)
-        await staleScan
-
-        #expect(viewModel.selectedApp == appB)
-        #expect(viewModel.residuals?.groups.first?.label == "B-residual")
-    }
-
-    @Test("loadApps 在扫描在途时重入会被跳过")
-    func loadAppsSkipsWhileInFlight() async {
-        let service = GatedAppUninstalling(scanDelayNanoseconds: 100_000_000)
-        let viewModel = AppUninstallerViewModel(service: service)
+    @Test("discovered 不等待异步图标，旧会话图标被拒且切换渲染不触发新 I/O")
+    func iconPipelineDoesNotBlockDiscoveryAndRejectsStaleCompletion() async {
+        let app = makeApp("com.example.icon")
+        let oldImage = NSImage(size: NSSize(width: 21, height: 21))
+        let freshImage = NSImage(size: NSSize(width: 22, height: 22))
+        let provider = GatedAsyncApplicationIconProvider(images: [oldImage, freshImage])
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            iconProvider: provider
+        ) { event in
+            await recorder.record(event)
+        }
 
         viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        await service.emit(.discovered(app), request: 1)
+        await recorder.waitUntil { $0.contains(.discovered(app.catalogKey)) }
+        await provider.waitUntilCallCount(1)
+
+        #expect(viewModel.apps.map(\.catalogKey) == [app.catalogKey])
+        #expect(viewModel.phase == .loadingApps)
+        #expect(viewModel.cachedIcon(for: app) !== oldImage)
+
+        viewModel.endSession()
         viewModel.loadApps()
+        await service.waitUntilRequestCount(2)
+        await service.emit(.discovered(app), request: 2)
+        await recorder.waitUntil { events in
+            events.filter { $0 == .discovered(app.catalogKey) }.count == 2
+        }
+        await provider.waitUntilCallCount(2)
+
+        provider.release(call: 1)
+        await recorder.waitUntil { $0.contains(.staleIconCompletionRejected(app.catalogKey)) }
+        #expect(viewModel.cachedIcon(for: app) !== oldImage)
+
+        provider.release(call: 2)
+        await recorder.waitUntil { $0.contains(.iconLoaded(app.catalogKey)) }
+        #expect(viewModel.cachedIcon(for: app) === freshImage)
 
         for _ in 0..<200 {
-            if viewModel.phase == .ready { break }
-            try? await Task.sleep(nanoseconds: 10_000_000)
+            viewModel.selectApp(app)
+            _ = viewModel.cachedIcon(for: app)
+            _ = viewModel.cachedIcon(for: app)
+        }
+        #expect(provider.callCount == 2)
+
+        await service.finish(makeSnapshot(apps: [app]), request: 2)
+        await service.finish(makeSnapshot(apps: [app]), request: 1)
+    }
+
+    @Test("异步图标 pipeline 并发上限为四且不阻塞 discovered")
+    func iconPipelineIsBounded() async {
+        let apps = (0..<8).map { makeApp("com.example.icon-\($0)") }
+        let images = apps.indices.map { index in
+            NSImage(size: NSSize(width: 30 + index, height: 30 + index))
+        }
+        let provider = GatedAsyncApplicationIconProvider(images: images)
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            iconProvider: provider
+        ) { event in
+            await recorder.record(event)
         }
 
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        for app in apps {
+            await service.emit(.discovered(app), request: 1)
+        }
+        await recorder.waitUntil { events in
+            events.filter { if case .discovered = $0 { true } else { false } }.count == apps.count
+        }
+        await provider.waitUntilCallCount(4)
+
+        #expect(viewModel.apps.count == apps.count)
+        #expect(provider.callCount == 4)
+        #expect(provider.maximumActiveCount == 4)
+
+        for call in 1...4 { provider.release(call: call) }
+        await provider.waitUntilCallCount(8)
+        #expect(provider.maximumActiveCount == 4)
+        for call in 5...8 { provider.release(call: call) }
+        await recorder.waitUntil { events in
+            events.filter { if case .iconLoaded = $0 { true } else { false } }.count == apps.count
+        }
+
+        await service.finish(makeSnapshot(apps: apps), request: 1)
+    }
+
+    @Test("在途 load 重入只发起一次 composite scan")
+    func loadAppsCoalescesReentry() async {
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+
+        viewModel.loadApps()
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        await service.finish(makeSnapshot(apps: []), request: 1)
+        await waitForCompletion(recorder)
+
+        #expect(await service.scanCallCount == 1)
+    }
+
+    @Test("完整扫描后切换 200 次只查内存快照")
+    func twoHundredSwitchesDoNotCallService() async {
+        let apps = (0..<200).map { makeApp("com.example.app\($0)") }
+        let residuals = Dictionary(uniqueKeysWithValues: apps.enumerated().map { index, app in
+            (app.catalogKey, makeResiduals(label: "residual-\(index)"))
+        })
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        await service.finish(makeSnapshot(apps: apps, residualsByKey: residuals), request: 1)
+        await waitForCompletion(recorder)
+
+        for index in 0..<200 {
+            viewModel.selectApp(apps[index])
+            #expect(viewModel.phase == .ready)
+            #expect(viewModel.residuals?.groups.first?.label == "residual-\(index)")
+            #expect(viewModel.selectedResidualPaths.isEmpty)
+        }
+
+        #expect(await service.scanCallCount == 1)
+        #expect(await service.findResidualsCallCount == 0)
+    }
+
+    @Test("refresh 后旧 generation 的事件与最终快照都不能回写")
+    func refreshRejectsOldEventsAndSnapshot() async {
+        let oldApp = makeApp("com.example.old")
+        let staleApp = makeApp("com.example.stale")
+        let newApp = makeApp("com.example.new")
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        await service.emit(.discovered(oldApp), request: 1)
+        await recorder.waitUntil { $0.contains(.discovered(oldApp.catalogKey)) }
+
+        viewModel.refreshApps()
+        await service.waitUntilRequestCount(2)
+        await service.emit(.discovered(newApp), request: 2)
+        await recorder.waitUntil { $0.contains(.discovered(newApp.catalogKey)) }
+        await service.finish(makeSnapshot(apps: [newApp]), request: 2)
+        await waitForCompletion(recorder)
+
+        await service.emit(.discovered(staleApp), request: 1)
+        #expect(viewModel.apps.map(\.catalogKey) == [newApp.catalogKey])
+        await service.finish(makeSnapshot(apps: [oldApp, staleApp]), request: 1)
+        await recorder.waitUntil { events in
+            events.contains { if case .staleCompletionRejected = $0 { true } else { false } }
+        }
+
+        #expect(viewModel.apps.map(\.catalogKey) == [newApp.catalogKey])
         #expect(viewModel.phase == .ready)
-        let count = await service.scanApplicationsCallCount
-        #expect(count == 1, "重入的 loadApps 不得发起第二次应用扫描")
+        #expect(await service.scanCallCount == 2)
     }
 
-    @Test("后台补全总计后打开同一应用复用结果")
-    func prefetchesResidualTotalsAndReusesCachedDetails() async {
-        let app = makeApp("com.example.prefetch.\(UUID().uuidString)")
-        let service = PrefetchingAppUninstalling(
-            apps: [app],
-            residualsByBundleID: [app.bundleID: makeResiduals(label: "prefetched")]
+    @Test("refresh 先等待 service stores 无效化再开始新扫描")
+    func refreshInvalidatesServiceBeforeScanning() async {
+        let oldApp = makeApp("com.example.refresh-old")
+        let newApp = makeApp("com.example.refresh-new")
+        let service = RefreshOrderingApplicationScanService(
+            initial: makeSnapshot(apps: [oldApp]),
+            refreshed: makeSnapshot(apps: [newApp])
         )
-        let viewModel = AppUninstallerViewModel(service: service)
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
 
         viewModel.loadApps()
-        for _ in 0..<200 where !viewModel.hasScannedResidualTotal(for: app) {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
+        await waitForCompletion(recorder, count: 1)
+        viewModel.refreshApps()
+        await waitForCompletion(recorder, count: 2)
 
-        #expect(viewModel.phase == .ready, "应用列表应先可用，不等待后台补全")
-        #expect(viewModel.displaySize(for: app) == 110)
-        #expect(await service.residualScanCallCount == 1)
-
-        await viewModel.selectAppForTesting(app)
-
-        #expect(viewModel.residuals?.groups.first?.label == "prefetched")
-        #expect(await service.residualScanCallCount == 1, "打开已预扫的应用不得重复遍历磁盘")
+        #expect(await service.refreshCallCount == 1)
+        #expect(await service.scanCallCount == 2)
+        #expect(viewModel.apps.map(\.catalogKey) == [newApp.catalogKey])
     }
 
-    @Test("单个大应用补全缓慢时，后续应用仍会继续显示总计")
-    func slowPrefetchDoesNotBlockLaterApps() async {
-        let slowApp = makeApp("com.example.slow.\(UUID().uuidString)")
-        let fastApp = makeApp("com.example.fast.\(UUID().uuidString)")
-        let service = SlowFirstPrefetchingAppUninstalling(
-            apps: [slowApp, fastApp],
-            slowBundleID: slowApp.bundleID
+    @Test("refresh 使在途卸载结果失效且不会清空新会话或触发额外扫描")
+    func refreshRejectsStaleUninstallResult() async throws {
+        let oldApp = makeApp("com.example.uninstall-old")
+        let newApp = makeApp("com.example.uninstall-new")
+        let service = GatedUninstallApplicationScanService(
+            initial: makeSnapshot(apps: [oldApp]),
+            refreshed: makeSnapshot(apps: [newApp]),
+            report: UninstallReport(
+                appName: oldApp.name,
+                appRemoved: true,
+                residualsRemoved: 0,
+                failures: 0,
+                bytesMovedToTrash: oldApp.bundleSize
+            )
         )
-        let viewModel = AppUninstallerViewModel(service: service)
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+        viewModel.loadApps()
+        await waitForCompletion(recorder, count: 1)
+        viewModel.selectApp(oldApp)
+
+        let uninstallTask = try #require(viewModel.uninstall())
+        await service.waitUntilUninstallStarted()
+        viewModel.refreshApps()
+        await waitForCompletion(recorder, count: 2)
+        await service.releaseUninstall()
+        await uninstallTask.value
+
+        #expect(await service.scanCallCount == 2)
+        #expect(viewModel.applicationSnapshot?.catalog.byKey[newApp.catalogKey] != nil)
+        #expect(viewModel.apps.map(\.catalogKey) == [newApp.catalogKey])
+        #expect(viewModel.phase == .ready)
+        #expect(viewModel.report == nil)
+        await service.releaseUnexpectedScan()
+    }
+
+    @Test("卸载进行中禁止切换、拖放和修改残留选择")
+    func uninstallingDisablesSelectionInteractions() async throws {
+        let first = makeApp("com.example.interaction-first")
+        let second = makeApp("com.example.interaction-second")
+        let firstResiduals = makeResiduals(label: "interaction")
+        let service = GatedUninstallApplicationScanService(
+            initial: makeSnapshot(
+                apps: [first, second],
+                residualsByKey: [first.catalogKey: firstResiduals]
+            ),
+            report: failedReport(for: first)
+        )
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+        viewModel.loadApps()
+        await waitForCompletion(recorder)
+        viewModel.selectApp(first)
+        let item = try #require(viewModel.residuals?.groups.first?.items.first)
+        viewModel.toggleResidual(item)
+
+        let uninstallTask = try #require(viewModel.uninstall())
+        await service.waitUntilUninstallStarted()
+        #expect(viewModel.phase == .uninstalling)
+        viewModel.toggleResidual(item)
+        viewModel.toggleSelectAllResiduals()
+        viewModel.selectApp(second)
+        viewModel.selectAppFromURL(URL(fileURLWithPath: second.path))
+
+        #expect(viewModel.selectedApp?.catalogKey == first.catalogKey)
+        #expect(viewModel.selectedResidualPaths == [item.path])
+        #expect(viewModel.uninstall() == nil)
+
+        await service.releaseUninstall()
+        await uninstallTask.value
+        #expect(viewModel.phase == .ready)
+    }
+
+    @Test("离开页面立即释放快照，快速重入等待 service 无效化后重建会话")
+    func endingPageSessionReleasesSnapshotAndReentryWaitsForInvalidation() async {
+        let oldApp = makeApp("com.example.lifecycle-old")
+        let freshApp = makeApp("com.example.lifecycle-fresh")
+        let service = PageSessionLifecycleApplicationScanService(
+            initial: makeSnapshot(apps: [oldApp]),
+            refreshed: makeSnapshot(apps: [freshApp])
+        )
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+        viewModel.loadApps()
+        await waitForCompletion(recorder, count: 1)
+        viewModel.selectApp(oldApp)
+
+        viewModel.endSession()
+        #expect(viewModel.applicationSnapshot == nil)
+        #expect(viewModel.apps.isEmpty)
+        #expect(viewModel.selectedApp == nil)
+        #expect(viewModel.residuals == nil)
+        #expect(viewModel.selectedResidualPaths.isEmpty)
+        await service.waitUntilRefreshStarted()
 
         viewModel.loadApps()
-        await service.waitForSlowScan()
+        #expect(await service.scanCallCount == 1)
+        #expect(viewModel.phase == .loadingApps)
+        await service.releaseRefresh()
+        await waitForCompletion(recorder, count: 2)
 
-        for _ in 0..<100 where !viewModel.hasScannedResidualTotal(for: fastApp) {
-            try? await Task.sleep(nanoseconds: 10_000_000)
-        }
-
-        #expect(
-            viewModel.hasScannedResidualTotal(for: fastApp),
-            "慢应用扫描在途时，后续应用不应始终卡在 0/N"
-        )
-
-        await service.releaseSlowScan()
+        #expect(await service.refreshCallCount == 1)
+        #expect(await service.scanCallCount == 2)
+        #expect(viewModel.apps.map(\.catalogKey) == [freshApp.catalogKey])
+        #expect(viewModel.applicationSnapshot?.catalog.byKey[freshApp.catalogKey] != nil)
+        #expect(viewModel.phase == .ready)
     }
 
-    @Test("重开卸载器会复用当天的关联文件总计")
-    func reusesPersistedResidualTotalAcrossViewModels() async {
-        let app = makeApp("com.example.persisted.\(UUID().uuidString)")
-        let service = PrefetchingAppUninstalling(
-            apps: [app],
-            residualsByBundleID: [app.bundleID: makeResiduals(label: "persisted")]
+    @Test("同 bundle ID 多安装按 catalogKey 保持独立关联结果")
+    func duplicateBundleIdentifiersUseCatalogKey() async {
+        let first = makeApp("com.example.shared", suffix: "-A")
+        let second = makeApp("com.example.shared", suffix: "-B")
+        let snapshot = makeSnapshot(
+            apps: [first, second],
+            residualsByKey: [
+                first.catalogKey: makeResiduals(label: "installation-A"),
+                second.catalogKey: makeResiduals(label: "installation-B"),
+            ]
         )
+        let service = StatefulApplicationScanService(
+            initial: snapshot,
+            report: failedReport(for: first)
+        )
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
 
-        let firstViewModel = AppUninstallerViewModel(service: service)
-        firstViewModel.loadApps()
-        for _ in 0..<200 where !firstViewModel.hasScannedResidualTotal(for: app) {
-            try? await Task.sleep(nanoseconds: 10_000_000)
+        viewModel.loadApps()
+        await waitForCompletion(recorder)
+        await viewModel.selectAppForTesting(first)
+        #expect(viewModel.residuals?.groups.first?.label == "installation-A")
+        await viewModel.selectAppForTesting(second)
+        #expect(viewModel.residuals?.groups.first?.label == "installation-B")
+        #expect(await service.findResidualsCallCount == 0)
+    }
+
+    @Test("完全失败保留快照、选择、详情和勾选")
+    func failedUninstallPreservesState() async throws {
+        let app = makeApp("com.example.failure")
+        let residuals = makeResiduals(label: "failure-residual")
+        let service = StatefulApplicationScanService(
+            initial: makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: residuals]),
+            report: failedReport(for: app)
+        )
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+        viewModel.loadApps()
+        await waitForCompletion(recorder)
+        viewModel.selectApp(app)
+        let item = try #require(viewModel.residuals?.groups.first?.items.first)
+        viewModel.toggleResidual(item)
+
+        let task = try #require(viewModel.uninstall())
+        await task.value
+
+        #expect(viewModel.apps.map(\.catalogKey) == [app.catalogKey])
+        #expect(viewModel.selectedApp?.catalogKey == app.catalogKey)
+        #expect(viewModel.residuals?.groups.first?.label == "failure-residual")
+        #expect(viewModel.selectedResidualPaths == [item.path])
+        #expect(viewModel.phase == .ready)
+        #expect(await service.scanCallCount == 1)
+    }
+
+    @Test("应用删除或仅残留删除都会清空旧状态并只重新扫描一次", arguments: [true, false])
+    func successfulMutationStartsOneFreshCompositeScan(appRemoved: Bool) async throws {
+        let removed = makeApp("com.example.removed")
+        let survivor = makeApp("com.example.survivor")
+        let initial = makeSnapshot(
+            apps: [removed, survivor],
+            residualsByKey: [
+                removed.catalogKey: makeResiduals(label: "removed-old"),
+                survivor.catalogKey: makeResiduals(label: "survivor-old"),
+            ]
+        )
+        let refreshed = makeSnapshot(
+            apps: [survivor],
+            residualsByKey: [survivor.catalogKey: makeResiduals(label: "survivor-new", size: 50)]
+        )
+        let service = StatefulApplicationScanService(
+            initial: initial,
+            next: refreshed,
+            report: UninstallReport(
+                appName: removed.name,
+                appRemoved: appRemoved,
+                residualsRemoved: appRemoved ? 0 : 1,
+                failures: 0,
+                bytesMovedToTrash: removed.bundleSize
+            )
+        )
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+        viewModel.loadApps()
+        await waitForCompletion(recorder, count: 1)
+        viewModel.selectApp(removed)
+
+        let task = try #require(viewModel.uninstall())
+        await task.value
+        await waitForCompletion(recorder, count: 2)
+
+        #expect(await service.scanCallCount == 2)
+        #expect(viewModel.apps.map(\.catalogKey) == [survivor.catalogKey])
+        #expect(viewModel.selectedApp == nil)
+        #expect(viewModel.residuals == nil)
+        #expect(viewModel.selectedResidualPaths.isEmpty)
+        #expect(viewModel.displaySize(for: survivor) == 150)
+    }
+
+    private func makeViewModel(
+        service: any AppUninstalling,
+        recorder: ScanStateRecorder
+    ) -> AppUninstallerViewModel {
+        AppUninstallerViewModel(
+            service: service,
+            iconProvider: ImmediateTestApplicationIconProvider()
+        ) { event in
+            await recorder.record(event)
         }
+    }
 
-        let secondViewModel = AppUninstallerViewModel(service: service)
-        secondViewModel.loadApps()
-        for _ in 0..<200 where !secondViewModel.hasScannedResidualTotal(for: app) {
-            try? await Task.sleep(nanoseconds: 10_000_000)
+    private func waitForCompletion(_ recorder: ScanStateRecorder, count: Int = 1) async {
+        await recorder.waitUntil { events in
+            events.filter { if case .completed = $0 { true } else { false } }.count >= count
         }
+    }
 
-        #expect(secondViewModel.displaySize(for: app) == 110)
-        #expect(
-            await service.residualScanCallCount == 1,
-            "同一应用的当天总计已落盘时，重新打开卸载器不应再遍历关联目录"
+    private func failedReport(for app: InstalledApp) -> UninstallReport {
+        UninstallReport(
+            appName: app.name,
+            appRemoved: false,
+            residualsRemoved: 0,
+            failures: 1,
+            bytesMovedToTrash: 0
         )
     }
 }

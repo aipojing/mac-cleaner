@@ -12,15 +12,41 @@ public struct LargeFileScannerModule: CleanerModule {
     private let scanRoot: String
     public let minimumAllocatedSize: Int64
     private let limit: Int
+    private let traversalExecutor: FileTraversalExecutor
+    /// 事实分类（`tool-state`、`vm-disk` 路径）与删除策略使用的主目录。
+    private let home: String
 
     public init(
         scanRoot: String = DiskScanner.homeDirectory,
         minAllocatedSize: Int64 = defaultMinimumAllocatedSize,
-        limit: Int = 50
+        limit: Int = 50,
+        homeDirectory: String? = nil
+    ) {
+        self.init(
+            scanRoot: scanRoot,
+            minAllocatedSize: minAllocatedSize,
+            limit: limit,
+            homeDirectory: homeDirectory,
+            traversalExecutor: .shared
+        )
+    }
+
+    package init(
+        scanRoot: String = DiskScanner.homeDirectory,
+        minAllocatedSize: Int64 = defaultMinimumAllocatedSize,
+        limit: Int = 50,
+        homeDirectory: String? = nil,
+        traversalExecutor: FileTraversalExecutor
     ) {
         self.scanRoot = scanRoot
         self.minimumAllocatedSize = minAllocatedSize
         self.limit = limit
+        self.home = homeDirectory ?? DiskScanner.homeDirectory
+        self.traversalExecutor = traversalExecutor
+    }
+
+    var usesSharedTraversalExecutor: Bool {
+        traversalExecutor === FileTraversalExecutor.shared
     }
 
     public func isAvailable() -> Bool { true }
@@ -46,7 +72,7 @@ public struct LargeFileScannerModule: CleanerModule {
         let name = (file.path as NSString).lastPathComponent
         let dir = ((file.path as NSString).deletingLastPathComponent as NSString).lastPathComponent
         let ext = (name as NSString).pathExtension.lowercased()
-        let kind = classify(path: file.path, fileName: name, dirName: dir)
+        let kind = classify(path: file.path, fileName: name, dirName: dir, home: home)
 
         return CleanableItem(
             path: file.path,
@@ -72,7 +98,7 @@ public struct LargeFileScannerModule: CleanerModule {
     private func collectLargeFiles(
         onUpdate: (@Sendable (LargeFileScanUpdate) -> Void)?
     ) async throws -> [FileMetadata] {
-        try await FTSTraversalGate.withPermit {
+        try await traversalExecutor.run { cancellation in
             let cPath = scanRoot.withCString { strdup($0) }
             guard let cPath else { return [] }
             defer { free(cPath) }
@@ -115,18 +141,27 @@ public struct LargeFileScannerModule: CleanerModule {
             }
 
             while let entry = fts_read(fts) {
-                if Task.isCancelled { throw CancellationError() }
+                traversalExecutor.didReadTraversalEntry(cancellation)
+                try cancellation.checkCancellation()
 
-                let filePath = String(cString: entry.pointee.fts_path)
-                let name = (filePath as NSString).lastPathComponent
-
-                if entry.pointee.fts_info == FTS_D && skipDirs.contains(name) {
-                    fts_set(fts, entry, FTS_SKIP)
+                // 热路径：只为目录名和达到阈值的文件构造字符串；目录名直接取 fts_name，
+                // 只有名称命中构建产物规则时才拼完整路径做证据检查。
+                if entry.pointee.fts_info == FTS_D {
+                    let name = FTSEntryName.string(entry)
+                    if skipDirs.contains(name)
+                        || (ProjectArtifactRules.directoryNames.contains(name)
+                            && ScanTraversalExclusions.isProjectArtifact(
+                                path: String(cString: entry.pointee.fts_path), name: name
+                            )) {
+                        fts_set(fts, entry, FTS_SKIP)
+                    }
                     continue
                 }
 
                 guard entry.pointee.fts_info == FTS_F else { continue }
                 let st = entry.pointee.fts_statp.pointee
+                guard max(0, Int64(st.st_blocks)) * 512 >= minimumAllocatedSize else { continue }
+                let filePath = String(cString: entry.pointee.fts_path)
                 let metadata = FileMetadata.fromStat(
                     path: filePath,
                     device: UInt64(st.st_dev),
@@ -156,12 +191,14 @@ public struct LargeFileScannerModule: CleanerModule {
     }
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
-        Deleter().delete(items: items, module: .largeFiles, dryRun: dryRun, useTrash: true)
+        // 删除策略与事实分类使用同一主目录：受保护子树（~/.colima 等）随之确定。
+        Deleter(policyCatalog: DeletionPolicyCatalog(home: home))
+            .delete(items: items, module: .largeFiles, dryRun: dryRun, useTrash: true)
     }
 
     // MARK: - 事实分类（只输出类型标签，不做风险或推荐判断）
 
-    private func classify(path: String, fileName: String, dirName: String) -> String {
+    private func classify(path: String, fileName: String, dirName: String, home: String) -> String {
         let ext = (fileName as NSString).pathExtension.lowercased()
 
         // 构建产物（target/ 下的 jar/war/ear，build/ 下的产物）
@@ -182,6 +219,11 @@ public struct LargeFileScannerModule: CleanerModule {
         // 日志文件
         if ext == "log" {
             return "log"
+        }
+
+        // 虚拟机磁盘 / 数据库 / 模型权重 / 工具状态（判断顺序在 user-file 之前）
+        if let restricted = LargeFileClassifier.restrictedKind(path: path, home: home) {
+            return restricted
         }
 
         // 默认：用户文件

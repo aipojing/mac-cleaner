@@ -2,6 +2,8 @@
 
 .build/
 .swiftpm/
+.worktrees/
+.superpowers/
 
 DerivedData/
 

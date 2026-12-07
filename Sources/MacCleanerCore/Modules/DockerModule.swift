@@ -3,26 +3,59 @@ import Foundation
 public struct DockerModule: CleanerModule {
     public let identifier = ModuleIdentifier.docker
     public let displayName = "Docker"
-    public let description = "Docker Desktop 磁盘镜像、构建缓存和容器数据"
+    public let description = "容器运行时（Docker Desktop、Colima、OrbStack）的构建缓存、镜像、容器和缓存文件"
 
     private let scanner = DiskScanner()
     private let home: String
     private let shell: ShellExecutor
     private let identityProvider: any FileIdentityProviding
+    private let toolLocator: any ContainerToolLocating
+    private let scanCommandTimeout: Duration
 
+    /// 扫描类 docker 命令（`context ls`、`system df`）的默认时限。
+    public static let defaultScanCommandTimeout: Duration = .seconds(15)
+
+    /// - Parameters:
+    ///   - shell: 外部命令执行器。nil 时：真实主目录用 `ProcessRunner`，
+    ///     替代主目录（隔离运行）按命令不可用处理。
+    ///   - toolLocator: docker / colima 定位。nil 时：真实主目录按 PATH 与常见
+    ///     安装位置查找，替代主目录视为未安装。
+    ///   - scanCommandTimeout: 扫描类命令的时限；prune 等清理命令不受此限制。
     public init(
         homeDirectory: URL? = nil,
-        shell: ShellExecutor = ProcessRunner(),
-        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+        shell: ShellExecutor? = nil,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        toolLocator: (any ContainerToolLocating)? = nil,
+        scanCommandTimeout: Duration = DockerModule.defaultScanCommandTimeout
     ) {
+        self.scanCommandTimeout = scanCommandTimeout
+        let isolated = homeDirectory != nil
         self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
-        self.shell = shell
+        self.shell = shell ?? (isolated ? UnavailableShellExecutor() : ProcessRunner())
         self.identityProvider = identityProvider
+        self.toolLocator = toolLocator ?? (isolated
+            ? StaticContainerToolLocator(docker: nil, colima: nil)
+            : SystemContainerToolLocator(home: DiskScanner.homeDirectory))
     }
 
+    /// docker 可执行，或存在任一运行时的数据目录。
     public func isAvailable() -> Bool {
-        let dockerDataPath = "\(home)/Library/Containers/com.docker.docker"
-        return scanner.directoryExists(at: dockerDataPath)
+        let runtimeDirectories = [
+            "\(home)/Library/Containers/com.docker.docker",
+            "\(home)/.colima",
+            "\(home)/.orbstack",
+        ]
+        return toolLocator.dockerExecutable != nil
+            || runtimeDirectories.contains { scanner.directoryExists(at: $0) }
+    }
+
+    public var directorySizeRoots: [String] {
+        [
+            "\(home)/.docker/buildx",
+            "\(home)/Library/Caches/com.docker.docker",
+            "\(home)/Library/Caches/Docker",
+            "\(home)/Library/Containers/com.docker.docker/Data/log",
+        ]
     }
 
     public func scan(context: ScanContext) async throws -> ScanResult {
@@ -47,11 +80,11 @@ public struct DockerModule: CleanerModule {
                     if size > 0 {
                         items.append(CleanableItem(
                             path: vmPath,
-                            displayName: "Docker 虚拟磁盘",
+                            displayName: "Docker 虚拟磁盘（仅展示，请在 Docker Desktop → Settings → Resources 中回收）",
                             size: size,
                             category: .docker,
                             subcategory: "disk-image",
-                            evidenceTags: ["cache", "container", "docker"]
+                            evidenceTags: ["container", "docker", ContainerRuntimeItem.informationalTag]
                         ))
                     }
                 }
@@ -65,7 +98,7 @@ public struct DockerModule: CleanerModule {
         ]
         for path in buildCachePaths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 0 else { continue }
             let name = (path as NSString).lastPathComponent
             items.append(CleanableItem(
@@ -85,7 +118,7 @@ public struct DockerModule: CleanerModule {
         ]
         for path in cachesPaths {
             guard scanner.directoryExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size = try await context.directoryMeasurement(at: path).allocatedBytes
             guard size > 100_000 else { continue } // 忽略几乎为空的缓存目录
             items.append(CleanableItem(
                 path: path,
@@ -103,7 +136,13 @@ public struct DockerModule: CleanerModule {
         ]
         for path in logPaths {
             guard scanner.directoryExists(at: path) || scanner.fileExists(at: path) else { continue }
-            let size = scanner.directorySize(at: path)
+            let size: Int64
+            if scanner.directoryExists(at: path) {
+                size = try await context.directoryMeasurement(at: path).allocatedBytes
+            } else {
+                let attrs = try? FileManager.default.attributesOfItem(atPath: path)
+                size = attrs?[.size] as? Int64 ?? 0
+            }
             guard size > 0 else { continue }
             items.append(CleanableItem(
                 path: path,
@@ -115,42 +154,53 @@ public struct DockerModule: CleanerModule {
             ))
         }
 
+        let fileItems = await context.recordIdentities(of: items)
+        let runtime = try await ContainerRuntimeScanner(
+            shell: shell,
+            docker: toolLocator.dockerExecutable,
+            commandTimeout: scanCommandTimeout
+        ).scan()
         return ScanResult(
             module: .docker,
-            items: await context.recordIdentities(of: items),
-            scanDuration: Date().timeIntervalSince(start)
+            items: fileItems + runtime.items,
+            scanDuration: Date().timeIntervalSince(start),
+            issues: runtime.issues
         )
         }
     }
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
-        // 虚拟磁盘不能直接删除（需要 docker system prune），其他文件用 Deleter
+        // 容器运行时虚拟条目走 docker prune；虚拟磁盘不能直接删除；其他文件用 Deleter
+        let runtimeItems = items.filter(Self.isRuntimeItem)
         let diskImages = items.filter { $0.subcategory == "disk-image" }
-        let regularItems = items.filter { $0.subcategory != "disk-image" }
+        let regularItems = items.filter { $0.subcategory != "disk-image" && !Self.isRuntimeItem($0) }
 
-        var allDeleted: [CleanedItem] = []
-        var allFailed: [FailedItem] = []
-        var expectedTotal: Int64 = 0
-        var actualTotal: Int64 = 0
+        let runtime = await ContainerRuntimeCleaner(
+            shell: shell,
+            docker: toolLocator.dockerExecutable,
+            colima: toolLocator.colimaExecutable,
+            home: home
+        ).clean(items: runtimeItems, dryRun: dryRun)
+        var allDeleted: [CleanedItem] = runtime.deleted
+        var allFailed: [FailedItem] = runtime.failed
 
         // 常规文件删除
         if !regularItems.isEmpty {
-            let report = Deleter().delete(
+            let report = Deleter(
+                policyCatalog: DeletionPolicyCatalog(home: home),
+                identityProvider: identityProvider
+            ).delete(
                 items: regularItems, module: .docker,
                 dryRun: dryRun, useTrash: false
             )
             allDeleted.append(contentsOf: report.deletedItems)
             allFailed.append(contentsOf: report.failedItems)
-            expectedTotal += report.expectedSize
-            actualTotal += report.actualFreed
         }
 
         // 虚拟磁盘通过提示用户在 Docker Desktop 中处理
         for item in diskImages {
-            expectedTotal += item.size
             if dryRun {
-                allDeleted.append(CleanedItem(path: item.path, size: item.size))
-                actualTotal += item.size
+                allDeleted.append(.previewed(path: item.path, expectedSize: item.size))
             } else {
                 allFailed.append(FailedItem(
                     path: item.path,
@@ -166,8 +216,11 @@ public struct DockerModule: CleanerModule {
             deletedItems: allDeleted,
             failedItems: allFailed,
             dryRun: dryRun,
-            expectedSize: expectedTotal,
-            actualFreed: actualTotal
+            notes: runtime.notes
         )
+    }
+
+    private static func isRuntimeItem(_ item: CleanableItem) -> Bool {
+        item.path.hasPrefix(ContainerRuntimeItem.scheme)
     }
 }

@@ -67,7 +67,7 @@ struct CleanupHistoryTests {
 
         let report = CleanupReport(
             module: .developerCaches,
-            deletedItems: [CleanedItem(path: "/a", expectedSize: 1000, actualFreed: 1000, verified: true)],
+            deletedItems: [.permanentlyRemoved(path: "/a", expectedSize: 1000, verified: true)],
             expectedSize: 1000,
             actualFreed: 1000
         )
@@ -90,16 +90,64 @@ struct CleanupHistoryTests {
 
         let report = CleanupReport(
             module: .developerCaches,
-            deletedItems: [CleanedItem(path: "/a", size: 5000)],
+            deletedItems: [.previewed(path: "/a", expectedSize: 5000)],
             dryRun: true,
             expectedSize: 5000,
-            actualFreed: 5000
+            actualFreed: 0
         )
 
         await store.record(reports: [report], dryRun: true)
 
         let freed = await store.cumulativeFreed
         #expect(freed == 0) // Dry runs don't count
+    }
+
+    @Test("dry-run 记录即使收到不一致 report 也不持久化已释放字节")
+    func dryRunRecordForcesFreedFactsToZero() async {
+        let tempPath = NSTemporaryDirectory() + "history-test-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tempPath) }
+        let store = CleanupHistoryStore(storePath: tempPath)
+        let inconsistentReport = CleanupReport(
+            module: .developerCaches,
+            deletedItems: [.permanentlyRemoved(
+                path: "/not-actually-removed-in-preview",
+                expectedSize: 500,
+                verified: true
+            )]
+        )
+
+        await store.record(reports: [inconsistentReport], dryRun: true)
+
+        let record = await store.allRecords.first
+        #expect(record?.dryRun == true)
+        #expect(record?.totalExpected == 500)
+        #expect(record?.totalFreed == 0)
+        #expect(record?.modules.first?.freed == 0)
+        #expect(await store.cumulativeFreed == 0)
+    }
+
+    @Test("CleanupHistoryStore only accumulates actually freed bytes")
+    func onlyAccumulatesActualFreed() async {
+        let tempPath = NSTemporaryDirectory() + "history-test-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tempPath) }
+
+        let store = CleanupHistoryStore(storePath: tempPath)
+        let preview = CleanupReport(
+            module: .developerCaches,
+            deletedItems: [.previewed(path: "/preview", expectedSize: 1_000)]
+        )
+        let trash = CleanupReport(
+            module: .applicationCaches,
+            deletedItems: [.movedToTrash(path: "/trash", expectedSize: 2_000, verified: true)]
+        )
+
+        await store.record(reports: [preview, trash])
+
+        #expect(await store.cumulativeFreed == 0)
+        let record = await store.allRecords.first
+        #expect(record?.totalExpected == 3_000)
+        #expect(record?.totalFreed == 0)
+        #expect(record?.modules.allSatisfy { $0.freed == 0 } == true)
     }
 
     @Test("CleanupHistoryStore stats aggregation")
@@ -113,7 +161,7 @@ struct CleanupHistoryTests {
         for _ in 0..<3 {
             let report = CleanupReport(
                 module: .xcode,
-                deletedItems: [CleanedItem(path: "/a", expectedSize: 1000, actualFreed: 1000, verified: true)],
+                deletedItems: [.permanentlyRemoved(path: "/a", expectedSize: 1000, verified: true)],
                 expectedSize: 1000,
                 actualFreed: 1000
             )
@@ -136,7 +184,7 @@ struct CleanupHistoryTests {
         let store1 = CleanupHistoryStore(storePath: tempPath)
         let report = CleanupReport(
             module: .applicationCaches,
-            deletedItems: [CleanedItem(path: "/b", expectedSize: 2000, actualFreed: 2000, verified: true)],
+            deletedItems: [.permanentlyRemoved(path: "/b", expectedSize: 2000, verified: true)],
             expectedSize: 2000,
             actualFreed: 2000
         )

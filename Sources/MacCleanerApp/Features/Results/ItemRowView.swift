@@ -12,23 +12,56 @@ struct ItemRowView: View {
     let onAnalyze: () -> Void
     let onReanalyze: () -> Void
     let onCancelAnalysis: () -> Void
+    /// 已被选中的父条目包含：显示“已包含”并禁用勾选。
+    var isIncludedByParent: Bool = false
+    /// 大文件受保护子树（~/.colima 等）：禁用勾选并显示一行说明。
+    var protectedZone: LargeFileProtectedZone? = nil
+    /// 只作说明的条目（容器数据卷、未运行的运行时等）：禁用勾选。
+    var isInformational: Bool = false
 
     @State private var showAI = false
+
+    private var isToggleDisabled: Bool { isIncludedByParent || protectedZone != nil || isInformational }
+
+    private var checkboxSymbol: String {
+        if protectedZone != nil { return "lock.circle" }
+        if isInformational { return "info.circle" }
+        if isIncludedByParent { return "checkmark.circle" }
+        return isSelected ? "checkmark.circle.fill" : "circle"
+    }
+
+    private var checkboxHelp: Text {
+        if protectedZone != nil { return Text("该位置由专门模块管理，大文件模块不会删除") }
+        if isInformational { return Text("该条目仅供说明，不提供清理") }
+        return isIncludedByParent ? Text("已由选中的父条目包含，清理时只删除父目录一次") : Text("")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 12) {
                 Button(action: onToggle) {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    Image(systemName: checkboxSymbol)
                         .font(.title3)
-                        .foregroundStyle(isSelected ? .blue : .secondary)
+                        .foregroundStyle(isSelected && !isToggleDisabled ? .blue : .secondary)
                 }
                 .buttonStyle(.plain)
+                .disabled(isToggleDisabled)
+                .help(checkboxHelp)
 
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(item.displayName)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
+                    HStack(spacing: 6) {
+                        Text(item.displayName)
+                            .fontWeight(.medium)
+                            .lineLimit(1)
+                        if isIncludedByParent {
+                            Text("已包含")
+                                .font(.caption2)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(.quaternary, in: Capsule())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
 
                     Text(displayPath)
                         .font(.caption)
@@ -36,6 +69,13 @@ struct ItemRowView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .help(item.path)
+
+                    if let zone = protectedZone {
+                        Text("属于\(zone.contentDescription)，请在「\(zone.ownerModule.displayName)」模块中回收空间")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    }
                 }
 
                 Spacer()
@@ -45,6 +85,7 @@ struct ItemRowView: View {
                 SizeLabel(bytes: item.size)
                     .frame(minWidth: 70, alignment: .trailing)
 
+                // 容器运行时等条目的路径是虚拟标识，磁盘上没有对应位置；保留占位以对齐列。
                 Button {
                     revealInFinder()
                 } label: {
@@ -53,9 +94,15 @@ struct ItemRowView: View {
                 }
                 .buttonStyle(.plain)
                 .help("在 Finder 中显示")
+                .opacity(Self.canReveal(path: item.path) ? 1 : 0)
+                .disabled(!Self.canReveal(path: item.path))
+                .accessibilityHidden(!Self.canReveal(path: item.path))
             }
             .contentShape(Rectangle())
-            .onTapGesture(perform: onToggle)
+            .onTapGesture {
+                guard !isToggleDisabled else { return }
+                onToggle()
+            }
 
             // AI 卡片：本地 guard 的不可执行状态优先展示
             if let assessment = assessmentState?.assessment {
@@ -147,6 +194,11 @@ struct ItemRowView: View {
             return "~" + item.path.dropFirst(home.count)
         }
         return item.path
+    }
+
+    /// 只有文件系统绝对路径才能在访达中定位。
+    static func canReveal(path: String) -> Bool {
+        path.hasPrefix("/")
     }
 
     private func revealInFinder() {

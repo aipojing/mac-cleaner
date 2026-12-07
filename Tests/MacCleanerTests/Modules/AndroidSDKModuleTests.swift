@@ -5,6 +5,46 @@ import Testing
 @Suite("AndroidSDKModule Tests")
 struct AndroidSDKModuleTests {
 
+    private func makeAndroidHome() throws -> TemporaryHome {
+        try TemporaryHome.fixture(files: [
+            "Library/Android/sdk/platforms/android-35/platform.bin": "platform",
+            "Library/Android/sdk/ndk/26.1.0/ndk.bin": "ndk",
+            ".android/cache/cache.bin": "cache",
+        ])
+    }
+
+    private func fixtureModule(home: TemporaryHome) -> AndroidSDKModule {
+        AndroidSDKModule(homeDirectory: home.url, environment: [:])
+    }
+
+    @Test("platform 尺寸来自共享遍历快照")
+    func platformSizeUsesTraversalSnapshot() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Android/sdk/platforms/android-35/tiny.bin": "tiny",
+        ])
+        defer { home.remove() }
+
+        let platformsRoot = home.path("Library/Android/sdk/platforms")
+        let platformPath = home.path("Library/Android/sdk/platforms/android-35")
+        let snapshotSize: Int64 = 456_789_012
+        let module = AndroidSDKModule(homeDirectory: home.url, environment: [:])
+        let fallback = ModuleDirectoryFallbackRecorder()
+        let store = TraversalSnapshotStore(
+            roots: module.directorySizeRoots,
+            builder: ModuleSnapshotBuilder(snapshots: [
+                platformsRoot: [platformPath: moduleMeasurement(snapshotSize)],
+            ]),
+            fallback: fallback
+        )
+
+        let result = try await module.scan(context: ScanContext(traversalStore: store))
+
+        #expect(module.directorySizeRoots.contains(platformsRoot))
+        #expect(!module.directorySizeRoots.contains(home.url.path))
+        #expect(result.items.first { $0.path == platformPath }?.size == snapshotSize)
+        #expect(await fallback.requestedPaths.isEmpty)
+    }
+
     // MARK: - SDKVersion Parsing
 
     @Test("Parses valid SDK version strings")
@@ -86,14 +126,15 @@ struct AndroidSDKModuleTests {
         #expect(module.displayName == "Android SDK")
     }
 
-    // MARK: - Integration: Scan on Real System
+    // MARK: - Integration: Isolated Fixture
 
     @Test("Scan returns items when Android SDK is present")
     func scanFindsRealSDK() async throws {
-        let module = AndroidSDKModule()
-        guard module.isAvailable() else { return }
+        let home = try makeAndroidHome()
+        defer { home.remove() }
+        let module = fixtureModule(home: home)
 
-        let result = try await module.scan(context: ScanContext())
+        let result = try await module.scan(context: moduleScanContext(for: module))
         #expect(result.module == .androidSDK)
         // Should find at least some items on a machine with Android SDK
         #expect(!result.items.isEmpty)
@@ -101,10 +142,11 @@ struct AndroidSDKModuleTests {
 
     @Test("Scan items have valid fields")
     func scanItemsAreValid() async throws {
-        let module = AndroidSDKModule()
-        guard module.isAvailable() else { return }
+        let home = try makeAndroidHome()
+        defer { home.remove() }
+        let module = fixtureModule(home: home)
 
-        let result = try await module.scan(context: ScanContext())
+        let result = try await module.scan(context: moduleScanContext(for: module))
         for item in result.items {
             #expect(item.category == .androidSDK)
             #expect(!item.path.isEmpty)
@@ -116,10 +158,11 @@ struct AndroidSDKModuleTests {
 
     @Test("SDK items carry Android evidence tags without version judgment")
     func sdkEvidenceTags() async throws {
-        let module = AndroidSDKModule()
-        guard module.isAvailable() else { return }
+        let home = try makeAndroidHome()
+        defer { home.remove() }
+        let module = fixtureModule(home: home)
 
-        let result = try await module.scan(context: ScanContext())
+        let result = try await module.scan(context: moduleScanContext(for: module))
 
         for item in result.items {
             #expect(item.evidenceTags.contains("developer-tool"),
@@ -130,14 +173,13 @@ struct AndroidSDKModuleTests {
     }
 
     @Test("SDK root discovery finds the Android SDK directory")
-    func sdkRootDiscovery() {
-        let module = AndroidSDKModule()
+    func sdkRootDiscovery() throws {
+        let home = try makeAndroidHome()
+        defer { home.remove() }
+        let module = fixtureModule(home: home)
         let root = module.findSDKRoot()
 
-        // If ANDROID_HOME is set or common paths exist, should find it
-        if ProcessInfo.processInfo.environment["ANDROID_HOME"] != nil {
-            #expect(root != nil)
-        }
+        #expect(root == home.path("Library/Android/sdk"))
     }
 
     @Test("Clean method returns report with correct module identifier")
@@ -150,17 +192,16 @@ struct AndroidSDKModuleTests {
 
     @Test("NDK items are found when ndk directory exists")
     func ndkItemsFound() async throws {
-        let module = AndroidSDKModule()
-        guard module.isAvailable(), module.findSDKRoot() != nil else { return }
+        let home = try makeAndroidHome()
+        defer { home.remove() }
+        let module = fixtureModule(home: home)
 
-        let result = try await module.scan(context: ScanContext())
+        let result = try await module.scan(context: moduleScanContext(for: module))
         let ndkItems = result.items.filter { $0.subcategory == "ndk" }
 
-        if !ndkItems.isEmpty {
-            // NDK items should have large sizes (typically > 100MB each)
-            for item in ndkItems {
-                #expect(item.displayName.hasPrefix("NDK"))
-            }
+        #expect(!ndkItems.isEmpty)
+        for item in ndkItems {
+            #expect(item.displayName.hasPrefix("NDK"))
         }
     }
 }

@@ -65,12 +65,14 @@ public struct InteractiveCommand {
         var selectedItems: [CleanableItem] = []
 
         for result in allResults {
-            guard !result.items.isEmpty else { continue }
+            // 只作说明的条目（容器数据卷、未运行的运行时等）不进入选择列表
+            let selectable = result.items.filter(CleanupSelectionPolicy.isSelectable)
+            guard !selectable.isEmpty else { continue }
 
             print("\n\(ANSIStyle.bold)\(result.module.displayName)\(ANSIStyle.reset)")
 
             // 初始选择为空：所有候选默认不选中
-            var items = result.items.map { item in
+            var items = selectable.map { item in
                 SelectionList.Item(
                     label: item.displayName,
                     detail: item.evidenceTags.joined(separator: ", "),
@@ -81,7 +83,7 @@ public struct InteractiveCommand {
 
             let selected = SelectionList.run(title: "选择要清理的项目:", items: &items)
             for index in selected {
-                selectedItems.append(result.items[index])
+                selectedItems.append(selectable[index])
             }
         }
 
@@ -100,7 +102,7 @@ public struct InteractiveCommand {
         // Step 7: Execute
         print("\n\(ANSIStyle.bold)🧹 开始清理...\(ANSIStyle.reset)\n")
 
-        var totalFreed: Int64 = 0
+        var reports: [CleanupReport] = []
         var grouped: [ModuleIdentifier: [CleanableItem]] = [:]
         for item in selectedItems {
             grouped[item.category, default: []].append(item)
@@ -111,7 +113,7 @@ public struct InteractiveCommand {
             print("  清理 \(module.displayName)...", terminator: "")
             fflush(stdout)
             let report = try await module.clean(items: items, dryRun: false)
-            totalFreed += report.totalFreed
+            reports.append(report)
             if report.failureCount > 0 {
                 print(" \(ANSIStyle.yellow)⚠\(ANSIStyle.reset) \(report.successCount)/\(items.count)")
                 for failed in report.failedItems {
@@ -124,7 +126,13 @@ public struct InteractiveCommand {
 
         // Step 8: Summary
         print("\n\(ANSIStyle.green)✨ 清理完成！\(ANSIStyle.reset)")
-        print("已回收空间: \(ANSIStyle.bold)\(ANSIStyle.coloredSize(totalFreed))\(ANSIStyle.reset)")
+        let facts = CleanupRunFacts(reports: reports, dryRun: false)
+        for line in CleanupCLIPresentation.lines(
+            for: facts,
+            formatSize: ANSIStyle.coloredSize
+        ) {
+            print(line)
+        }
     }
 
     private func runNonInteractive(modules: [any CleanerModule]) async throws {

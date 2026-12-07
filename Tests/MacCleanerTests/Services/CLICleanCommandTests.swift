@@ -35,4 +35,95 @@ struct CLICleanCommandTests {
         #expect(process.terminationStatus != 0)
         #expect(output.contains("请指定模块或 --all"))
     }
+
+    @Test("dry-run 只显示预计可处理事实")
+    func dryRunPresentationUsesExpectedFacts() {
+        let report = CleanupReport(
+            module: .developerCaches,
+            deletedItems: [.previewed(path: "/preview", expectedSize: 100)],
+            dryRun: true
+        )
+
+        let facts = CleanupRunFacts(reports: [report], dryRun: true)
+        let lines = CleanupCLIPresentation.lines(for: facts) { "\($0) B" }
+
+        #expect(facts.expectedSize == 100)
+        #expect(facts.actualFreed == 0)
+        #expect(facts.trashedSize == 0)
+        #expect(lines == ["预计可处理: 100 B", "成功: 1  失败: 0"])
+        #expect(!lines.joined().contains("已回收"))
+        #expect(!lines.joined().contains("实际释放"))
+    }
+
+    @Test("permanent 只把已验证永久删除显示为实际释放")
+    func permanentPresentationUsesActualFreedFacts() {
+        let report = CleanupReport(
+            module: .developerCaches,
+            deletedItems: [.permanentlyRemoved(
+                path: "/removed",
+                expectedSize: 100,
+                verified: true
+            )]
+        )
+
+        let lines = CleanupCLIPresentation.lines(
+            for: CleanupRunFacts(reports: [report], dryRun: false)
+        ) { "\($0) B" }
+
+        #expect(lines == ["实际释放: 100 B", "成功: 1  失败: 0"])
+    }
+
+    @Test("trash 只显示废纸篓事实与后续释放条件")
+    func trashPresentationDoesNotClaimActualFreed() {
+        let report = CleanupReport(
+            module: .applicationCaches,
+            deletedItems: [.movedToTrash(
+                path: "/trash",
+                expectedSize: 100,
+                verified: true
+            )]
+        )
+
+        let facts = CleanupRunFacts(reports: [report], dryRun: false)
+        let lines = CleanupCLIPresentation.lines(for: facts) { "\($0) B" }
+
+        #expect(facts.actualFreed == 0)
+        #expect(lines == [
+            "已移入废纸篓: 100 B，清空废纸篓后才释放",
+            "成功: 1  失败: 0",
+        ])
+        #expect(!lines.joined().contains("实际释放"))
+    }
+
+    @Test("混合结果分开显示 actual/trash/count 并透出精确恢复路径")
+    func mixedPresentationKeepsIndependentFactsAndRecoveryPath() {
+        let recoveryPath = "/tmp/exact-recovery-bundle"
+        let report = CleanupReport(
+            module: .developerCaches,
+            deletedItems: [
+                .permanentlyRemoved(path: "/removed", expectedSize: 100, verified: true),
+                .movedToTrash(path: "/trash", expectedSize: 200, verified: true),
+            ],
+            failedItems: [
+                FailedItem(
+                    path: "/failed",
+                    error: "rollback failed",
+                    reason: .recoveryRequired,
+                    expectedSize: 300,
+                    recoveryPath: recoveryPath
+                ),
+            ]
+        )
+
+        let facts = CleanupRunFacts(reports: [report], dryRun: false)
+        let lines = CleanupCLIPresentation.lines(for: facts) { "\($0) B" }
+
+        #expect(facts.expectedSize == 300, "失败目标不得进入 expected")
+        #expect(lines == [
+            "实际释放: 100 B",
+            "已移入废纸篓: 200 B，清空废纸篓后才释放",
+            "成功: 2  失败: 1",
+            "需要恢复: \(recoveryPath)",
+        ])
+    }
 }

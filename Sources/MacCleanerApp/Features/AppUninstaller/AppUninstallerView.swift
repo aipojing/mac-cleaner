@@ -1,6 +1,43 @@
 import SwiftUI
+import AppKit
 import MacCleanerCore
 import UniformTypeIdentifiers
+
+struct UninstallFailurePresentation: Identifiable {
+    let id: String
+    let scope: String
+    let path: String
+    let error: String
+    let reason: FailureReason
+    let recoveryPath: String?
+}
+
+extension UninstallReport {
+    var failurePresentations: [UninstallFailurePresentation] {
+        var result: [UninstallFailurePresentation] = []
+        if let appFailure {
+            result.append(UninstallFailurePresentation(
+                id: "app:\(appFailure.path)",
+                scope: "应用本体",
+                path: appFailure.path,
+                error: appFailure.error,
+                reason: appFailure.reason,
+                recoveryPath: appFailure.recoveryPath
+            ))
+        }
+        result.append(contentsOf: residualFailures.enumerated().map { index, failure in
+            UninstallFailurePresentation(
+                id: "residual:\(index):\(failure.path)",
+                scope: "残留项",
+                path: failure.path,
+                error: failure.error,
+                reason: failure.reason,
+                recoveryPath: failure.recoveryPath
+            )
+        })
+        return result
+    }
+}
 
 struct AppUninstallerView: View {
     @Bindable var viewModel: AppUninstallerViewModel
@@ -12,7 +49,7 @@ struct AppUninstallerView: View {
         VStack(spacing: 0) {
             topBar
             Divider()
-            if viewModel.phase == .loadingApps {
+            if viewModel.phase == .loadingApps && viewModel.apps.isEmpty {
                 loadingState
             } else {
                 HStack(spacing: 0) {
@@ -23,17 +60,103 @@ struct AppUninstallerView: View {
             }
         }
         .onAppear { viewModel.loadApps() }
-        .onDisappear { viewModel.stopBackgroundResidualPrefetch() }
-        .alert("卸载完成", isPresented: .init(
+        .onDisappear { viewModel.endSession() }
+        .sheet(isPresented: .init(
             get: { viewModel.report != nil },
             set: { if !$0 { viewModel.report = nil } }
         )) {
-            Button("好") { viewModel.report = nil }
-        } message: {
-            if let r = viewModel.report {
-                Text("已移入废纸篓 \(SizeFormatter.format(bytes: r.bytesMovedToTrash))\n成功 \(r.residualsRemoved) 项，失败 \(r.failures) 项\n清空废纸篓后空间才会真正释放")
+            if let report = viewModel.report {
+                uninstallCompletion(report)
             }
         }
+    }
+
+    private func uninstallCompletion(_ report: UninstallReport) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Image(systemName: report.failures == 0
+                      ? "checkmark.circle.fill"
+                      : "exclamationmark.triangle.fill")
+                    .font(.title)
+                    .foregroundStyle(report.failures == 0 ? .green : .orange)
+                Text("卸载完成")
+                    .font(.title2)
+                    .fontWeight(.semibold)
+                Spacer()
+            }
+
+            if report.appRemoved || report.residualsRemoved > 0 {
+                Text("已移入废纸篓 \(SizeFormatter.format(bytes: report.bytesMovedToTrash))")
+                    .font(.headline)
+                Text("清空废纸篓后空间才会真正释放")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Text("应用本体 \(report.appRemoved ? "成功" : "未移除") · 残留成功 \(report.residualsRemoved) 项 · 失败 \(report.failures) 项")
+                .font(.callout)
+
+            let failures = report.failurePresentations
+            if !failures.isEmpty {
+                Divider()
+                Text("失败详情")
+                    .font(.headline)
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 10) {
+                        ForEach(failures) { failure in
+                            uninstallFailureRow(failure)
+                        }
+                    }
+                }
+                .frame(maxHeight: 260)
+            }
+
+            HStack {
+                Spacer()
+                Button("好") { viewModel.report = nil }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 560)
+    }
+
+    private func uninstallFailureRow(_ failure: UninstallFailurePresentation) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: CleanupFailurePresentation.icon(for: failure.reason))
+                    .foregroundStyle(.red)
+                Text(failure.scope)
+                    .fontWeight(.semibold)
+                Text(failure.reason.localizedDescription)
+                    .foregroundStyle(.secondary)
+            }
+            Text(failure.path)
+                .font(.caption)
+                .textSelection(.enabled)
+            Text(failure.error)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            if let recoveryPath = failure.recoveryPath {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("需要恢复: \(recoveryPath)")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .textSelection(.enabled)
+                    Spacer()
+                    Button("在 Finder 中显示") {
+                        revealInFinder(recoveryPath)
+                    }
+                    .buttonStyle(.link)
+                }
+            }
+        }
+        .padding(10)
+        .background(.gray.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func revealInFinder(_ path: String) {
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
     /// 应用列表加载中：全区域居中提示
@@ -80,14 +203,15 @@ struct AppUninstallerView: View {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("搜索应用...", text: $viewModel.searchText)
                     .textFieldStyle(.plain)
+                    .disabled(viewModel.isUninstalling)
             }
             .padding(8)
             .background(.bar)
 
             Divider()
 
-            if viewModel.isPrefetchingResidualTotals {
-                Text("正在后台补全关联文件 \(viewModel.residualPrefetchCompleted)/\(viewModel.residualPrefetchTotal)")
+            if let progressText = viewModel.associationProgressText {
+                Text(progressText)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -106,6 +230,7 @@ struct AppUninstallerView: View {
                 }
             }
             .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
+                guard !viewModel.isUninstalling else { return false }
                 handleDrop(providers)
                 return true
             }
@@ -119,7 +244,7 @@ struct AppUninstallerView: View {
             viewModel.selectApp(app)
         } label: {
             HStack(spacing: 10) {
-                Image(nsImage: viewModel.appIcon(for: app))
+                Image(nsImage: viewModel.cachedIcon(for: app))
                     .resizable()
                     .frame(width: 32, height: 32)
 
@@ -140,6 +265,7 @@ struct AppUninstallerView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(viewModel.isUninstalling)
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) {
@@ -164,20 +290,23 @@ struct AppUninstallerView: View {
                     appDetailHeader(app)
                     Divider()
 
-                    if viewModel.phase == .scanningResiduals {
+                    if let residuals = viewModel.residuals {
+                        residualsList(residuals)
+                        Divider()
+                        uninstallBar(app)
+                    } else if viewModel.phase == .loadingApps {
                         VStack(spacing: 14) {
                             Spacer()
                             ProgressView()
                                 .controlSize(.large)
-                            Text("正在扫描残留文件…")
+                            Text("正在扫描应用关联资源…")
                                 .font(.callout)
                                 .foregroundStyle(.secondary)
+                            Text("完成后会自动显示这个应用的关联文件")
+                                .font(.caption)
+                                .foregroundStyle(.tertiary)
                             Spacer()
                         }
-                    } else if let residuals = viewModel.residuals {
-                        residualsList(residuals)
-                        Divider()
-                        uninstallBar(app)
                     }
                 }
             } else {
@@ -200,7 +329,7 @@ struct AppUninstallerView: View {
 
     private func appDetailHeader(_ app: InstalledApp) -> some View {
         HStack(spacing: 12) {
-            Image(nsImage: viewModel.appIcon(for: app))
+            Image(nsImage: viewModel.cachedIcon(for: app))
                 .resizable()
                 .frame(width: 48, height: 48)
 
@@ -220,18 +349,18 @@ struct AppUninstallerView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
                 HStack(spacing: 8) {
-                    Text("残留文件 \(viewModel.selectedSelectableResidualCount)/\(viewModel.selectableResidualCount) 项已选")
+                    Text("残留文件 \(viewModel.selectedSelectableResidualCount)/\(viewModel.selectableResidualCount) 项已选 · 专属可批量 \(viewModel.bulkSelectableResidualCount) 项")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     Spacer()
 
-                    Button(viewModel.areAllSelectableResidualsSelected ? "取消全选" : "全选") {
+                    Button(viewModel.bulkSelectionActionTitle) {
                         viewModel.toggleSelectAllResiduals()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!viewModel.hasSelectableResiduals)
+                    .disabled(!viewModel.hasSelectableResiduals || viewModel.isUninstalling)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
@@ -274,13 +403,31 @@ struct AppUninstallerView: View {
                         : Color.secondary.opacity(0.4))
             }
             .buttonStyle(.plain)
-            .disabled(!selectable)
+            .disabled(!selectable || viewModel.isUninstalling)
 
             VStack(alignment: .leading, spacing: 1) {
-                Text(item.name).fontWeight(.medium).lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(item.name).fontWeight(.medium).lineLimit(1)
+                    Text(item.ownershipPresentation.label)
+                        .font(.caption2)
+                        .foregroundStyle(ownershipColor(item.ownershipPresentation))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            ownershipColor(item.ownershipPresentation).opacity(0.12),
+                            in: Capsule()
+                        )
+                }
                 Text(shortPath(item.path))
                     .font(.caption2).foregroundStyle(.tertiary).lineLimit(1)
-                if !selectable {
+                if let evidence = item.evidenceSummary {
+                    Text(evidence)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .help(evidence)
+                }
+                if item.fileIdentity == nil {
                     Text("无法验证文件身份，已跳过")
                         .font(.caption2).foregroundStyle(.orange)
                 }
@@ -307,13 +454,26 @@ struct AppUninstallerView: View {
             Text("残留文件 \(SizeFormatter.format(bytes: viewModel.selectedResidualSize))")
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
-            Button("卸载 \(app.name)", role: .destructive) {
+            Button(role: .destructive) {
                 showConfirm = true
+            } label: {
+                if viewModel.isUninstalling {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("正在卸载…")
+                    }
+                } else {
+                    Text("卸载 \(app.name)")
+                }
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
+            .disabled(viewModel.isUninstalling)
             .confirmationDialog("确认卸载", isPresented: $showConfirm) {
-                Button("卸载并清理残留", role: .destructive) { viewModel.uninstall() }
+                Button("卸载并清理残留", role: .destructive) {
+                    showConfirm = false
+                    viewModel.uninstall()
+                }
                 Button("取消", role: .cancel) {}
             } message: {
                 Text("将移除 \(app.name) 及选中的残留文件到废纸篓\n可从废纸篓恢复")
@@ -327,6 +487,15 @@ struct AppUninstallerView: View {
         let home = DiskScanner.homeDirectory
         if path.hasPrefix(home) { return "~" + path.dropFirst(home.count) }
         return path
+    }
+
+    private func ownershipColor(_ presentation: ResidualOwnershipPresentation) -> Color {
+        switch presentation {
+        case .exclusive: .green
+        case .shared: .orange
+        case .heuristic: .yellow
+        case .unknown: .gray
+        }
     }
 
     private func appListSizeText(for app: InstalledApp) -> String {

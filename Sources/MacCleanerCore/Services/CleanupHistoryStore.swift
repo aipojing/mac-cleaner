@@ -22,7 +22,7 @@ public actor CleanupHistoryStore {
             ModuleCleanupSummary(
                 moduleID: report.module.rawValue,
                 moduleName: report.module.displayName,
-                freed: report.actualFreed,
+                freed: dryRun ? 0 : report.actualFreed,
                 itemCount: report.successCount,
                 failedCount: report.failureCount
             )
@@ -31,7 +31,7 @@ public actor CleanupHistoryStore {
         let record = CleanupRecord(
             modules: modules,
             totalExpected: reports.reduce(0) { $0 + $1.expectedSize },
-            totalFreed: reports.reduce(0) { $0 + $1.actualFreed },
+            totalFreed: dryRun ? 0 : reports.reduce(0) { $0 + $1.actualFreed },
             totalItems: reports.reduce(0) { $0 + $1.successCount },
             totalFailed: reports.reduce(0) { $0 + $1.failureCount },
             dryRun: dryRun

@@ -5,6 +5,8 @@ import Foundation
 public struct ScanContext: Sendable {
     /// 单次扫描的文件元数据快照索引（同一路径最多读取一次）。
     public let metadataIndex: FileMetadataIndex
+    /// 单次扫描共享的目录遍历快照。
+    public let traversalStore: TraversalSnapshotStore
     /// 文件系统任务并发许可（目录枚举、大小统计等）。
     public let fileTaskLimiter: AsyncLimiter
     /// full hash 任务并发许可（默认 4，防止大文件 IO 打满磁盘）。
@@ -30,13 +32,39 @@ public struct ScanContext: Sendable {
         return result
     }
 
+    /// 返回目录的共享测量结果；未记录的目录以不完整的零值表示。
+    public func directoryMeasurement(at path: String) async throws -> DirectorySizeMeasurement {
+        try await traversalStore.measurement(at: path) ?? DirectorySizeMeasurement(
+            allocatedBytes: 0,
+            entryCount: 0,
+            completed: false
+        )
+    }
+
+    /// 测量目录，并在同一次遍历中得到若干后代目录的测量（例如 Rust `target`
+    /// 与其 `incremental`）。未记录的路径以不完整的零值表示。
+    public func directoryMeasurements(
+        at path: String,
+        including subtrees: [String]
+    ) async throws -> [String: DirectorySizeMeasurement] {
+        let measured = try await traversalStore.measurements(at: path, including: subtrees)
+        let missing = DirectorySizeMeasurement(allocatedBytes: 0, entryCount: 0, completed: false)
+        var result: [String: DirectorySizeMeasurement] = [:]
+        for requested in [path] + subtrees {
+            result[requested] = measured[requested] ?? missing
+        }
+        return result
+    }
+
     public init(
         metadataIndex: FileMetadataIndex = FileMetadataIndex(),
+        traversalStore: TraversalSnapshotStore = TraversalSnapshotStore(roots: []),
         fileTaskLimit: Int = ScanContext.defaultFileTaskLimit,
         hashTaskLimit: Int = ScanContext.defaultHashTaskLimit,
         onLargeFileUpdate: (@Sendable (LargeFileScanUpdate) -> Void)? = nil
     ) {
         self.metadataIndex = metadataIndex
+        self.traversalStore = traversalStore
         self.fileTaskLimiter = AsyncLimiter(limit: fileTaskLimit)
         self.hashTaskLimiter = AsyncLimiter(limit: hashTaskLimit)
         self.onLargeFileUpdate = onLargeFileUpdate

@@ -1,6 +1,70 @@
 import Foundation
 import MacCleanerCore
 
+protocol ResultSearchDocumentBuilding: Sendable {
+    func makeDocuments(
+        items: [CleanableItem],
+        assessmentStates: [UUID: AIAssessmentState]
+    ) async throws -> [SearchDocument]
+}
+
+struct DefaultResultSearchDocumentBuilder: ResultSearchDocumentBuilding {
+    private let factory: SearchDocumentFactory
+
+    init(factory: SearchDocumentFactory = SearchDocumentFactory()) {
+        self.factory = factory
+    }
+
+    func makeDocuments(
+        items: [CleanableItem],
+        assessmentStates: [UUID: AIAssessmentState]
+    ) async throws -> [SearchDocument] {
+        var documents: [SearchDocument] = []
+        documents.reserveCapacity(items.count)
+        for (offset, item) in items.enumerated() {
+            if offset.isMultiple(of: 256) {
+                try Task.checkCancellation()
+            }
+            documents.append(factory.makeDocument(
+                item: item,
+                assessmentState: assessmentStates[item.id]
+            ))
+        }
+        try Task.checkCancellation()
+        return documents
+    }
+}
+
+struct ResultsSearchPipelineMetrics: Equatable {
+    let documentBuildCount: Int
+    let itemLookupBuildCount: Int
+}
+
+protocol ResultSearchIndexServing: Sendable {
+    func beginFullBuild(generation: UInt64) async
+    func replaceAll(_ documents: [SearchDocument], generation: UInt64) async -> Bool
+    func beginIncrementalUpdate(
+        ids: [String]
+    ) async -> [String: ResultSearchIndex.IncrementalToken]
+    func upsertIfCurrent(
+        _ updates: [ResultSearchIndex.IncrementalUpdate]
+    ) async -> ResultSearchIndex.IncrementalUpsertResult
+    func searchIDs(_ query: ResultSearchQuery) async -> [String]
+    var metrics: ResultSearchIndex.Metrics { get async }
+}
+
+extension ResultSearchIndex: ResultSearchIndexServing {}
+
+protocol ResultSearchDebouncing: Sendable {
+    func wait() async throws
+}
+
+struct ProductionResultSearchDebouncer: ResultSearchDebouncing {
+    func wait() async throws {
+        try await Task.sleep(for: .milliseconds(150))
+    }
+}
+
 @Observable
 @MainActor
 final class ResultsViewModel {
@@ -36,6 +100,20 @@ final class ResultsViewModel {
     /// 搜索 + 筛选 + 排序后的可见条目。搜索未激活时等于全部条目。
     private(set) var visibleItems: [CleanableItem] = []
     private var searchTask: Task<Void, Never>?
+    private var searchGeneration: UInt64 = 0
+    private var isSuppressingSearchScheduling = false
+    private var inFlightSearchTaskCount = 0
+    private var searchSettleWaiters: [CheckedContinuation<Void, Never>] = []
+    private let allItemsStorage: [CleanableItem]
+    private let itemBySearchID: [String: CleanableItem]
+    private let searchIndex: any ResultSearchIndexServing
+    private let searchDebouncer: any ResultSearchDebouncing
+    private let searchDocumentBuilder: any ResultSearchDocumentBuilding
+    private var searchIndexBuildTask: Task<Void, Never>?
+    private var searchIndexBuildGeneration: UInt64 = 0
+    private var searchDocumentBuildCount = 0
+    private let itemLookupBuildCount: Int
+    private(set) var isSearchIndexReady = false
 
     /// 搜索或任意筛选处于激活状态。
     var isSearchActive: Bool {
@@ -58,25 +136,40 @@ final class ResultsViewModel {
     private let aiService: any AIAnalysisServing
     private let subjectFactory: AIAssessmentSubjectFactory
     private var analysisGeneration: UInt64 = 0
+    /// 大文件模块的受保护子树（~/.colima 等）：条目可展示，不可勾选。
+    private let largeFileProtectedZones: [LargeFileProtectedZone]
 
     init(
         results: [ScanResult],
         aiService: any AIAnalysisServing,
-        subjectFactory: AIAssessmentSubjectFactory = AIAssessmentSubjectFactory()
+        subjectFactory: AIAssessmentSubjectFactory = AIAssessmentSubjectFactory(),
+        searchIndex: any ResultSearchIndexServing = ResultSearchIndex(),
+        searchDebouncer: any ResultSearchDebouncing = ProductionResultSearchDebouncer(),
+        searchDocumentBuilder: any ResultSearchDocumentBuilding = DefaultResultSearchDocumentBuilder(),
+        largeFileProtectedZones: [LargeFileProtectedZone] = LargeFileProtection.zones(home: DiskScanner.homeDirectory)
     ) {
+        let items = results.flatMap(\.items)
         self.results = results
         self.aiService = aiService
+        self.largeFileProtectedZones = largeFileProtectedZones
         self.subjectFactory = subjectFactory
+        self.allItemsStorage = items
+        self.itemBySearchID = Dictionary(items.map { ($0.id.uuidString, $0) }) { first, _ in first }
+        self.searchIndex = searchIndex
+        self.searchDebouncer = searchDebouncer
+        self.searchDocumentBuilder = searchDocumentBuilder
+        self.itemLookupBuildCount = 1
         // 产品原则：所有扫描结果默认不选中，只有用户主动操作才改变选择状态。
         self.selectedItemIDs = CleanupSelectionPolicy.initialSelection(
-            from: results.flatMap(\.items)
+            from: items
         )
         self.selectedModuleID = results.first?.module
-        self.visibleItems = results.flatMap(\.items)
+        self.visibleItems = items
+        startSearchIndexBuild()
     }
 
     var allItems: [CleanableItem] {
-        results.flatMap(\.items)
+        allItemsStorage
     }
 
     var selectedItems: [CleanableItem] {
@@ -112,7 +205,7 @@ final class ResultsViewModel {
 
     var itemsForCurrentModule: [CleanableItem] {
         guard let moduleID = selectedModuleID else { return [] }
-        return results.first { $0.module == moduleID }?.items ?? []
+        return allItemsStorage.filter { $0.category == moduleID }
     }
 
     // MARK: - AI 加载与显式分析
@@ -152,31 +245,40 @@ final class ResultsViewModel {
                 assessmentStates[item.id] = .notAnalyzed
             }
         }
-        updateVisibleItems()
+        await synchronizeSearchDocuments(for: pairs.map(\.item))
     }
 
     /// 用户点击单项“AI 分析”。缓存命中项不重复请求。
     func analyzeItem(_ item: CleanableItem) async {
         guard let subject = subject(for: item) else { return }
+        let generationAtStart = analysisGeneration
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
-        updateVisibleItems()
+        await synchronizeSearchDocument(for: item, analysisGeneration: generationAtStart)
+        guard generationAtStart == analysisGeneration else { return }
         let states = await aiService.analyze([subject], forceRefresh: false)
+        guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
+            // The post-service generation check is the commit point. Once the
+            // terminal UI state is written, finish its matching index/query
+            // publication even if a later cancel arrives during that sync.
+            await synchronizeSearchDocument(for: item)
         }
-        updateVisibleItems()
     }
 
     /// 用户点击“AI 重新检查”：强制联网，失败保留旧结果。
     func reanalyzeItem(_ item: CleanableItem) async {
         guard let subject = subject(for: item) else { return }
+        let generationAtStart = analysisGeneration
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
-        updateVisibleItems()
+        await synchronizeSearchDocument(for: item, analysisGeneration: generationAtStart)
+        guard generationAtStart == analysisGeneration else { return }
         let states = await aiService.analyze([subject], forceRefresh: true)
+        guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
+            await synchronizeSearchDocument(for: item)
         }
-        updateVisibleItems()
     }
 
     /// 用户点击批量按钮：每次最多分析下一批 10 个未判断项，
@@ -202,7 +304,11 @@ final class ResultsViewModel {
         for (item, _) in pairs {
             assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         }
-        updateVisibleItems()
+        await synchronizeSearchDocuments(
+            for: pairs.map(\.item),
+            analysisGeneration: generationAtStart
+        )
+        guard generationAtStart == analysisGeneration else { return }
 
         let states = await aiService.analyze(pairs.map(\.subject), forceRefresh: false)
         guard generationAtStart == analysisGeneration else { return }
@@ -215,12 +321,16 @@ final class ResultsViewModel {
         }
         isBatchAnalyzing = false
         batchAnalyzingItemIDs.removeAll()
-        updateVisibleItems()
+        await synchronizeSearchDocuments(for: pairs.map(\.item))
     }
 
     /// 用户取消批量分析：停止后续批次。
     func cancelAIAnalysis() async {
         analysisGeneration &+= 1
+        let loadingIDs = Set(assessmentStates.compactMap { id, state in
+            if case .loading = state { return id }
+            return nil
+        })
         isBatchAnalyzing = false
         batchAnalyzingItemIDs.removeAll()
         for (id, state) in assessmentStates {
@@ -228,8 +338,10 @@ final class ResultsViewModel {
                 assessmentStates[id] = previous.map { .cached($0) } ?? .notAnalyzed
             }
         }
-        updateVisibleItems()
         await aiService.cancelCurrentAnalysis()
+        await synchronizeSearchDocuments(
+            for: allItemsStorage.filter { loadingIDs.contains($0.id) }
+        )
     }
 
     // MARK: - 本地可执行性（仅用于展示，执行时 guard 仍是最终裁决）
@@ -244,14 +356,48 @@ final class ResultsViewModel {
     // MARK: - 搜索引擎接入
 
     /// 测试入口：跳过 150ms debounce 立即重算可见条目。
-    func updateSearchResultsImmediatelyForTesting() {
-        searchTask?.cancel()
-        updateVisibleItems()
+    func updateSearchResultsImmediatelyForTesting() async {
+        let task = scheduleSearchUpdate(debounced: false)
+        await task?.value
+    }
+
+    /// 确定性等待当前与已被取代的 query task 都退出；不使用 timing sleep。
+    func waitForSearchToSettleForTesting() async {
+        while inFlightSearchTaskCount > 0 {
+            await withCheckedContinuation { searchSettleWaiters.append($0) }
+        }
+    }
+
+    /// Rebuilds the current assessment snapshot off MainActor. A current build
+    /// failure restores the full cached list and leaves the index unready;
+    /// a superseded build never writes UI state.
+    func refreshSearchIndex() async {
+        let task = startSearchIndexBuild()
+        await task.value
+    }
+
+    func waitForSearchIndexBuildForTesting() async {
+        await searchIndexBuildTask?.value
+    }
+
+    func searchIndexMetricsForTesting() async -> ResultSearchIndex.Metrics {
+        await searchIndex.metrics
+    }
+
+    var searchGenerationForTesting: UInt64 {
+        searchGeneration
+    }
+
+    var searchPipelineMetricsForTesting: ResultsSearchPipelineMetrics {
+        ResultsSearchPipelineMetrics(
+            documentBuildCount: searchDocumentBuildCount,
+            itemLookupBuildCount: itemLookupBuildCount
+        )
     }
 
     /// 重置全部搜索与筛选条件；只清筛选，绝不清选择状态。
     func resetFilters() {
-        searchTask?.cancel()
+        isSuppressingSearchScheduling = true
         searchText = ""
         selectedModules = []
         selectedRisks = []
@@ -259,23 +405,49 @@ final class ResultsViewModel {
         selectedAssessmentStatuses = []
         minimumAllocatedSize = nil
         sortMode = .relevance
-        updateVisibleItems()
+        isSuppressingSearchScheduling = false
+        scheduleSearchUpdate()
     }
 
-    /// 输入 150ms debounce；新输入取消上次 search task。
-    private func scheduleSearchUpdate() {
+    /// 捕获 value query 与 generation；用户输入走固定 150ms debounce，
+    /// index-ready requery 与测试入口复用同一提交路径但跳过等待。
+    @discardableResult
+    private func scheduleSearchUpdate(debounced: Bool = true) -> Task<Void, Never>? {
+        guard !isSuppressingSearchScheduling else { return nil }
+        searchGeneration &+= 1
+        let generation = searchGeneration
+        let query = currentSearchQuery
         searchTask?.cancel()
-        searchTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(150))
+        inFlightSearchTaskCount += 1
+        let index = searchIndex
+        let debouncer = searchDebouncer
+        let task = Task { @MainActor [weak self] in
+            defer { self?.searchTaskDidFinish() }
+            if debounced {
+                do {
+                    try await debouncer.wait()
+                } catch {
+                    return
+                }
+            }
             guard !Task.isCancelled else { return }
-            self?.updateVisibleItems()
+            guard let self, await self.waitUntilSearchIndexReady() else { return }
+            guard !Task.isCancelled else { return }
+            let buildGeneration = self.searchIndexBuildGeneration
+            let ids = await index.searchIDs(query)
+            guard !Task.isCancelled,
+                  generation == self.searchGeneration,
+                  self.isSearchIndexReady,
+                  buildGeneration == self.searchIndexBuildGeneration
+            else { return }
+            self.visibleItems = ids.compactMap { self.itemBySearchID[$0] }
         }
+        searchTask = task
+        return task
     }
 
-    /// 纯本地搜索：只读取内存中的事实和已有 AI 状态，
-    /// 不调用 DeepSeek，不读取文件系统，不改变选择状态。
-    private func updateVisibleItems() {
-        let query = ResultSearchQuery(
+    private var currentSearchQuery: ResultSearchQuery {
+        ResultSearchQuery(
             text: searchText,
             modules: selectedModules,
             risks: selectedRisks,
@@ -284,34 +456,204 @@ final class ResultsViewModel {
             minimumAllocatedSize: minimumAllocatedSize,
             sortMode: sortMode
         )
-        let items = allItems
-        let engine = ResultSearchEngine(documents: searchDocuments(for: items))
-        let matched = engine.search(query)
-        let byID = Dictionary(items.map { ($0.id.uuidString, $0) }) { first, _ in first }
-        visibleItems = matched.compactMap { byID[$0.id] }
     }
 
-    /// 由当前事实和已有 AI 状态构建搜索文档。AI 状态变化时重建。
-    private func searchDocuments(for items: [CleanableItem]) -> [SearchDocument] {
-        items.map { item in
-            let assessment = assessmentStates[item.id]?.assessment
-            return SearchDocument(
-                id: item.id.uuidString,
-                basename: (item.path as NSString).lastPathComponent,
-                path: item.path,
-                tags: item.evidenceTags + [item.displayName],
-                bundleIdentifier: nil,
-                aiText: assessment.map {
-                    ([$0.summary, $0.explanation] + $0.evidence).joined(separator: " ")
-                },
-                module: item.category,
-                allocatedSize: item.allocatedSize,
-                risk: assessment?.risk,
-                recommendation: assessment?.recommendation,
-                confidence: assessment?.confidence,
-                assessmentStatus: AssessmentStatus(assessmentStates[item.id])
-            )
+    private func waitUntilSearchIndexReady() async -> Bool {
+        while !isSearchIndexReady {
+            let generation = searchIndexBuildGeneration
+            guard let task = searchIndexBuildTask else { return false }
+            await task.value
+            if isSearchIndexReady { return true }
+            if generation == searchIndexBuildGeneration { return false }
         }
+        return true
+    }
+
+    private func searchTaskDidFinish() {
+        inFlightSearchTaskCount -= 1
+        guard inFlightSearchTaskCount == 0 else { return }
+        let waiters = searchSettleWaiters
+        searchSettleWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume()
+        }
+    }
+
+    private enum IncrementalSearchPreparation {
+        case ready
+        case rebuilt
+        case unavailable
+    }
+
+    /// Waits for the shared build without owning or canceling it. If the
+    /// current build failed, retry the existing detached full-build path with
+    /// the latest assessment snapshot instead of building on MainActor.
+    private func prepareSearchIndexForIncrementalUpdate(
+        analysisGeneration expectedGeneration: UInt64?
+    ) async -> IncrementalSearchPreparation {
+        guard isCurrentAnalysisGeneration(expectedGeneration) else { return .unavailable }
+        if isSearchIndexReady { return .ready }
+        if await waitUntilSearchIndexReady() {
+            return isCurrentAnalysisGeneration(expectedGeneration) ? .ready : .unavailable
+        }
+        guard isCurrentAnalysisGeneration(expectedGeneration) else { return .unavailable }
+        let recovery = startSearchIndexBuild()
+        await recovery.value
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else {
+            return .unavailable
+        }
+        return .rebuilt
+    }
+
+    private func synchronizeSearchDocument(
+        for item: CleanableItem,
+        analysisGeneration expectedGeneration: UInt64? = nil
+    ) async {
+        guard case .ready = await prepareSearchIndexForIncrementalUpdate(
+            analysisGeneration: expectedGeneration
+        ) else { return }
+        guard isCurrentAnalysisGeneration(expectedGeneration) else { return }
+        let id = item.id.uuidString
+        guard let token = await searchIndex.beginIncrementalUpdate(ids: [id])[id],
+              isCurrentAnalysisGeneration(expectedGeneration),
+              isSearchIndexReady
+        else { return }
+        let document = SearchDocumentFactory().makeDocument(
+            item: item,
+            assessmentState: assessmentStates[item.id]
+        )
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
+        let result = await searchIndex.upsertIfCurrent([
+            .init(document: document, token: token),
+        ])
+        guard result.acceptedDocumentCount > 0 else { return }
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
+        let query = scheduleSearchUpdate(debounced: false)
+        await query?.value
+    }
+
+    private func synchronizeSearchDocuments(
+        for items: [CleanableItem],
+        analysisGeneration expectedGeneration: UInt64? = nil
+    ) async {
+        guard !items.isEmpty else { return }
+        guard case .ready = await prepareSearchIndexForIncrementalUpdate(
+            analysisGeneration: expectedGeneration
+        ) else { return }
+        guard isCurrentAnalysisGeneration(expectedGeneration) else { return }
+
+        let tokens = await searchIndex.beginIncrementalUpdate(
+            ids: items.map { $0.id.uuidString }
+        )
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
+
+        let assessmentSnapshot = assessmentStates
+        let detached = Task.detached(priority: .utility) { () -> [SearchDocument]? in
+            do {
+                let factory = SearchDocumentFactory()
+                var documents: [SearchDocument] = []
+                documents.reserveCapacity(items.count)
+                for (offset, item) in items.enumerated() {
+                    if offset.isMultiple(of: 256) {
+                        try Task.checkCancellation()
+                    }
+                    documents.append(factory.makeDocument(
+                        item: item,
+                        assessmentState: assessmentSnapshot[item.id]
+                    ))
+                }
+                try Task.checkCancellation()
+                return documents
+            } catch {
+                return nil
+            }
+        }
+        let documents = await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
+        guard let documents,
+              !Task.isCancelled,
+              isCurrentAnalysisGeneration(expectedGeneration),
+              isSearchIndexReady
+        else { return }
+
+        let updates = documents.compactMap { document in
+            tokens[document.id].map {
+                ResultSearchIndex.IncrementalUpdate(document: document, token: $0)
+            }
+        }
+        let result = await searchIndex.upsertIfCurrent(updates)
+        guard result.acceptedDocumentCount > 0 else { return }
+        guard isCurrentAnalysisGeneration(expectedGeneration), isSearchIndexReady else { return }
+        let query = scheduleSearchUpdate(debounced: false)
+        await query?.value
+    }
+
+    private func isCurrentAnalysisGeneration(_ expectedGeneration: UInt64?) -> Bool {
+        expectedGeneration.map { $0 == analysisGeneration } ?? true
+    }
+
+    @discardableResult
+    private func startSearchIndexBuild() -> Task<Void, Never> {
+        searchIndexBuildGeneration &+= 1
+        let generation = searchIndexBuildGeneration
+        searchIndexBuildTask?.cancel()
+        isSearchIndexReady = false
+        searchDocumentBuildCount += 1
+
+        let items = allItemsStorage
+        let assessmentSnapshot = assessmentStates
+        let builder = searchDocumentBuilder
+        let index = searchIndex
+        let task = Task { @MainActor [weak self] in
+            await index.beginFullBuild(generation: generation)
+            guard let self,
+                  !Task.isCancelled,
+                  generation == self.searchIndexBuildGeneration
+            else { return }
+
+            let detached = Task.detached(priority: .userInitiated) { () -> [SearchDocument]? in
+                do {
+                    try Task.checkCancellation()
+                    let documents = try await builder.makeDocuments(
+                        items: items,
+                        assessmentStates: assessmentSnapshot
+                    )
+                    try Task.checkCancellation()
+                    return documents
+                } catch {
+                    return nil
+                }
+            }
+            let documents = await withTaskCancellationHandler {
+                await detached.value
+            } onCancel: {
+                detached.cancel()
+            }
+
+            guard generation == self.searchIndexBuildGeneration else { return }
+            guard !Task.isCancelled, let documents else {
+                self.isSearchIndexReady = false
+                self.visibleItems = self.allItemsStorage
+                return
+            }
+
+            let accepted = await index.replaceAll(documents, generation: generation)
+            guard generation == self.searchIndexBuildGeneration else { return }
+            guard !Task.isCancelled, accepted else {
+                self.isSearchIndexReady = false
+                self.visibleItems = self.allItemsStorage
+                return
+            }
+
+            self.isSearchIndexReady = true
+            let queryTask = self.scheduleSearchUpdate(debounced: false)
+            await queryTask?.value
+        }
+        searchIndexBuildTask = task
+        return task
     }
 
     // MARK: - 私有
@@ -329,24 +671,47 @@ final class ResultsViewModel {
 
     // MARK: - 选择操作
 
+    private func isBulkSelectable(_ item: CleanableItem) -> Bool {
+        Self.isLocallyExecutable(item)
+            && CleanupSelectionPolicy.isBulkEligible(item)
+            && protectedZone(for: item) == nil
+    }
+
+    private func bulkEligibleItems(for moduleID: ModuleIdentifier) -> [CleanableItem] {
+        let items = allItemsStorage.filter { $0.category == moduleID }
+        return items.filter(isBulkSelectable)
+    }
+
+    func hasBulkEligibleItems(for moduleID: ModuleIdentifier) -> Bool {
+        !bulkEligibleItems(for: moduleID).isEmpty
+    }
+
+    func allBulkEligibleSelected(for moduleID: ModuleIdentifier) -> Bool {
+        let items = bulkEligibleItems(for: moduleID)
+        return !items.isEmpty && items.allSatisfy { selectedItemIDs.contains($0.id) }
+    }
+
     func toggleModule(_ moduleID: ModuleIdentifier) {
-        let items = results.first { $0.module == moduleID }?.items ?? []
-        let allSelected = items.allSatisfy { selectedItemIDs.contains($0.id) }
-        if allSelected {
-            for item in items {
+        let eligibleItems = bulkEligibleItems(for: moduleID)
+        guard !eligibleItems.isEmpty else { return }
+        if allBulkEligibleSelected(for: moduleID) {
+            for item in eligibleItems {
                 selectedItemIDs.remove(item.id)
             }
         } else {
-            for item in items {
-                // 本地不可执行的项不自动全选
-                if Self.isLocallyExecutable(item) {
-                    selectedItemIDs.insert(item.id)
-                }
+            for item in eligibleItems {
+                selectedItemIDs.insert(item.id)
             }
         }
     }
 
     func toggleItem(_ item: CleanableItem) {
+        // 已被选中的父条目包含的子条目禁用勾选（清理时只删父目录一次）
+        guard !isIncludedBySelectedParent(item) else { return }
+        // 受保护子树下的大文件由专门模块负责，删除一定会被 guard 拒绝
+        guard protectedZone(for: item) == nil else { return }
+        // 只作说明的条目（容器数据卷、未运行的运行时等）不可勾选
+        guard isSelectable(item) else { return }
         if selectedItemIDs.contains(item.id) {
             selectedItemIDs.remove(item.id)
         } else {
@@ -354,12 +719,12 @@ final class ResultsViewModel {
         }
     }
 
-    /// 用户主动点击“全选可清理项”。只选择本地可执行性检查通过的项，
-    /// 不依据 AI 结论或静态推荐。
+    /// 用户主动点击“全选可清理项”。只选择 Core 批量资格与本地可执行性
+    /// 检查都通过的项，不依据 AI 结论或静态推荐。
     func selectAllEligible() {
         selectedItemIDs = CleanupSelectionPolicy.selectAll(
             from: allItems,
-            isEligible: Self.isLocallyExecutable
+            isEligible: isBulkSelectable
         )
     }
 
@@ -369,5 +734,28 @@ final class ResultsViewModel {
 
     func isSelected(_ item: CleanableItem) -> Bool {
         selectedItemIDs.contains(item.id)
+    }
+
+    /// 条目是否允许勾选（说明条目不允许）。
+    func isSelectable(_ item: CleanableItem) -> Bool {
+        CleanupSelectionPolicy.isSelectable(item)
+    }
+
+    /// 大文件条目所在的受保护子树；其他模块的条目始终返回 nil。
+    func protectedZone(for item: CleanableItem) -> LargeFileProtectedZone? {
+        guard item.category == .largeFiles else { return nil }
+        return largeFileProtectedZones.first { zone in
+            item.path == zone.path || item.path.hasPrefix(zone.path + "/")
+        }
+    }
+
+    /// 模块扫描中未能读取的位置；模块标题据此显示“N 处未能读取”。
+    func scanIssues(for module: ModuleIdentifier) -> [ScanIssue] {
+        results.first { $0.module == module }?.issues ?? []
+    }
+
+    /// 条目路径是否被另一已选条目覆盖（如 Rust incremental 子条目的父 target）。
+    func isIncludedBySelectedParent(_ item: CleanableItem) -> Bool {
+        CandidateCoverage.coveringItem(of: item, in: selectedItems) != nil
     }
 }

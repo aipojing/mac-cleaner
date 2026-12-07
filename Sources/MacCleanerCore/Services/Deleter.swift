@@ -4,13 +4,16 @@ import Darwin
 public struct Deleter: Sendable {
     private let policyCatalog: any DeletionPolicyProviding
     private let identityProvider: any FileIdentityProviding
+    private let executor: any SecureDeletionExecuting
 
     public init(
         policyCatalog: any DeletionPolicyProviding = DeletionPolicyCatalog(),
-        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        executor: any SecureDeletionExecuting = SecureDeletionExecutor()
     ) {
         self.policyCatalog = policyCatalog
         self.identityProvider = identityProvider
+        self.executor = executor
     }
 
     public func delete(
@@ -23,7 +26,6 @@ public struct Deleter: Sendable {
         var deleted: [CleanedItem] = []
         var failed: [FailedItem] = []
         let total = items.count
-        let fm = FileManager.default
 
         // 按模块取删除策略，构造执行层 guard。AI 层没有 policy 写入口。
         let policy = policyCatalog.policy(for: module)
@@ -37,98 +39,83 @@ public struct Deleter: Sendable {
         for (index, item) in items.enumerated() {
             onProgress?(item.displayName, index + 1, total)
 
-            // 执行前（含 dry-run）统一验证：允许根、受保护路径、
-            // 符号链接、扫描后身份是否变化，以及强制模块的内容漂移。
-            // 失败只记录，不降级删除。
-            switch validate(item, with: guardrail, enforceContentDrift: policy.rejectOnContentDrift) {
+            let target: DeletionGuard.ValidatedTarget
+            switch validate(item, with: guardrail, delegatedSubtrees: policy.delegatedSubtrees) {
             case .failure(let failure):
                 failed.append(failure)
                 continue
-            case .success:
-                break
+            case .success(let validatedTarget):
+                target = validatedTarget
             }
 
             if dryRun {
-                deleted.append(CleanedItem(path: item.path, size: item.size))
-                continue
-            }
-
-            // 真正执行前再验证一次身份：校验与删除之间目标可能被替换，
-            // 缩小路径替换竞态窗口；失败同样只记录不删除。
-            // 删除直接使用本次验证返回的规范化路径（父目录符号链接已解析），
-            // 避免校验与删除各做一次路径解析导致删除被重定向。
-            // 这只能缩小 TOCTOU 窗口而非消除；彻底方案需基于目录 fd 的
-            // unlinkat（当前未实现）。
-            let executionPath: String
-            switch validate(item, with: guardrail, enforceContentDrift: policy.rejectOnContentDrift) {
-            case .failure(let failure):
-                failed.append(failure)
-                continue
-            case .success(let canonicalPath):
-                executionPath = canonicalPath
-            }
-
-            do {
-                if useTrash {
-                    try fm.trashItem(at: URL(fileURLWithPath: executionPath), resultingItemURL: nil)
-                } else {
-                    try fm.removeItem(atPath: executionPath)
+                if policy.rejectOnContentDrift,
+                   contentDrifted(item, at: target.canonicalPath) {
+                    failed.append(FailedItem(
+                        path: item.path,
+                        error: "文件内容在扫描后已变化（修改时间或大小不一致）",
+                        reason: .contentModified,
+                        expectedSize: item.size
+                    ))
+                    continue
                 }
+                deleted.append(.previewed(path: item.path, expectedSize: item.size))
+                continue
+            }
 
-                // 删除后验证：确认目标已不存在
-                let verified = !fm.fileExists(atPath: executionPath)
-                // 移到废纸篓的文件还占用磁盘空间，直到用户清空废纸篓
-                let freed = useTrash ? Int64(0) : (verified ? item.size : 0)
-                deleted.append(CleanedItem(
-                    path: item.path,
-                    expectedSize: item.size,
-                    actualFreed: freed,
-                    verified: verified,
-                    movedToTrash: useTrash
-                ))
-            } catch {
-                let reason = classifyDeletionError(error)
-                failed.append(FailedItem(
-                    path: item.path,
-                    error: error.localizedDescription,
-                    reason: reason,
-                    expectedSize: item.size
-                ))
+            let fingerprint: DeletionContentFingerprint?
+            if policy.rejectOnContentDrift,
+               let modificationNanoseconds = item.recordedModificationNanoseconds,
+               let logicalSize = item.recordedContentSize {
+                fingerprint = DeletionContentFingerprint(
+                    modificationNanoseconds: modificationNanoseconds,
+                    logicalSize: logicalSize
+                )
+            } else {
+                fingerprint = nil
+            }
+            switch executor.execute(
+                target: target,
+                expectedSize: item.size,
+                expectedFingerprint: fingerprint,
+                mode: useTrash ? .trash : .permanent
+            ) {
+            case .cleaned(let cleanedItem):
+                deleted.append(cleanedItem)
+            case .failed(let failedItem):
+                failed.append(failedItem)
             }
         }
-
-        let expectedSize = items.reduce(Int64(0)) { $0 + $1.size }
-        let actualFreed = deleted.reduce(Int64(0)) { $0 + $1.actualFreed }
 
         return CleanupReport(
             module: module,
             deletedItems: deleted,
             failedItems: failed,
-            dryRun: dryRun,
-            expectedSize: expectedSize,
-            actualFreed: actualFreed
+            dryRun: dryRun
         )
     }
 
-    /// 单条目验证结果：成功给出用于执行删除的规范化路径，失败给出 FailedItem。
+    /// 单条目验证结果：成功给出用于 fd-relative 执行的绑定目标。
     private enum ValidationOutcome {
-        case success(String)
+        case success(DeletionGuard.ValidatedTarget)
         case failure(FailedItem)
     }
 
-    /// 验证单个条目；成功返回用于执行删除的规范化路径，失败返回 FailedItem。
     private func validate(
         _ item: CleanableItem,
         with guardrail: DeletionGuard,
-        enforceContentDrift: Bool
+        delegatedSubtrees: [LargeFileProtectedZone]
     ) -> ValidationOutcome {
         let target: DeletionGuard.ValidatedTarget
         do {
             target = try guardrail.validatedTarget(path: item.path, expectedIdentity: item.fileIdentity)
         } catch let guardError as DeletionGuardError {
+            let zone = guardError == .protectedSubtree
+                ? delegatedZone(containing: item.path, in: delegatedSubtrees)
+                : nil
             return .failure(FailedItem(
                 path: item.path,
-                error: Self.describe(guardError),
+                error: zone?.rejectionMessage ?? Self.describe(guardError),
                 reason: Self.reason(for: guardError),
                 expectedSize: item.size
             ))
@@ -141,18 +128,30 @@ public struct Deleter: Sendable {
             ))
         }
 
-        // 内容漂移检测：身份（device/inode）未变不代表内容未变，
-        // 文件可能在扫描后被原地改写。只对策略开启的模块（large-files）强制。
-        if enforceContentDrift, contentDrifted(item, at: target.canonicalPath) {
-            return .failure(FailedItem(
-                path: item.path,
-                error: "文件内容在扫描后已变化（修改时间或大小不一致）",
-                reason: .contentModified,
-                expectedSize: item.size
-            ))
-        }
+        return .success(target)
+    }
 
-        return .success(target.canonicalPath)
+    /// 被受保护子树拒绝的目标若属于转交给专门模块的子树，返回该子树，
+    /// 用于让失败信息指向对应模块。与 guard 一样在解析后的路径空间比较。
+    private func delegatedZone(
+        containing path: String,
+        in zones: [LargeFileProtectedZone]
+    ) -> LargeFileProtectedZone? {
+        guard !zones.isEmpty else { return nil }
+        let candidates = [path, canonicalized(path)]
+        return zones.first { zone in
+            let roots = [zone.path, identityProvider.resolvedPath(zone.path)]
+            return roots.contains { root in
+                candidates.contains { LargeFileProtection.isInside(root: root, path: $0) }
+            }
+        }
+    }
+
+    /// 父目录解析符号链接后的路径（与 guard 的比较空间一致）；失败时原样返回。
+    private func canonicalized(_ path: String) -> String {
+        let standardized = URL(fileURLWithPath: path).standardizedFileURL.path
+        guard let parent = try? identityProvider.canonicalParent(of: standardized) else { return standardized }
+        return (parent as NSString).appendingPathComponent((standardized as NSString).lastPathComponent)
     }
 
     /// 对验证过的规范化路径重新 lstat，比对扫描时记录的 mtime（纳秒）与 size。
@@ -176,7 +175,7 @@ public struct Deleter: Sendable {
         switch error {
         case .targetMissing:
             return .notFound
-        case .outsideAllowedRoots, .protectedRoot, .protectedSubtree, .symbolicLink:
+        case .invalidFinalComponent, .outsideAllowedRoots, .protectedRoot, .protectedSubtree, .symbolicLink:
             return .unsafeTarget
         case .identityChanged:
             return .identityChanged
@@ -187,6 +186,8 @@ public struct Deleter: Sendable {
 
     private static func describe(_ error: DeletionGuardError) -> String {
         switch error {
+        case .invalidFinalComponent:
+            return "目标路径的最终组件不安全"
         case .targetMissing:
             return "目标不存在或无法访问"
         case .outsideAllowedRoots:
@@ -204,26 +205,4 @@ public struct Deleter: Sendable {
         }
     }
 
-    private func classifyDeletionError(_ error: Error) -> FailureReason {
-        let nsError = error as NSError
-        switch nsError.code {
-        case NSFileWriteNoPermissionError, CocoaError.fileWriteNoPermission.rawValue:
-            return .permissionDenied
-        case NSFileNoSuchFileError, CocoaError.fileNoSuchFile.rawValue,
-             CocoaError.fileReadNoSuchFile.rawValue:
-            return .notFound
-        default:
-            let desc = error.localizedDescription.lowercased()
-            if desc.contains("permission") || desc.contains("not permitted") {
-                return .permissionDenied
-            }
-            if desc.contains("busy") || desc.contains("in use") || desc.contains("locked") {
-                return .fileInUse
-            }
-            if desc.contains("no space") {
-                return .diskFull
-            }
-            return .unknown
-        }
-    }
 }

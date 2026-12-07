@@ -6,11 +6,28 @@ public struct AndroidSDKModule: CleanerModule {
     public let description = "旧版 platforms/build-tools/NDK/system-images/AVD"
 
     private let scanner = DiskScanner()
-    private let home = DiskScanner.homeDirectory
+    private let home: String
+    private let environment: [String: String]
     private let identityProvider: any FileIdentityProviding
 
-    public init(identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()) {
+    public init(
+        homeDirectory: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+    ) {
+        self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
+        self.environment = environment
         self.identityProvider = identityProvider
+    }
+
+    public var directorySizeRoots: [String] {
+        let sdkSubdirectories = ["platforms", "build-tools", "ndk", "cmake", "system-images"]
+        return Self.sdkRootCandidates(home: home, environment: environment).flatMap { root in
+            sdkSubdirectories.map { "\(root)/\($0)" }
+        } + [
+            "\(home)/.android/avd",
+            "\(home)/.android/cache",
+        ]
     }
 
     /// SDK 根目录候选列表。扫描与删除策略共用同一份来源，
@@ -37,13 +54,13 @@ public struct AndroidSDKModule: CleanerModule {
         let limiter = context.fileTaskLimiter
 
         let items = await withTaskGroup(of: [CleanableItem].self) { group in
-            group.addTask { (try? await limiter.withPermit { self.scanPlatforms() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanBuildTools() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanNDK() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanCMake() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanSystemImages() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanAVD() }) ?? [] }
-            group.addTask { (try? await limiter.withPermit { self.scanAndroidCache() }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanPlatforms(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanBuildTools(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanNDK(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanCMake(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanSystemImages(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanAVD(context: context) }) ?? [] }
+            group.addTask { (try? await limiter.withPermit { try await self.scanAndroidCache(context: context) }) ?? [] }
 
             var all: [CleanableItem] = []
             for await batch in group {
@@ -63,20 +80,22 @@ public struct AndroidSDKModule: CleanerModule {
     }
 
     public func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
-        Deleter().delete(items: items, module: .androidSDK, dryRun: dryRun, useTrash: false)
+        let catalog = DeletionPolicyCatalog(home: home, androidEnvironment: environment)
+        return Deleter(policyCatalog: catalog, identityProvider: identityProvider)
+            .delete(items: items, module: .androidSDK, dryRun: dryRun, useTrash: false)
     }
 
     // MARK: - SDK Root Discovery
 
     /// 按优先级查找 Android SDK 根目录
     func findSDKRoot() -> String? {
-        Self.sdkRootCandidates(home: home)
+        Self.sdkRootCandidates(home: home, environment: environment)
             .first { scanner.directoryExists(at: $0) }
     }
 
     // MARK: - Platforms (android-XX)
 
-    private func scanPlatforms() -> [CleanableItem] {
+    private func scanPlatforms(context: ScanContext) async throws -> [CleanableItem] {
         guard let sdkRoot = findSDKRoot() else { return [] }
         let platformsPath = "\(sdkRoot)/platforms"
         guard scanner.directoryExists(at: platformsPath) else { return [] }
@@ -89,26 +108,26 @@ public struct AndroidSDKModule: CleanerModule {
         }
 
         guard !parsed.isEmpty else { return [] }
-        let sizes = scanner.directorySizesBatch(paths: parsed.map(\.path))
+        var items: [CleanableItem] = []
+        for entry in parsed {
+            let size = try await context.directoryMeasurement(at: entry.path).allocatedBytes
+            guard size > 0 else { continue }
 
-        return parsed.compactMap { entry in
-            let size = sizes[entry.path] ?? 0
-            guard size > 0 else { return nil }
-
-            return CleanableItem(
+            items.append(CleanableItem(
                 path: entry.path,
                 displayName: "Android Platform \(entry.name)",
                 size: size,
                 category: .androidSDK,
                 subcategory: "platforms",
                 evidenceTags: ["cache", "developer-tool", "android"]
-            )
+            ))
         }
+        return items
     }
 
     // MARK: - Build Tools
 
-    private func scanBuildTools() -> [CleanableItem] {
+    private func scanBuildTools(context: ScanContext) async throws -> [CleanableItem] {
         guard let sdkRoot = findSDKRoot() else { return [] }
         let buildToolsPath = "\(sdkRoot)/build-tools"
         guard scanner.directoryExists(at: buildToolsPath) else { return [] }
@@ -121,26 +140,26 @@ public struct AndroidSDKModule: CleanerModule {
         }
 
         guard !parsed.isEmpty else { return [] }
-        let sizes = scanner.directorySizesBatch(paths: parsed.map(\.path))
+        var items: [CleanableItem] = []
+        for entry in parsed {
+            let size = try await context.directoryMeasurement(at: entry.path).allocatedBytes
+            guard size > 0 else { continue }
 
-        return parsed.compactMap { entry in
-            let size = sizes[entry.path] ?? 0
-            guard size > 0 else { return nil }
-
-            return CleanableItem(
+            items.append(CleanableItem(
                 path: entry.path,
                 displayName: "Build Tools \(entry.name)",
                 size: size,
                 category: .androidSDK,
                 subcategory: "build-tools",
                 evidenceTags: ["cache", "developer-tool", "android"]
-            )
+            ))
         }
+        return items
     }
 
     // MARK: - NDK
 
-    private func scanNDK() -> [CleanableItem] {
+    private func scanNDK(context: ScanContext) async throws -> [CleanableItem] {
         guard let sdkRoot = findSDKRoot() else { return [] }
         let ndkPath = "\(sdkRoot)/ndk"
         guard scanner.directoryExists(at: ndkPath) else { return [] }
@@ -153,26 +172,26 @@ public struct AndroidSDKModule: CleanerModule {
         }
 
         guard !parsed.isEmpty else { return [] }
-        let sizes = scanner.directorySizesBatch(paths: parsed.map(\.path))
+        var items: [CleanableItem] = []
+        for entry in parsed {
+            let size = try await context.directoryMeasurement(at: entry.path).allocatedBytes
+            guard size > 0 else { continue }
 
-        return parsed.compactMap { entry in
-            let size = sizes[entry.path] ?? 0
-            guard size > 0 else { return nil }
-
-            return CleanableItem(
+            items.append(CleanableItem(
                 path: entry.path,
                 displayName: "NDK \(entry.name)",
                 size: size,
                 category: .androidSDK,
                 subcategory: "ndk",
                 evidenceTags: ["cache", "developer-tool", "android"]
-            )
+            ))
         }
+        return items
     }
 
     // MARK: - CMake
 
-    private func scanCMake() -> [CleanableItem] {
+    private func scanCMake(context: ScanContext) async throws -> [CleanableItem] {
         guard let sdkRoot = findSDKRoot() else { return [] }
         let cmakePath = "\(sdkRoot)/cmake"
         guard scanner.directoryExists(at: cmakePath) else { return [] }
@@ -185,26 +204,26 @@ public struct AndroidSDKModule: CleanerModule {
         }
 
         guard parsed.count >= 2 else { return [] }
-        let sizes = scanner.directorySizesBatch(paths: parsed.map(\.path))
+        var items: [CleanableItem] = []
+        for entry in parsed {
+            let size = try await context.directoryMeasurement(at: entry.path).allocatedBytes
+            guard size > 0 else { continue }
 
-        return parsed.compactMap { entry in
-            let size = sizes[entry.path] ?? 0
-            guard size > 0 else { return nil }
-
-            return CleanableItem(
+            items.append(CleanableItem(
                 path: entry.path,
                 displayName: "CMake \(entry.name)",
                 size: size,
                 category: .androidSDK,
                 subcategory: "cmake",
                 evidenceTags: ["cache", "developer-tool", "android"]
-            )
+            ))
         }
+        return items
     }
 
     // MARK: - System Images (emulator images)
 
-    private func scanSystemImages() -> [CleanableItem] {
+    private func scanSystemImages(context: ScanContext) async throws -> [CleanableItem] {
         guard let sdkRoot = findSDKRoot() else { return [] }
         let sysImgPath = "\(sdkRoot)/system-images"
         guard scanner.directoryExists(at: sysImgPath) else { return [] }
@@ -217,7 +236,7 @@ public struct AndroidSDKModule: CleanerModule {
             let apiName = (apiDir as NSString).lastPathComponent
             guard parseAPILevel(from: apiName) != nil else { continue }
 
-            let size = scanner.directorySize(at: apiDir)
+            let size = try await context.directoryMeasurement(at: apiDir).allocatedBytes
             guard size > 0 else { continue }
 
             items.append(CleanableItem(
@@ -235,36 +254,36 @@ public struct AndroidSDKModule: CleanerModule {
 
     // MARK: - AVD (Android Virtual Devices)
 
-    private func scanAVD() -> [CleanableItem] {
+    private func scanAVD(context: ScanContext) async throws -> [CleanableItem] {
         let avdPath = "\(home)/.android/avd"
         guard scanner.directoryExists(at: avdPath) else { return [] }
 
         let dirs = scanner.subdirectories(at: avdPath)
-        let sizes = scanner.directorySizesBatch(paths: dirs)
-
-        return dirs.compactMap { dir in
-            let size = sizes[dir] ?? 0
-            guard size > 0 else { return nil }
+        var items: [CleanableItem] = []
+        for dir in dirs {
+            let size = try await context.directoryMeasurement(at: dir).allocatedBytes
+            guard size > 0 else { continue }
             let name = (dir as NSString).lastPathComponent
                 .replacingOccurrences(of: ".avd", with: "")
 
-            return CleanableItem(
+            items.append(CleanableItem(
                 path: dir,
                 displayName: "AVD 虚拟设备 \(name)",
                 size: size,
                 category: .androidSDK,
                 subcategory: "avd",
                 evidenceTags: ["cache", "developer-tool", "android"]
-            )
+            ))
         }
+        return items
     }
 
     // MARK: - .android/cache
 
-    private func scanAndroidCache() -> [CleanableItem] {
+    private func scanAndroidCache(context: ScanContext) async throws -> [CleanableItem] {
         let cachePath = "\(home)/.android/cache"
         guard scanner.directoryExists(at: cachePath) else { return [] }
-        let size = scanner.directorySize(at: cachePath)
+        let size = try await context.directoryMeasurement(at: cachePath).allocatedBytes
         guard size > 0 else { return [] }
 
         return [CleanableItem(

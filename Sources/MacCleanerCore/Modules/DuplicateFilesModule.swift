@@ -12,6 +12,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
     private let identityProvider: any FileIdentityProviding
     private let hashCache: FileHashCache?
     private let deleter: Deleter
+    private let traversalExecutor: FileTraversalExecutor
     /// 最近一次扫描的组记录，供 clean 做执行层不变量与漂移校验。
     private let scanRegistry = DuplicateScanRegistry()
 
@@ -33,6 +34,28 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         hashCache: FileHashCache? = nil,
         deleter: Deleter = Deleter()
     ) {
+        self.init(
+            scanRoot: scanRoot,
+            minSize: minSize,
+            hasher: hasher,
+            skipDirectories: skipDirectories,
+            identityProvider: identityProvider,
+            hashCache: hashCache,
+            deleter: deleter,
+            traversalExecutor: .shared
+        )
+    }
+
+    package init(
+        scanRoot: String = DiskScanner.homeDirectory,
+        minSize: Int64 = 1024,
+        hasher: FileHasher = FileHasher(),
+        skipDirectories: Set<String>? = nil,
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        hashCache: FileHashCache? = nil,
+        deleter: Deleter = Deleter(),
+        traversalExecutor: FileTraversalExecutor
+    ) {
         self.scanRoot = scanRoot
         self.minSize = minSize
         self.hasher = hasher
@@ -40,6 +63,11 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         self.identityProvider = identityProvider
         self.hashCache = hashCache
         self.deleter = deleter
+        self.traversalExecutor = traversalExecutor
+    }
+
+    var usesSharedTraversalExecutor: Bool {
+        traversalExecutor === FileTraversalExecutor.shared
     }
 
     public func isAvailable() -> Bool { true }
@@ -186,9 +214,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
             module: .duplicateFiles,
             deletedItems: report.deletedItems,
             failedItems: report.failedItems + rejected,
-            dryRun: dryRun,
-            expectedSize: items.reduce(Int64(0)) { $0 + $1.size },
-            actualFreed: report.actualFreed
+            dryRun: dryRun
         )
     }
 
@@ -217,7 +243,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
     // MARK: - Phase 1: 大小分桶
 
     private func groupFilesBySize() async throws -> [Int64: [FileMetadata]] {
-        try await FTSTraversalGate.withPermit {
+        try await traversalExecutor.run { cancellation in
             let cPath = scanRoot.withCString { strdup($0) }
             guard let cPath else { return [:] }
             defer { free(cPath) }
@@ -231,7 +257,8 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
             var groups: [Int64: [FileMetadata]] = [:]
 
             while let entry = fts_read(fts) {
-                if Task.isCancelled { throw CancellationError() }
+                traversalExecutor.didReadTraversalEntry(cancellation)
+                try cancellation.checkCancellation()
 
                 if entry.pointee.fts_info == FTS_D {
                     let dirPath = String(cString: entry.pointee.fts_path)

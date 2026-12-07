@@ -24,6 +24,16 @@ public final class ScanProgress: Sendable {
         }
     }
 
+    /// 与 `report(path:)` 相同，但只在真正要更新展示路径时才把 C 字符串转换成 `String`，
+    /// 供 fts 热路径按目录上报，避免每次调用都分配字符串。
+    public func report(pathPointer: UnsafePointer<CChar>) {
+        let count = _counter.wrappingIncrementThenLoad(ordering: .relaxed)
+        if count % 200 == 0 {
+            let path = String(cString: pathPointer)
+            _path.withLock { $0 = path }
+        }
+    }
+
     public func reset() {
         _path.withLock { $0 = "" }
         _counter.store(0, ordering: .relaxed)
