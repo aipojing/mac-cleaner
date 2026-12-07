@@ -72,4 +72,10 @@ struct ResultsContainerRuntimeTests {
         #expect(summary.notes == report.notes)
         #expect(summary.actualFreed == 8)
     }
+
+    @Test("虚拟路径的容器条目不提供在访达中显示")
+    func virtualPathsCannotBeRevealed() {
+        #expect(!ItemRowView.canReveal(path: ContainerRuntimeItem.path(context: "colima", action: .buildCache)))
+        #expect(ItemRowView.canReveal(path: "/Users/someone/.docker/buildx"))
+    }
 }

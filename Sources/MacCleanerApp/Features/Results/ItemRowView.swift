@@ -85,6 +85,7 @@ struct ItemRowView: View {
                 SizeLabel(bytes: item.size)
                     .frame(minWidth: 70, alignment: .trailing)
 
+                // 容器运行时等条目的路径是虚拟标识，磁盘上没有对应位置；保留占位以对齐列。
                 Button {
                     revealInFinder()
                 } label: {
@@ -93,6 +94,9 @@ struct ItemRowView: View {
                 }
                 .buttonStyle(.plain)
                 .help("在 Finder 中显示")
+                .opacity(Self.canReveal(path: item.path) ? 1 : 0)
+                .disabled(!Self.canReveal(path: item.path))
+                .accessibilityHidden(!Self.canReveal(path: item.path))
             }
             .contentShape(Rectangle())
             .onTapGesture {
@@ -190,6 +194,11 @@ struct ItemRowView: View {
             return "~" + item.path.dropFirst(home.count)
         }
         return item.path
+    }
+
+    /// 只有文件系统绝对路径才能在访达中定位。
+    static func canReveal(path: String) -> Bool {
+        path.hasPrefix("/")
     }
 
     private func revealInFinder() {
