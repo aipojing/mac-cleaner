@@ -123,6 +123,17 @@ struct ScanView: View {
                 .frame(width: 320, alignment: .leading)
                 .animation(.none, value: shortScanPath)
 
+            if viewModel.isScanStalled {
+                Label(
+                    "扫描在此处停留较久，可能在等待系统授权弹窗，请检查是否有被其他窗口遮挡的授权请求",
+                    systemImage: "hand.raised"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .frame(width: 320, alignment: .leading)
+                .fixedSize(horizontal: false, vertical: true)
+            }
+
             // 大文件实时候选预览（只读，扫描完成后才进入既有结果与清理流程）
             if viewModel.isLargeFileScan && !viewModel.liveLargeFileItems.isEmpty {
                 liveLargeFilePreview

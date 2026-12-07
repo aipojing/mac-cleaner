@@ -4,6 +4,32 @@ import os.log
 
 private let logger = Logger(subsystem: "com.maccleaner.app", category: "Scan")
 
+/// 判定扫描是否停滞：当前路径超过阈值没有变化。
+/// 遍历线程被系统隐私授权弹窗阻塞时路径不再前进，界面据此提示用户查看弹窗。
+struct ScanStallDetector: Equatable {
+    static let threshold: TimeInterval = 20
+
+    private let lastPath: String
+    private let lastChange: Date
+
+    init(now: Date) {
+        self.init(lastPath: "", lastChange: now)
+    }
+
+    private init(lastPath: String, lastChange: Date) {
+        self.lastPath = lastPath
+        self.lastChange = lastChange
+    }
+
+    func observing(path: String, now: Date) -> ScanStallDetector {
+        path == lastPath ? self : ScanStallDetector(lastPath: path, lastChange: now)
+    }
+
+    func isStalled(now: Date) -> Bool {
+        now.timeIntervalSince(lastChange) >= Self.threshold
+    }
+}
+
 @Observable
 @MainActor
 final class ScanViewModel {
@@ -24,6 +50,8 @@ final class ScanViewModel {
     var completedModules: [ModuleIdentifier] = []
     var totalDiscoveredSize: Int64 = 0
     var currentScanPath: String = ""
+    /// 扫描路径长时间没有变化（常见原因：系统授权弹窗被其他窗口遮挡）。
+    var isScanStalled = false
 
     /// 单模块大文件扫描进行中的实时状态；扫描结束/取消/重置时清空。
     var liveLargeFileItems: [CleanableItem] = []
@@ -72,11 +100,19 @@ final class ScanViewModel {
         logger.notice("startScan()")
 
         // 定期从 ScanProgress 读取当前扫描路径
+        isScanStalled = false
         let pollTask = Task {
+            var stallDetector = ScanStallDetector(now: Date())
             while !Task.isCancelled {
                 let path = ScanProgress.shared.currentPath
                 if !path.isEmpty {
                     currentScanPath = path
+                }
+                let now = Date()
+                stallDetector = stallDetector.observing(path: path, now: now)
+                let stalled = stallDetector.isStalled(now: now)
+                if stalled != isScanStalled {
+                    isScanStalled = stalled
                 }
                 try? await Task.sleep(for: .milliseconds(100))
             }
@@ -217,6 +253,7 @@ final class ScanViewModel {
     private func stopPathPolling() {
         pathPollTask?.cancel()
         pathPollTask = nil
+        isScanStalled = false
     }
 
     /// 只取消本次扫描自己的轮询任务；若引用已被下一次扫描替换则不动，
@@ -225,6 +262,7 @@ final class ScanViewModel {
         task.cancel()
         if pathPollTask == task {
             pathPollTask = nil
+            isScanStalled = false
         }
     }
 
