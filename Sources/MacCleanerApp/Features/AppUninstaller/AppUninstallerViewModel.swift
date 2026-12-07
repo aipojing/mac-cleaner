@@ -37,6 +37,19 @@ final class AppUninstallerViewModel {
         AppUninstallerScanStateEvent
     ) async -> Void
 
+    enum AppListSortMode: String, CaseIterable, Identifiable {
+        case name
+        case size
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .name: return "名称"
+            case .size: return "大小"
+            }
+        }
+    }
+
     enum Phase: Equatable {
         case idle
         case loadingApps
@@ -50,6 +63,7 @@ final class AppUninstallerViewModel {
     var residuals: AppResidualFiles?
     var selectedResidualPaths: Set<String> = []
     var searchText = ""
+    var sortMode: AppListSortMode = .name
     var report: UninstallReport?
     private(set) var applicationSnapshot: ApplicationScanSnapshot?
     private(set) var associationProgressCompleted = 0
@@ -85,11 +99,23 @@ final class AppUninstallerViewModel {
 
     var filteredApps: [InstalledApp] {
         let query = Self.normalizedSearchText(searchText)
-        guard !query.isEmpty else { return apps }
-        return apps.filter { app in
+        guard !query.isEmpty else { return sorted(apps) }
+        return sorted(apps.filter { app in
             [app.name, app.bundleID, app.executableName ?? ""]
                 .contains { Self.normalizedSearchText($0).contains(query) }
+        })
+    }
+
+    /// 名称顺序即扫描给出的顺序；按大小时大的在前，大小相同保持名称顺序。
+    private func sorted(_ apps: [InstalledApp]) -> [InstalledApp] {
+        guard sortMode == .size else { return apps }
+        let sized: [(offset: Int, app: InstalledApp, size: Int64)] = apps.enumerated().map {
+            (offset: $0.offset, app: $0.element, size: displaySize(for: $0.element))
         }
+        let ordered = sized.sorted { lhs, rhs in
+            lhs.size == rhs.size ? lhs.offset < rhs.offset : lhs.size > rhs.size
+        }
+        return ordered.map { $0.app }
     }
 
     var associationProgressText: String? {

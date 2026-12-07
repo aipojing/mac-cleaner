@@ -208,6 +208,19 @@ struct AppUninstallerView: View {
             .padding(8)
             .background(.bar)
 
+            Picker("排序", selection: $viewModel.sortMode) {
+                ForEach(AppUninstallerViewModel.AppListSortMode.allCases) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            .padding(.horizontal, 8)
+            .padding(.bottom, 6)
+            .background(.bar)
+            .help("按名称或按应用及其关联资源的总大小排序")
+
             Divider()
 
             if let progressText = viewModel.associationProgressText {
