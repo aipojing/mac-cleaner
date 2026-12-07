@@ -438,7 +438,7 @@ struct ResultsView: View {
                     ForEach(viewModel.results, id: \.module) { result in
                         Section {
                             if !collapsedModules.contains(result.module) {
-                                ForEach(result.items) { item in
+                                ForEach(viewModel.orderedItems(for: result)) { item in
                                     ItemRowView(
                                         item: item,
                                         isSelected: viewModel.isSelected(item),
@@ -524,11 +524,15 @@ struct ResultsView: View {
             Button {
                 viewModel.toggleModule(result.module)
             } label: {
-                Text(viewModel.allBulkEligibleSelected(for: result.module) ? "取消全选" : "全选")
-                    .font(.caption)
-                    .foregroundStyle(.blue)
+                Label(
+                    viewModel.allBulkEligibleSelected(for: result.module) ? "取消全选" : "全选本模块",
+                    systemImage: viewModel.allBulkEligibleSelected(for: result.module)
+                        ? "checkmark.circle.fill" : "checkmark.circle"
+                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("勾选本模块中可批量清理的条目；需要逐项确认的条目不会被勾选")
             .disabled(!viewModel.hasBulkEligibleItems(for: result.module))
         }
         .padding(.horizontal, 16)
