@@ -66,6 +66,8 @@ final class AppUninstallerViewModel {
     var sortMode: AppListSortMode = .name
     var report: UninstallReport?
     private(set) var applicationSnapshot: ApplicationScanSnapshot?
+    /// 上一次完整扫描的结果。离开页面后仍保留，再次进入时先显示它，同时在后台重新扫描。
+    private var cachedSnapshot: ApplicationScanSnapshot?
     private(set) var associationProgressCompleted = 0
     private(set) var associationProgressTotal = 0
 
@@ -120,6 +122,9 @@ final class AppUninstallerViewModel {
 
     var associationProgressText: String? {
         guard phase == .loadingApps, !apps.isEmpty else { return nil }
+        if isShowingCachedResults {
+            return "显示的是上次扫描结果，正在后台更新"
+        }
         if associationProgressTotal > 0, associationProgressCompleted == 0 {
             return "正在统计 \(associationProgressTotal) 个应用的关联资源，约需一分钟"
         }
@@ -134,6 +139,15 @@ final class AppUninstallerViewModel {
         phase == .ready && apps.isEmpty
     }
 
+    /// 当前列表来自上次扫描，新的扫描还没完成。此时只能查看，不能卸载。
+    var isShowingCachedResults: Bool {
+        applicationSnapshot == nil && cachedSnapshot != nil && phase == .loadingApps
+    }
+
+    private var displaySnapshot: ApplicationScanSnapshot? {
+        applicationSnapshot ?? cachedSnapshot
+    }
+
     var isUninstalling: Bool {
         phase == .uninstalling
     }
@@ -142,6 +156,7 @@ final class AppUninstallerViewModel {
         if refreshTask != nil {
             reloadAfterRefresh = true
             phase = .loadingApps
+            showCachedApplicationsIfNeeded()
             return
         }
         if applicationSnapshot != nil {
@@ -157,6 +172,7 @@ final class AppUninstallerViewModel {
         associationProgressCompleted = 0
         associationProgressTotal = 0
         phase = .loadingApps
+        showCachedApplicationsIfNeeded()
 
         let requestID = UUID()
         let generation = sessionGeneration
@@ -193,6 +209,11 @@ final class AppUninstallerViewModel {
                 requestID: requestID
             )
         }
+    }
+
+    private func showCachedApplicationsIfNeeded() {
+        guard apps.isEmpty, let cachedSnapshot else { return }
+        apps = cachedSnapshot.catalog.applications
     }
 
     /// 显式刷新会废弃旧 generation，等待 service stores 无效化后再扫描。
@@ -238,7 +259,7 @@ final class AppUninstallerViewModel {
 
     func selectApp(_ app: InstalledApp) {
         guard !isUninstalling else { return }
-        let selected = applicationSnapshot?.catalog.byKey[app.catalogKey]
+        let selected = displaySnapshot?.catalog.byKey[app.catalogKey]
             ?? apps.first(where: { $0.catalogKey == app.catalogKey })
             ?? app
         selectedApp = selected
@@ -248,8 +269,10 @@ final class AppUninstallerViewModel {
             residuals = applicationSnapshot.residuals.residuals(for: selected.catalogKey)
             phase = .ready
         } else {
-            residuals = nil
-            phase = loadAppsTask == nil ? .ready : .loadingApps
+            residuals = cachedSnapshot?.catalog.byKey[selected.catalogKey] == nil
+                ? nil
+                : cachedSnapshot?.residuals.residuals(for: selected.catalogKey)
+            phase = loadAppsTask == nil && refreshTask == nil ? .ready : .loadingApps
         }
     }
 
@@ -345,11 +368,11 @@ final class AppUninstallerViewModel {
 
     func displaySize(for app: InstalledApp) -> Int64 {
         app.bundleSize
-            + (applicationSnapshot?.residuals.residuals(for: app.catalogKey).totalSize ?? 0)
+            + (displaySnapshot?.residuals.residuals(for: app.catalogKey).totalSize ?? 0)
     }
 
     func hasScannedResidualTotal(for app: InstalledApp) -> Bool {
-        applicationSnapshot?.catalog.byKey[app.catalogKey] != nil
+        displaySnapshot?.catalog.byKey[app.catalogKey] != nil
     }
 
     var selectedResidualSize: Int64 {
@@ -362,6 +385,7 @@ final class AppUninstallerViewModel {
     @discardableResult
     func uninstall() -> Task<Void, Never>? {
         guard uninstallTask == nil,
+              !isShowingCachedResults,
               let app = selectedApp,
               let residuals
         else { return nil }
@@ -389,6 +413,7 @@ final class AppUninstallerViewModel {
                 self.phase = .ready
                 return
             }
+            self.cachedSnapshot = nil
             self.invalidateSession(clearReport: false)
             self.loadApps()
         }
@@ -457,6 +482,7 @@ final class AppUninstallerViewModel {
 
         let selectedKey = selectedApp?.catalogKey
         applicationSnapshot = snapshot
+        if !snapshot.catalog.applications.isEmpty { cachedSnapshot = snapshot }
         apps = snapshot.catalog.applications
         for app in apps {
             scheduleIconIfNeeded(

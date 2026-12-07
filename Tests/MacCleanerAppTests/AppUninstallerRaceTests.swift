@@ -856,6 +856,46 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.displaySize(for: survivor) == 150)
     }
 
+    @Test("再次进入页面时先显示上次结果，后台扫描完成后替换，期间不能卸载")
+    func reentryShowsCachedResultsWhileRescanning() async {
+        let app = makeApp("com.example.cached")
+        let residuals = makeResiduals(label: "cached-residual")
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(1)
+        #expect(!viewModel.isShowingCachedResults)
+        await service.finish(
+            makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: residuals]),
+            request: 1
+        )
+        await waitForCompletion(recorder)
+
+        await viewModel.endSession().value
+        #expect(viewModel.apps.isEmpty)
+
+        viewModel.loadApps()
+        await service.waitUntilRequestCount(2)
+        #expect(viewModel.apps.map(\.catalogKey) == [app.catalogKey])
+        #expect(viewModel.isShowingCachedResults)
+        #expect(viewModel.associationProgressText == "显示的是上次扫描结果，正在后台更新")
+        viewModel.selectApp(app)
+        #expect(viewModel.residuals?.groups.first?.id == "cached-residual")
+        #expect(viewModel.uninstall() == nil)
+
+        let fresh = makeResiduals(label: "fresh-residual")
+        await service.finish(
+            makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: fresh]),
+            request: 2
+        )
+        await waitForCompletion(recorder, count: 2)
+        #expect(!viewModel.isShowingCachedResults)
+        #expect(viewModel.residuals?.groups.first?.id == "fresh-residual")
+        #expect(viewModel.phase == .ready)
+    }
+
     private func makeViewModel(
         service: any AppUninstalling,
         recorder: ScanStateRecorder
