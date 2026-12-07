@@ -313,7 +313,7 @@ Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出�
 - **数据卷**：每个上下文一条说明条目（大小记 0，名称里给出 docker 报告的占用），不可选择。
 - **说明条目**：数据卷、`runtime-stopped`、Docker Desktop `Docker.raw` 都带 `informational` 标签；`CleanupSelectionPolicy.isSelectable` 为 false，图形界面禁用勾选、交互式命令行不列出，`clean` 也会拒绝。
 - **同一端点的多个上下文**只统计第一个，避免重复计数与重复清理。
-- **宿主机空间**：Colima 上下文清理成功后测量 `~/.colima/_lima/_disks/<实例>/datadisk` 的分配大小（`st_blocks × 512`）；没有下降时执行 `colima ssh --profile <profile> -- sudo fstrim -a` 并再测一次，前后数值写入 `CleanupReport.notes`（命令行与图形界面都展示）。是否真的需要 fstrim 尚待 A5.7 实测确认；目前按“未下降才执行”实现。
+- **宿主机空间**：Colima 上下文清理成功后测量 `~/.colima/_lima/_disks/<实例>/datadisk` 的分配大小（`st_blocks × 512`）；没有下降时执行 `colima ssh --profile <profile> -- sudo fstrim -a` 并再测一次，前后数值写入 `CleanupReport.notes`（命令行与图形界面都展示）。A5.7 实测确认仅 prune 不会回缩、需要 fstrim（见下）；按“未下降才执行”实现。
 - **构建缓存显示值**（M6 期间处理）：`docker builder prune -f`（不带 `-a`）只清理悬空构建缓存，而条目大小取 `system df` 的 Build Cache 可回收量（全部未使用缓存），实际释放可能小于显示值。只读命令无法可靠给出与 `builder prune -f` 一致的数字（`system df -v` 的 BuildCache 记录只有 `CacheType`、`InUse`、`Shared`、`LastUsedAt` 等字段，没有“悬空”判定；参考机器 `colima-server-deploy` 的 43 条记录全部 `InUse=false`），因此不改数字，在条目显示名后注明“（实际释放以 docker 输出为准，可能小于显示值）”。清理报告的“实际释放”仍取 docker 输出的 `Total reclaimed space`。
 - **扫描超时**（M6 期间处理）：扫描类 docker 命令（`context ls`、`system df`、`system df -v`）经 `TimeoutShellExecutor` 加 15 秒时限，超时记 `ScanIssue.timedOut`，只跳过该命令所属的上下文；prune 与 `colima ssh` 不加时限。`ProcessRunner` 在任务取消时终止子进程（2 秒后补 SIGKILL）并立即返回，不等待管道 EOF，没有重新引入 `waitUntilExit`。
 
