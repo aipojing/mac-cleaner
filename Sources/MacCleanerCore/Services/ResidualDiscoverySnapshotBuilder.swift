@@ -476,6 +476,8 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         let vendor: [String: [ApplicationCatalogKey]]
         let product: [String: [ApplicationCatalogKey]]
         let appPaths: [String: [ApplicationCatalogKey]]
+        /// Compact name / executable / product spellings, for versioned vendor subdirectories.
+        let compactProductNames: [String: Set<ApplicationCatalogKey>]
     }
 
     private let rootURLs: [ApplicationAssociationRoot: URL]
@@ -1019,6 +1021,7 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         var vendor: [String: [ApplicationCatalogKey]] = [:]
         var product: [String: [ApplicationCatalogKey]] = [:]
         var appPaths: [String: [ApplicationCatalogKey]] = [:]
+        var compactProductNames: [String: Set<ApplicationCatalogKey>] = [:]
         for app in catalog.applications {
             bundle[normalizedBundleIdentifier(app.bundleID), default: []].append(app.catalogKey)
             if let token = app.vendorToken.map(InstalledApplicationCatalog.normalizedToken),
@@ -1033,6 +1036,11 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                 TraversalRootPlanner.normalized(canonicalize(app.catalogKey.canonicalPath))
             )
             appPaths[appPath, default: []].append(app.catalogKey)
+            for spelling in [app.name, app.executableName, app.productToken].compactMap({ $0 }) {
+                let compact = ResidualVersionedProductName.compact(spelling)
+                guard compact.count >= ResidualVersionedProductName.minimumLength else { continue }
+                compactProductNames[compact, default: []].insert(app.catalogKey)
+            }
         }
         return ReverseCatalog(
             bundle: bundle,
@@ -1040,7 +1048,8 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             executable: catalog.byExecutableName,
             vendor: vendor,
             product: product,
-            appPaths: appPaths
+            appPaths: appPaths,
+            compactProductNames: compactProductNames
         )
     }
 
@@ -1123,6 +1132,13 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             let vendorKeys = Set(reverseCatalog.vendor[vendorToken] ?? [])
             if !vendorKeys.isEmpty {
                 heuristicKeys = heuristicKeys.intersection(vendorKeys)
+                // `JetBrains/IntelliJIdea2026.1`: a per-version directory of one of this
+                // vendor's apps. Only ever matched inside a directory named after the vendor.
+                if let stem = ResidualVersionedProductName.compactStemWithoutVersion(fact.name) {
+                    heuristicKeys.formUnion(
+                        (reverseCatalog.compactProductNames[stem] ?? []).intersection(vendorKeys)
+                    )
+                }
             }
         }
         result.append(contentsOf: heuristicKeys.map {

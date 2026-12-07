@@ -1142,6 +1142,48 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(counter.value == 2)
     }
 
+    @Test("versioned product directories under a vendor directory belong to that vendor's app")
+    func versionedVendorProductDirectoryIsAssociated() async throws {
+        let roots = fixtureRoots(prefix: "/versioned-product")
+        let idea = fixtureApp(
+            name: "IntelliJ IDEA",
+            bundleID: "com.jetbrains.intellij",
+            path: "/Applications/IntelliJ IDEA.app"
+        )
+        let other = fixtureApp(
+            name: "Idea Board",
+            bundleID: "com.acme.ideaboard",
+            path: "/Applications/Idea Board.app"
+        )
+        let vendor = roots[.applicationSupport]!.appendingPathComponent("JetBrains", isDirectory: true).path
+        let versioned = "\(vendor)/IntelliJIdea2026.1"
+        let shared = "\(vendor)/consentOptions"
+        let foreign = "\(vendor)/IdeaBoard3"
+        var entries = emptyEntries(roots: roots)
+        entries[roots[.applicationSupport]!.path] = [entry(vendor, directory: true)]
+        entries[vendor] = [
+            entry(versioned, directory: true),
+            entry(shared, directory: true),
+            entry(foreign, directory: true),
+        ]
+        let store = ResidualDiscoverySnapshotStore(builder: ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider()
+        ))
+        let snapshot = try await store.snapshot(
+            for: InstalledApplicationCatalog(applications: [idea, other])
+        )
+
+        let ideaPaths = snapshot.residuals(for: idea.catalogKey).groups.flatMap(\.items).map(\.path)
+        let otherPaths = snapshot.residuals(for: other.catalogKey).groups.flatMap(\.items).map(\.path)
+        #expect(ideaPaths.contains(versioned))
+        #expect(!ideaPaths.contains(shared))
+        #expect(!ideaPaths.contains(foreign))
+        #expect(!otherPaths.contains(foreign))
+    }
+
     @Test("enumerated vendor directory signatures invalidate cached snapshots")
     func vendorDirectoryMutationInvalidatesSnapshot() async throws {
         let roots = fixtureRoots(prefix: "/vendor-signature")
