@@ -35,8 +35,6 @@ extension ProcessFetcher: ProcessListFetching, ProcessTerminating {
 @Observable
 @MainActor
 final class ActivityMonitorViewModel {
-    static let analysisBatchSize = 10
-
     enum Phase: Equatable {
         case idle
         case loading
@@ -44,11 +42,7 @@ final class ActivityMonitorViewModel {
         case failed(String)
     }
 
-    enum SortKey: String, CaseIterable {
-        case memory = "内存"
-        case cpu    = "CPU"
-        case name   = "名称"
-    }
+    typealias SortKey = ProcessSortKey
 
     // MARK: - Published state
 
@@ -75,6 +69,10 @@ final class ActivityMonitorViewModel {
     }
     /// 搜索 + 筛选 + 排序后的可见进程。
     private(set) var filteredProcesses: [RunningProcess] = []
+    /// 可见进程按应用聚合后的分组（只含匹配的进程）。
+    private(set) var filteredGroups: [ProcessGroup] = []
+    /// 已展开的分组 id；分组键稳定，自动刷新不会丢失。
+    private(set) var expandedGroupIDs: Set<String> = []
     private var searchTask: Task<Void, Never>?
     var selectedProcess: RunningProcess? = nil
     var showKillConfirm: Bool = false
@@ -91,8 +89,6 @@ final class ActivityMonitorViewModel {
     /// pid → fingerprint 映射，供 UI 按进程查状态。
     private var fingerprints: [Int32: String] = [:]
     private var subjects: [Int32: AIAssessmentSubject] = [:]
-    var isBatchAnalyzing = false
-    private(set) var batchAnalyzingProcessIDs: Set<Int32> = []
 
     // MARK: - Private
 
@@ -101,7 +97,6 @@ final class ActivityMonitorViewModel {
     private let aiService: any AIAnalysisServing
     private let subjectFactory: AIAssessmentSubjectFactory
     private var refreshTask: Task<Void, Never>?
-    private var analysisGeneration: UInt64 = 0
 
     init(
         fetcher: any ProcessListFetching = ProcessFetcher(),
@@ -130,20 +125,21 @@ final class ActivityMonitorViewModel {
         let engine = ResultSearchEngine(documents: searchDocuments(for: processes))
         let matched = engine.search(query)
         let byPID = Dictionary(processes.map { ($0.id, $0) }) { first, _ in first }
-        var result = matched.compactMap { Int32($0.id) }.compactMap { byPID[$0] }
+        let matchedProcesses = matched.compactMap { Int32($0.id) }.compactMap { byPID[$0] }
 
-        // 排序：CPU / 内存 / 名称（保持既有行为）
-        result.sort { a, b in
-            let cmp: Bool
-            switch sortKey {
-            case .memory: cmp = a.residentMemoryBytes > b.residentMemoryBytes
-            case .cpu:    cmp = a.cpuPercent > b.cpuPercent
-            case .name:   cmp = a.name.localizedCompare(b.name) == .orderedAscending
-            }
-            return sortAscending ? !cmp : cmp
-        }
+        // 排序：CPU / 内存 / 名称；分组按合计值排序，组内同键排序
+        filteredProcesses = ProcessGrouping.sorted(matchedProcesses, by: sortKey, ascending: sortAscending)
+        filteredGroups = ProcessGrouping.groups(from: matchedProcesses, sortKey: sortKey, ascending: sortAscending)
+    }
 
-        filteredProcesses = result
+    func isExpanded(groupID: String) -> Bool {
+        expandedGroupIDs.contains(groupID)
+    }
+
+    func setExpanded(_ expanded: Bool, groupID: String) {
+        expandedGroupIDs = expanded
+            ? expandedGroupIDs.union([groupID])
+            : expandedGroupIDs.subtracting([groupID])
     }
 
     /// 由进程事实和已有 AI 状态构建搜索文档。
@@ -202,26 +198,6 @@ final class ActivityMonitorViewModel {
 
     var totalProcessCount: Int {
         processes.count
-    }
-
-    /// 未分析且可请求批量分析的进程数。
-    var unanalyzedCount: Int {
-        processes.filter { process in
-            switch assessmentState(for: process) {
-            case .notAnalyzed, .none:
-                return true
-            case let .failed(_, previous):
-                return previous == nil
-            default:
-                return false
-            }
-        }.count
-    }
-
-    /// 顶部按钮本次实际提交的数量，避免把整个进程列表
-    /// 一次性变成无反馈的加载状态。
-    var nextAnalysisBatchCount: Int {
-        min(unanalyzedCount, Self.analysisBatchSize)
     }
 
     /// 按进程查询 AI 状态。
@@ -345,52 +321,8 @@ final class ActivityMonitorViewModel {
         updateFilteredProcesses()
     }
 
-    /// 用户点击批量按钮：每次最多分析下一批 10 个未判断进程，
-    /// 已有缓存不重查，批次外进程仍可单独分析。
-    func analyzeMissingProcesses() async {
-        guard !isBatchAnalyzing else { return }
-        let targets = Array(processes.compactMap { process -> AIAssessmentSubject? in
-            guard let subject = subjects[process.id] else { return nil }
-            switch assessmentStates[subject.fingerprint] {
-            case .notAnalyzed, .none:
-                return subject
-            case let .failed(_, previous):
-                return previous == nil ? subject : nil
-            default:
-                return nil
-            }
-        }.prefix(Self.analysisBatchSize))
-        guard !targets.isEmpty else { return }
-
-        let generationAtStart = analysisGeneration
-        isBatchAnalyzing = true
-        batchAnalyzingProcessIDs = Set(targets.compactMap { subject in
-            subjects.first { $0.value.subjectID == subject.subjectID }?.key
-        })
-        for subject in targets {
-            assessmentStates[subject.fingerprint] = .loading(
-                previous: assessmentStates[subject.fingerprint]?.assessment
-            )
-        }
-        let states = await aiService.analyze(targets, forceRefresh: false)
-        guard generationAtStart == analysisGeneration else { return }
-        for subject in targets {
-            if let state = states[subject.subjectID] {
-                assessmentStates[subject.fingerprint] = state
-            } else {
-                assessmentStates[subject.fingerprint] = .notAnalyzed
-            }
-        }
-        isBatchAnalyzing = false
-        batchAnalyzingProcessIDs.removeAll()
-        updateFilteredProcesses()
-    }
-
-    /// 用户取消批量分析：停止后续批次。
+    /// 用户在详情面板取消单进程分析：恢复加载中的状态并取消请求。
     func cancelAIAnalysis() async {
-        analysisGeneration &+= 1
-        isBatchAnalyzing = false
-        batchAnalyzingProcessIDs.removeAll()
         for (fingerprint, state) in assessmentStates {
             if case let .loading(previous) = state {
                 assessmentStates[fingerprint] = previous.map { .cached($0) } ?? .notAnalyzed
