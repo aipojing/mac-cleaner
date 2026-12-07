@@ -141,7 +141,7 @@ package protocol ResidualPathMeasurementProviding: Sendable {
     ) async -> ResidualMeasurementBatch
 }
 
-private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementProviding {
+struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementProviding {
     func measurements(
         for facts: [ResidualCandidateFact],
         plannedRoots: [String]
@@ -255,18 +255,13 @@ private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementPro
                 device: record.device,
                 inode: record.inode
             )
-            var ancestor = record.path
-            while TraversalRootPlanner.contains(snapshot.root, path: ancestor) {
-                if candidatePaths.contains(ancestor) {
-                    objectSizesByPath[ancestor, default: [:]][objectKey] = max(
-                        objectSizesByPath[ancestor]?[objectKey] ?? 0,
-                        record.allocatedBytes
-                    )
-                }
-                if ancestor == snapshot.root { break }
-                let parent = (ancestor as NSString).deletingLastPathComponent
-                guard parent != ancestor, !parent.isEmpty else { break }
-                ancestor = parent
+            for ancestor in candidateAncestors(
+                of: record.path,
+                root: snapshot.root,
+                candidatePaths: candidatePaths
+            ) {
+                let known = objectSizesByPath[ancestor]?[objectKey] ?? 0
+                objectSizesByPath[ancestor, default: [:]][objectKey] = max(known, record.allocatedBytes)
             }
         }
 
@@ -283,6 +278,59 @@ private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementPro
         })
     }
 
+    /// Candidate directories that are `path` itself or one of its ancestors, up to `root`.
+    /// Traversal records are already spelled under the snapshot root, so the common case is a
+    /// plain prefix walk; only paths spelled differently pay for path normalization.
+    static func candidateAncestors(
+        of path: String,
+        root: String,
+        candidatePaths: Set<String>
+    ) -> [String] {
+        // Traversal paths arrive as bridged NSStrings; byte views of native copies keep the walk
+        // free of per-character bridging and Unicode normalization.
+        var nativePath = path
+        nativePath.makeContiguousUTF8()
+        var nativeRoot = root
+        nativeRoot.makeContiguousUTF8()
+        let rootLength = nativeRoot.utf8.count
+        let pathBytes = nativePath.utf8
+        let slashByte = UInt8(ascii: "/")
+        let isUnderRoot = pathBytes.starts(with: nativeRoot.utf8)
+            && (pathBytes.count == rootLength
+                || pathBytes[pathBytes.index(pathBytes.startIndex, offsetBy: rootLength)] == slashByte)
+        guard nativeRoot != "/", !nativeRoot.hasSuffix("/"), isUnderRoot else {
+            return normalizedCandidateAncestors(of: path, root: root, candidatePaths: candidatePaths)
+        }
+        var matches: [String] = []
+        var ancestor = nativePath[...]
+        while true {
+            let spelled = String(ancestor)
+            if candidatePaths.contains(spelled) { matches.append(spelled) }
+            guard ancestor.utf8.count > rootLength,
+                  let slash = ancestor.utf8.lastIndex(of: slashByte)
+            else { break }
+            ancestor = ancestor[..<slash]
+        }
+        return matches
+    }
+
+    private static func normalizedCandidateAncestors(
+        of path: String,
+        root: String,
+        candidatePaths: Set<String>
+    ) -> [String] {
+        var matches: [String] = []
+        var ancestor = path
+        while TraversalRootPlanner.contains(root, path: ancestor) {
+            if candidatePaths.contains(ancestor) { matches.append(ancestor) }
+            if ancestor == root { break }
+            let parent = (ancestor as NSString).deletingLastPathComponent
+            guard parent != ancestor, !parent.isEmpty else { break }
+            ancestor = parent
+        }
+        return matches
+    }
+
     private static func coveringRoot(for path: String, roots: Set<String>) -> String? {
         var candidate = TraversalRootPlanner.normalized(path)
         while true {
@@ -293,6 +341,68 @@ private struct SharedResidualPathMeasurementProvider: ResidualPathMeasurementPro
         }
     }
 
+}
+
+/// Union of the values attached to a path and to every ancestor of it.
+/// Results are cached per directory, so objects sharing a directory cost two lookups each
+/// instead of one lookup per path component.
+struct ResidualAncestorLookup<Value: Hashable> {
+    private let valuesByPath: [String: Set<Value>]
+    private var inheritedByDirectory: [String: Set<Value>] = [:]
+
+    init(valuesByPath: [String: Set<Value>]) {
+        self.valuesByPath = valuesByPath
+    }
+
+    mutating func values(coveringObjectAt path: String) -> Set<Value> {
+        let normalized = Self.normalized(path)
+        let inherited = inheritedValues(forDirectory: Self.parent(of: normalized))
+        guard let own = valuesByPath[normalized] else { return inherited }
+        return inherited.union(own)
+    }
+
+    private mutating func inheritedValues(forDirectory directory: String?) -> Set<Value> {
+        guard let directory else { return [] }
+        if let cached = inheritedByDirectory[directory] { return cached }
+        var result = inheritedValues(forDirectory: Self.parent(of: directory))
+        if let own = valuesByPath[directory] { result.formUnion(own) }
+        inheritedByDirectory[directory] = result
+        return result
+    }
+
+    /// `standardizingPath` only when the spelling could actually change.
+    static func normalized(_ path: String) -> String {
+        var native = path
+        native.makeContiguousUTF8()
+        return isCanonicalSpelling(native) ? native : TraversalRootPlanner.normalized(native)
+    }
+
+    static func isCanonicalSpelling(_ path: String) -> Bool {
+        let bytes = path.utf8
+        let slash = UInt8(ascii: "/")
+        let dot = UInt8(ascii: ".")
+        guard bytes.first == slash, !path.hasPrefix("/private/") else { return false }
+        guard bytes.count > 1 else { return true }
+        var componentLength = 0
+        var componentIsDots = true
+        for byte in bytes.dropFirst() {
+            if byte == slash {
+                if componentLength == 0 || (componentIsDots && componentLength <= 2) { return false }
+                componentLength = 0
+                componentIsDots = true
+            } else {
+                componentLength += 1
+                componentIsDots = componentIsDots && byte == dot
+            }
+        }
+        return componentLength > 0 && !(componentIsDots && componentLength <= 2)
+    }
+
+    static func parent(of path: String) -> String? {
+        let bytes = path.utf8
+        guard bytes.count > 1, let slash = bytes.lastIndex(of: UInt8(ascii: "/")) else { return nil }
+        return slash == bytes.startIndex ? "/" : String(path[..<slash])
+    }
 }
 
 public struct ResidualDiscoverySnapshotBuilder: Sendable {
@@ -1307,16 +1417,9 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         }
 
         var coverageByObject: [ObjectKey: ObjectCoverage] = [:]
+        var resolver = ResidualAncestorLookup(valuesByPath: membershipsByCandidatePath)
         for object in objects {
-            var memberships: Set<PhysicalMembership> = []
-            var ancestor = TraversalRootPlanner.normalized(object.path)
-            while true {
-                memberships.formUnion(membershipsByCandidatePath[ancestor] ?? [])
-                if ancestor == "/" { break }
-                let parent = (ancestor as NSString).deletingLastPathComponent
-                guard parent != ancestor, !parent.isEmpty else { break }
-                ancestor = parent
-            }
+            let memberships = resolver.values(coveringObjectAt: object.path)
             guard !memberships.isEmpty else { continue }
 
             let key = ObjectKey(device: object.device, inode: object.inode)

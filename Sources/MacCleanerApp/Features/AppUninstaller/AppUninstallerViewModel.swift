@@ -94,6 +94,9 @@ final class AppUninstallerViewModel {
 
     var associationProgressText: String? {
         guard phase == .loadingApps, !apps.isEmpty else { return nil }
+        if associationProgressTotal > 0, associationProgressCompleted == 0 {
+            return "正在统计 \(associationProgressTotal) 个应用的关联资源，约需一分钟"
+        }
         if associationProgressTotal > 0 {
             return "正在扫描应用关联资源 \(associationProgressCompleted)/\(associationProgressTotal)"
         }

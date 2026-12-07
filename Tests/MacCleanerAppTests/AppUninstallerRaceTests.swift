@@ -447,7 +447,7 @@ struct AppUninstallerRaceTests {
 
         await service.emit(.associationProgress(completed: 0, total: 1), request: 1)
         await recorder.waitUntil { $0.contains(.associationProgress(completed: 0, total: 1)) }
-        #expect(viewModel.associationProgressText == "正在扫描应用关联资源 0/1")
+        #expect(viewModel.associationProgressText == "正在统计 1 个应用的关联资源，约需一分钟")
 
         await service.finish(
             makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: residuals]),
