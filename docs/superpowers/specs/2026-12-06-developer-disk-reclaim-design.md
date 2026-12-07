@@ -2,7 +2,7 @@
 
 **日期：** 2026-12-06
 
-**状态：** 已确认设计；M1–M6 已实施（A5.7 待用户确认后实测）
+**状态：** 已确认设计；M1–M6 已实施并实测
 
 **范围：** 2026-12-06 仓库审查发现的 11 个问题（方向 4 项、正确性 5 项、效率 2 项）
 
@@ -327,7 +327,7 @@ Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出�
 | A5.4 | 通过 | `bulkEligibilityFollowsDesign` |
 | A5.5 | 通过 | `noCommandEverTouchesVolumes`（对全部条目类型执行清理，检查实际执行的命令与 `ContainerPruneAction` 全部参数） |
 | A5.6 | 通过 | `colimaDirectoryMakesModuleAvailable` |
-| A5.7 | 未执行 | 会改动真实容器数据，待用户确认后执行，步骤见下 |
+| A5.7 | 通过 | 手动执行同样两条命令实测，数值见下；未经图形界面清理流程 |
 
 **参考机器只读对照**（2026-12-07，Docker CLI 29.4.0，Colima 两个 profile 均在运行）：
 
@@ -339,11 +339,17 @@ Rust 的 `target` 除了整体条目外，还为增量编译缓存单独产出�
 
 `scan --modules docker` 模块合计 25,599,555,216 字节 = 上表各可回收条目 + `~/.docker/buildx`（905,216），悬空镜像未重复计入。宿主机 `du -sk`：`colima` datadisk 38,755,356 KB，`colima-server-deploy` datadisk 6,687,440 KB。`clean --profile 开发环境瘦身 --dry-run --yes` 只纳入两条构建缓存与悬空镜像（另跳过 5 项需逐项确认的条目），未执行任何 docker 清理命令。
 
-**A5.7 待执行步骤**（建议用构建缓存较大的 `colima-server-deploy`）：
+**A5.7 实测**（`colima-server-deploy`，手动执行 `docker --context colima-server-deploy builder prune -f`，再执行 `colima ssh --profile server-deploy -- sudo fstrim -av`）：
 
-1. 清理前：`docker --context colima-server-deploy system df`；`du -sk ~/.colima/_lima/_disks/colima-server-deploy/datadisk`。
-2. 在图形界面只勾选“colima-server-deploy：构建缓存”执行清理（会依次执行 `docker --context colima-server-deploy builder prune -f`，再按需执行 `colima ssh --profile server-deploy -- sudo fstrim -a`，清理完成页显示宿主机占用前后数值）；或手动执行同样两条命令。
-3. 清理后：重复第 1 步的两条命令，若执行了 fstrim 再测一次 `du`，把三组数值与 `Total reclaimed space` 记入本节。
+| 时点 | `system df` 构建缓存（总量 / 可回收） | `datadisk` 宿主机占用（`du -sk`） |
+|---|---|---|
+| 清理前 | 5.122GB / 3.296GB | 6,687,440 KB |
+| prune 后 | 1.825GB / 0B | 6,687,440 KB（未变化） |
+| fstrim 后 | 同上 | 3,858,024 KB |
+
+- prune 输出 `Total: 3.296GB`，与清理前 `system df` 的可回收量一致；这次没有出现“实际释放小于显示值”。
+- 只执行 prune 时宿主机占用不变，必须 fstrim 才回缩（数据盘上 trim 了 4.7 GiB，宿主机占用下降约 2.83 GB）。现有“未下降才执行 fstrim”的流程因此每次都会执行，结论是保留该流程。
+- 清理后运行中的容器仍在运行，镜像数量不变（14 个）。
 
 ## 六、AI 工具数据
 
