@@ -4,6 +4,8 @@ import Foundation
 /// directory, such as `JetBrains/IntelliJIdea2026.1` for the app named "IntelliJ IDEA".
 enum ResidualVersionedProductName {
     static let minimumLength = 3
+    /// A bundle-identifier component must be this long to stand for an app name on its own.
+    static let minimumComponentLength = 6
 
     /// Lowercased letters and digits only: "IntelliJ IDEA" -> "intellijidea".
     static func compact(_ value: String) -> String {
@@ -22,7 +24,14 @@ enum ResidualVersionedProductName {
         }
         let suffix = scalars[(lastKept + 1)...]
         guard suffix.contains(where: CharacterSet.decimalDigits.contains) else { return nil }
-        let stem = compact(String(String.UnicodeScalarView(scalars[...lastKept])))
+        var kept = scalars[...lastKept]
+        // "t3code-v2": a `v` marker counts as part of the version when a separator precedes it.
+        let separators = CharacterSet(charactersIn: ".-_ ")
+        if kept.count >= 2, kept.last == "v" || kept.last == "V",
+           separators.contains(kept[kept.index(before: kept.endIndex - 1)]) {
+            kept = kept.dropLast()
+        }
+        let stem = compact(String(String.UnicodeScalarView(kept)))
         return stem.count >= minimumLength ? stem : nil
     }
 }

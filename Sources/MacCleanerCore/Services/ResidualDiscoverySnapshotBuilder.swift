@@ -478,6 +478,10 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         let appPaths: [String: [ApplicationCatalogKey]]
         /// Compact name / executable / product spellings, for versioned vendor subdirectories.
         let compactProductNames: [String: Set<ApplicationCatalogKey>]
+        /// Compact app names only.
+        let compactNames: [String: Set<ApplicationCatalogKey>]
+        /// Compact executable names and product tokens.
+        let compactIdentifiers: [String: Set<ApplicationCatalogKey>]
     }
 
     private let rootURLs: [ApplicationAssociationRoot: URL]
@@ -1022,6 +1026,8 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
         var product: [String: [ApplicationCatalogKey]] = [:]
         var appPaths: [String: [ApplicationCatalogKey]] = [:]
         var compactProductNames: [String: Set<ApplicationCatalogKey>] = [:]
+        var compactNames: [String: Set<ApplicationCatalogKey>] = [:]
+        var compactIdentifiers: [String: Set<ApplicationCatalogKey>] = [:]
         for app in catalog.applications {
             bundle[normalizedBundleIdentifier(app.bundleID), default: []].append(app.catalogKey)
             if let token = app.vendorToken.map(InstalledApplicationCatalog.normalizedToken),
@@ -1036,6 +1042,18 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
                 TraversalRootPlanner.normalized(canonicalize(app.catalogKey.canonicalPath))
             )
             appPaths[appPath, default: []].append(app.catalogKey)
+            for organization in InstalledApp.organizationTokens(bundleIdentifier: app.bundleID) {
+                vendor[organization, default: []].append(app.catalogKey)
+            }
+            let compactName = ResidualVersionedProductName.compact(app.name)
+            if compactName.count >= ResidualVersionedProductName.minimumLength {
+                compactNames[compactName, default: []].insert(app.catalogKey)
+            }
+            for identifier in [app.executableName, app.productToken].compactMap({ $0 })
+                .map(ResidualVersionedProductName.compact)
+            where identifier.count >= ResidualVersionedProductName.minimumLength {
+                compactIdentifiers[identifier, default: []].insert(app.catalogKey)
+            }
             for spelling in [app.name, app.executableName, app.productToken].compactMap({ $0 }) {
                 let compact = ResidualVersionedProductName.compact(spelling)
                 guard compact.count >= ResidualVersionedProductName.minimumLength else { continue }
@@ -1049,7 +1067,9 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             vendor: vendor,
             product: product,
             appPaths: appPaths,
-            compactProductNames: compactProductNames
+            compactProductNames: compactProductNames,
+            compactNames: compactNames,
+            compactIdentifiers: compactIdentifiers
         )
     }
 
@@ -1111,36 +1131,12 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             }
         }
 
-        var heuristicTokens = [InstalledApplicationCatalog.normalizedToken(stem)]
-        if fact.root == .userDiagnosticReports || fact.root == .systemDiagnosticReports,
-           let separator = stem.firstIndex(of: "_") {
-            heuristicTokens.append(InstalledApplicationCatalog.normalizedToken(
-                String(stem[..<separator])
-            ))
-        }
-        heuristicTokens = Array(Set(heuristicTokens.filter(isReliableHeuristicToken)))
-        var heuristicKeys: Set<ApplicationCatalogKey> = []
-        for token in heuristicTokens {
-            heuristicKeys.formUnion(reverseCatalog.name[token] ?? [])
-            heuristicKeys.formUnion(reverseCatalog.executable[token] ?? [])
-            heuristicKeys.formUnion(reverseCatalog.product[token] ?? [])
-        }
-        if fact.depth == .vendorProduct {
-            let vendorName = (fact.path as NSString).deletingLastPathComponent
-                as NSString
-            let vendorToken = InstalledApplicationCatalog.normalizedToken(vendorName.lastPathComponent)
-            let vendorKeys = Set(reverseCatalog.vendor[vendorToken] ?? [])
-            if !vendorKeys.isEmpty {
-                heuristicKeys = heuristicKeys.intersection(vendorKeys)
-                // `JetBrains/IntelliJIdea2026.1`: a per-version directory of one of this
-                // vendor's apps. Only ever matched inside a directory named after the vendor.
-                if let stem = ResidualVersionedProductName.compactStemWithoutVersion(fact.name) {
-                    heuristicKeys.formUnion(
-                        (reverseCatalog.compactProductNames[stem] ?? []).intersection(vendorKeys)
-                    )
-                }
-            }
-        }
+        let heuristicKeys = Self.heuristicKeys(
+            for: fact,
+            stem: stem,
+            reverseCatalog: reverseCatalog,
+            alreadyIdentified: Set(result.map(\.key))
+        )
         result.append(contentsOf: heuristicKeys.map {
             AssociationEvidence(
                 key: $0,
@@ -1152,6 +1148,61 @@ public struct ResidualDiscoverySnapshotBuilder: Sendable {
             )
         })
         return result
+    }
+
+    private static func heuristicKeys(
+        for fact: ResidualCandidateFact,
+        stem: String,
+        reverseCatalog: ReverseCatalog,
+        alreadyIdentified: Set<ApplicationCatalogKey>
+    ) -> Set<ApplicationCatalogKey> {
+        var heuristicTokens = [InstalledApplicationCatalog.normalizedToken(stem)]
+        if fact.root == .userDiagnosticReports || fact.root == .systemDiagnosticReports,
+           let separator = stem.firstIndex(of: "_") {
+            heuristicTokens.append(InstalledApplicationCatalog.normalizedToken(
+                String(stem[..<separator])
+            ))
+        }
+        heuristicTokens = Array(Set(heuristicTokens.filter(isReliableHeuristicToken)))
+        var nameKeys: Set<ApplicationCatalogKey> = []
+        var otherKeys: Set<ApplicationCatalogKey> = []
+        for token in heuristicTokens {
+            nameKeys.formUnion(reverseCatalog.name[token] ?? [])
+            otherKeys.formUnion(reverseCatalog.executable[token] ?? [])
+            otherKeys.formUnion(reverseCatalog.product[token] ?? [])
+        }
+        // "HBuilder X" for HBuilderX, "t3code-v2" for an app whose executable is t3code.
+        let compactSpellings = [
+            ResidualVersionedProductName.compact(stem),
+            ResidualVersionedProductName.compactStemWithoutVersion(stem),
+        ].compactMap { $0 }.filter { $0.count >= ResidualVersionedProductName.minimumLength }
+        for spelling in compactSpellings {
+            nameKeys.formUnion(reverseCatalog.compactNames[spelling] ?? [])
+            otherKeys.formUnion(reverseCatalog.compactIdentifiers[spelling] ?? [])
+        }
+        // `com.prect.NavicatPremium.Launcher`: another vendor prefix, the app's name as a component.
+        for component in stem.split(separator: ".").map({ ResidualVersionedProductName.compact(String($0)) })
+        where component.count >= ResidualVersionedProductName.minimumComponentLength {
+            // Weaker than bundle-identifier evidence: never added on top of it.
+            otherKeys.formUnion((reverseCatalog.compactNames[component] ?? []).subtracting(alreadyIdentified))
+        }
+        // An app actually named like the directory outranks apps that merely ship an
+        // executable or product token with that spelling (a URL-handler helper named `claude`).
+        var heuristicKeys = nameKeys.isEmpty ? otherKeys : nameKeys
+
+        guard fact.depth == .vendorProduct else { return heuristicKeys }
+        let vendorName = ((fact.path as NSString).deletingLastPathComponent as NSString).lastPathComponent
+        let vendorToken = InstalledApplicationCatalog.normalizedToken(vendorName)
+        let vendorKeys = Set(reverseCatalog.vendor[vendorToken] ?? [])
+        guard !vendorKeys.isEmpty else { return heuristicKeys }
+        heuristicKeys = nameKeys.union(otherKeys).intersection(vendorKeys)
+        // `JetBrains/IntelliJIdea2026.1`: a per-version directory of one of this vendor's apps.
+        if let versionless = ResidualVersionedProductName.compactStemWithoutVersion(fact.name) {
+            heuristicKeys.formUnion(
+                (reverseCatalog.compactProductNames[versionless] ?? []).intersection(vendorKeys)
+            )
+        }
+        return heuristicKeys
     }
 
     private static func associationStem(for fact: ResidualCandidateFact) -> String {

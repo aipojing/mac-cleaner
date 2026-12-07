@@ -1184,6 +1184,48 @@ struct ResidualDiscoverySnapshotBuilderTests {
         #expect(!otherPaths.contains(foreign))
     }
 
+    @Test("spacing, version markers, foreign prefixes and helper executables resolve to the right app")
+    func looseSpellingsAssociateWithTheNamedApp() async throws {
+        let roots = fixtureRoots(prefix: "/loose-spelling")
+        let builderX = fixtureApp(name: "HBuilderX", bundleID: "io.dcloud.HBuilderX", path: "/Applications/HBuilderX.app")
+        let t3 = fixtureApp(name: "T3 Code (Beta)", bundleID: "com.t3tools.t3code", path: "/Applications/T3 Code.app")
+        let navicat = fixtureApp(name: "Navicat Premium", bundleID: "com.navicat.NavicatPremium", path: "/Applications/Navicat Premium.app")
+        let studio = fixtureApp(name: "Android Studio", bundleID: "com.google.android.studio", path: "/Applications/Android Studio.app")
+        let claude = fixtureApp(name: "Claude", bundleID: "com.anthropic.claudefordesktop", path: "/Applications/Claude.app", executableName: "Claude")
+        let handler = fixtureApp(name: "Claude Code URL Handler", bundleID: "com.anthropic.claude-code-url-handler", path: "/Applications/Claude Code URL Handler.app", executableName: "claude")
+        let support = roots[.applicationSupport]!.path
+        let containers = roots[.containers]!.path
+        let google = "\(support)/Google"
+        var entries = emptyEntries(roots: roots)
+        entries[support] = [
+            entry("\(support)/HBuilder X", directory: true),
+            entry("\(support)/t3code-v2", directory: true),
+            entry("\(support)/Claude", directory: true),
+            entry(google, directory: true),
+        ]
+        entries[google] = [entry("\(google)/AndroidStudio2025.3.3", directory: true)]
+        entries[containers] = [entry("\(containers)/com.prect.NavicatPremium.Launcher", directory: true)]
+        let store = ResidualDiscoverySnapshotStore(builder: ResidualDiscoverySnapshotBuilder(
+            rootURLs: roots,
+            fileSystem: CountingResidualFileSystem(entries: entries),
+            ruleStore: emptyRuleStore(roots: roots),
+            measurementProvider: CountingResidualMeasurementProvider()
+        ))
+        let snapshot = try await store.snapshot(for: InstalledApplicationCatalog(
+            applications: [builderX, t3, navicat, studio, claude, handler]
+        ))
+        func paths(_ app: InstalledApp) -> [String] {
+            snapshot.residuals(for: app.catalogKey).groups.flatMap(\.items).map(\.path)
+        }
+
+        #expect(paths(builderX) == ["\(support)/HBuilder X"])
+        #expect(paths(t3) == ["\(support)/t3code-v2"])
+        #expect(paths(navicat) == ["\(containers)/com.prect.NavicatPremium.Launcher"])
+        #expect(paths(studio) == ["\(google)/AndroidStudio2025.3.3"])
+        #expect(paths(claude) == ["\(support)/Claude"])
+        #expect(paths(handler).isEmpty)
+    }
+
     @Test("enumerated vendor directory signatures invalidate cached snapshots")
     func vendorDirectoryMutationInvalidatesSnapshot() async throws {
         let roots = fixtureRoots(prefix: "/vendor-signature")
