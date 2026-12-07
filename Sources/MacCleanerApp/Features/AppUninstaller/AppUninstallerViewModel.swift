@@ -28,6 +28,7 @@ enum AppUninstallerScanStateEvent: Sendable, Equatable {
     case staleCompletionRejected(UUID)
     case iconLoaded(ApplicationCatalogKey)
     case staleIconCompletionRejected(ApplicationCatalogKey)
+    case diskCacheShown
 }
 
 @Observable
@@ -68,6 +69,8 @@ final class AppUninstallerViewModel {
     private(set) var applicationSnapshot: ApplicationScanSnapshot?
     /// 上一次完整扫描的结果。离开页面后仍保留，再次进入时先显示它，同时在后台重新扫描。
     private var cachedSnapshot: ApplicationScanSnapshot?
+    private let snapshotCache: (any ApplicationScanSnapshotCaching)?
+    private var didRequestDiskCache = false
     private(set) var associationProgressCompleted = 0
     private(set) var associationProgressTotal = 0
 
@@ -92,8 +95,10 @@ final class AppUninstallerViewModel {
     init(
         service: any AppUninstalling = AppUninstallerService(),
         iconProvider: any ApplicationIconProviding = WorkspaceApplicationIconProvider(),
+        snapshotCache: (any ApplicationScanSnapshotCaching)? = nil,
         scanStateObserver: ScanStateObserver? = nil
     ) {
+        self.snapshotCache = snapshotCache
         self.service = service
         self.iconProvider = iconProvider
         self.scanStateObserver = scanStateObserver
@@ -157,6 +162,7 @@ final class AppUninstallerViewModel {
             reloadAfterRefresh = true
             phase = .loadingApps
             showCachedApplicationsIfNeeded()
+            loadDiskCacheIfNeeded()
             return
         }
         if applicationSnapshot != nil {
@@ -173,6 +179,7 @@ final class AppUninstallerViewModel {
         associationProgressTotal = 0
         phase = .loadingApps
         showCachedApplicationsIfNeeded()
+        loadDiskCacheIfNeeded()
 
         let requestID = UUID()
         let generation = sessionGeneration
@@ -214,6 +221,28 @@ final class AppUninstallerViewModel {
     private func showCachedApplicationsIfNeeded() {
         guard apps.isEmpty, let cachedSnapshot else { return }
         apps = cachedSnapshot.catalog.applications
+    }
+
+    /// 启动后第一次进入：从磁盘读上次的结果，读到时新扫描还没完成就先展示它。
+    private func loadDiskCacheIfNeeded() {
+        guard cachedSnapshot == nil, !didRequestDiskCache, let snapshotCache else { return }
+        didRequestDiskCache = true
+        Task { [weak self] in
+            let loaded = await Task.detached(priority: .userInitiated) {
+                snapshotCache.load()
+            }.value
+            guard let self, let loaded,
+                  self.cachedSnapshot == nil,
+                  self.applicationSnapshot == nil
+            else { return }
+            self.cachedSnapshot = loaded
+            self.showCachedApplicationsIfNeeded()
+            if let selected = self.selectedApp, self.residuals == nil,
+               loaded.catalog.byKey[selected.catalogKey] != nil {
+                self.residuals = loaded.residuals.residuals(for: selected.catalogKey)
+            }
+            await self.scanStateObserver?(.diskCacheShown)
+        }
     }
 
     /// 显式刷新会废弃旧 generation，等待 service stores 无效化后再扫描。
@@ -414,6 +443,7 @@ final class AppUninstallerViewModel {
                 return
             }
             self.cachedSnapshot = nil
+            self.snapshotCache?.clear()
             self.invalidateSession(clearReport: false)
             self.loadApps()
         }
@@ -482,7 +512,12 @@ final class AppUninstallerViewModel {
 
         let selectedKey = selectedApp?.catalogKey
         applicationSnapshot = snapshot
-        if !snapshot.catalog.applications.isEmpty { cachedSnapshot = snapshot }
+        if !snapshot.catalog.applications.isEmpty {
+            cachedSnapshot = snapshot
+            if let snapshotCache {
+                Task.detached(priority: .utility) { snapshotCache.save(snapshot) }
+            }
+        }
         apps = snapshot.catalog.applications
         for app in apps {
             scheduleIconIfNeeded(
