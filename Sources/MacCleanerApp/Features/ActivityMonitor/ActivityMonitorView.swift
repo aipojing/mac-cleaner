@@ -97,7 +97,7 @@ struct ActivityMonitorView: View {
                 .frame(width: 220)
                 .labelsHidden()
 
-                // AI 状态/风险/建议筛选（只读已有状态，不触发分析）
+                // AI 分析状态筛选（只读已有状态，不触发分析）
                 Menu {
                     Section("分析状态") {
                         ForEach(AssessmentStatus.allCases, id: \.self) { status in
@@ -113,51 +113,19 @@ struct ActivityMonitorView: View {
                             )
                         }
                     }
-                    Section("AI 风险") {
-                        ForEach(AIRiskLevel.allCases, id: \.self) { risk in
-                            Toggle(
-                                AIAssessmentCard.riskLabel(risk),
-                                isOn: Binding(
-                                    get: { viewModel.selectedRisks.contains(risk) },
-                                    set: { isOn in
-                                        if isOn { viewModel.selectedRisks.insert(risk) }
-                                        else { viewModel.selectedRisks.remove(risk) }
-                                    }
-                                )
-                            )
-                        }
-                    }
-                    Section("能否结束") {
-                        ForEach(AIRecommendation.allCases, id: \.self) { recommendation in
-                            Toggle(
-                                AIAssessmentCard.recommendationLabel(recommendation, context: .process),
-                                isOn: Binding(
-                                    get: { viewModel.selectedRecommendations.contains(recommendation) },
-                                    set: { isOn in
-                                        if isOn { viewModel.selectedRecommendations.insert(recommendation) }
-                                        else { viewModel.selectedRecommendations.remove(recommendation) }
-                                    }
-                                )
-                            )
-                        }
-                    }
                 } label: {
                     let activeCount = viewModel.selectedAssessmentStatuses.count
-                        + viewModel.selectedRisks.count
-                        + viewModel.selectedRecommendations.count
                     Label(
                         activeCount > 0 ? "筛选 \(activeCount)" : "筛选",
                         systemImage: "line.3.horizontal.decrease.circle"
                     )
                 }
-                .help("按 AI 分析状态、结束风险和结论筛选（不触发分析）")
+                .help("按 AI 分析状态筛选（不触发分析）")
 
                 if viewModel.isFiltered {
                     Button {
                         viewModel.searchText = ""
                         viewModel.selectedAssessmentStatuses = []
-                        viewModel.selectedRisks = []
-                        viewModel.selectedRecommendations = []
                     } label: {
                         Image(systemName: "xmark.circle")
                     }

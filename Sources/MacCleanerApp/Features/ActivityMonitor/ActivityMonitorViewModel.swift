@@ -51,14 +51,8 @@ final class ActivityMonitorViewModel {
     var searchText: String = "" {
         didSet { scheduleSearchUpdate() }
     }
-    /// AI 分析状态 / 风险 / 建议筛选（只读已有状态，不触发分析）。
+    /// AI 分析状态筛选（只读已有状态，不触发分析）。
     var selectedAssessmentStatuses: Set<AssessmentStatus> = [] {
-        didSet { scheduleSearchUpdate() }
-    }
-    var selectedRisks: Set<AIRiskLevel> = [] {
-        didSet { scheduleSearchUpdate() }
-    }
-    var selectedRecommendations: Set<AIRecommendation> = [] {
         didSet { scheduleSearchUpdate() }
     }
     var sortKey: SortKey = .memory {
@@ -113,12 +107,12 @@ final class ActivityMonitorViewModel {
     // MARK: - Computed
 
     /// 搜索引擎接入：文本匹配覆盖名称、路径、用户、PID 和已有 AI 文本；
-    /// AI 状态/风险/建议筛选只读取已有状态。纯本地，不调用 DeepSeek。
+    /// AI 分析状态筛选只读取已有状态。纯本地，不调用 DeepSeek。
     private func updateFilteredProcesses() {
         let query = ResultSearchQuery(
             text: searchText,
-            risks: selectedRisks,
-            recommendations: selectedRecommendations,
+            risks: [],
+            recommendations: [],
             assessmentStatuses: selectedAssessmentStatuses,
             sortMode: .relevance
         )
@@ -192,8 +186,6 @@ final class ActivityMonitorViewModel {
     var isFiltered: Bool {
         !searchText.isEmpty
             || !selectedAssessmentStatuses.isEmpty
-            || !selectedRisks.isEmpty
-            || !selectedRecommendations.isEmpty
     }
 
     var totalProcessCount: Int {
