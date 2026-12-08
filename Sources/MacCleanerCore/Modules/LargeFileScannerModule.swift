@@ -84,7 +84,9 @@ public struct LargeFileScannerModule: CleanerModule {
             evidenceTags: ["large-file", kind],
             fileIdentity: file.identity,
             allocatedSize: file.allocatedSize,
-            linkCount: file.linkCount
+            linkCount: file.linkCount,
+            recordedModificationNanoseconds: file.modificationTimeNanoseconds,
+            recordedContentSize: file.logicalSize
         )
     }
 

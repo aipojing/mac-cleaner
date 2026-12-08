@@ -136,6 +136,56 @@ struct CandidateMergerTests {
         ])
         #expect(PhysicalSizeCalculator.uniqueAllocatedBytes(in: merged) == 8_192)
     }
+
+    @Test("带指纹的条目经过合并后两个字段不变")
+    func preservesPrimaryContentFingerprint() {
+        let primary = CleanableItem(
+            path: "/tmp/y",
+            displayName: "npm 缓存",
+            size: 100,
+            category: .developerCaches,
+            recordedModificationNanoseconds: 11,
+            recordedContentSize: 22
+        )
+        let secondary = CleanableItem(
+            path: "/tmp/y",
+            displayName: "tmp/y",
+            size: 100,
+            category: .largeFiles,
+            recordedModificationNanoseconds: 33,
+            recordedContentSize: 44
+        )
+
+        let merged = CandidateMerger().merge([secondary, primary])
+
+        #expect(merged.count == 1)
+        #expect(merged[0].recordedModificationNanoseconds == 11)
+        #expect(merged[0].recordedContentSize == 22)
+    }
+
+    @Test("主条目没有指纹时采用第一个带指纹的条目")
+    func usesFirstAvailableContentFingerprint() {
+        let primary = CleanableItem(
+            path: "/tmp/y",
+            displayName: "npm 缓存",
+            size: 100,
+            category: .developerCaches
+        )
+        let secondary = CleanableItem(
+            path: "/tmp/y",
+            displayName: "tmp/y",
+            size: 100,
+            category: .largeFiles,
+            recordedModificationNanoseconds: 33,
+            recordedContentSize: 44
+        )
+
+        let merged = CandidateMerger().merge([secondary, primary])
+
+        #expect(merged[0].category == .developerCaches)
+        #expect(merged[0].recordedModificationNanoseconds == 33)
+        #expect(merged[0].recordedContentSize == 44)
+    }
 }
 
 @Suite("Physical size calculator")

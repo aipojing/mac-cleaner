@@ -62,6 +62,7 @@ public struct CandidateMerger: Sendable {
         let tags = CleanableItem.normalizedTags(group.flatMap(\.evidenceTags))
         let sources = CleanableItem.normalizedSourceModules(group.flatMap(\.sourceModules))
         let identity = group.first(where: { $0.fileIdentity != nil })?.fileIdentity
+        let fingerprint = Self.contentFingerprint(primary: primary, group: group)
 
         return CleanableItem(
             id: primary.id,
@@ -75,8 +76,29 @@ public struct CandidateMerger: Sendable {
             fileIdentity: identity,
             linkCount: group.map(\.linkCount).max() ?? 1,
             sourceModules: sources,
+            recordedModificationNanoseconds: fingerprint?.mtime,
+            recordedContentSize: fingerprint?.size,
             lastActivityDate: group.compactMap(\.lastActivityDate).max()
         )
+    }
+
+    /// 主条目有完整指纹时用主条目；否则用组里第一个完整指纹。不把两个条目的字段拼在一起。
+    private static func contentFingerprint(
+        primary: CleanableItem,
+        group: [CleanableItem]
+    ) -> (mtime: Int64, size: Int64)? {
+        let source = hasContentFingerprint(primary)
+            ? primary
+            : group.first(where: hasContentFingerprint)
+        guard let source,
+              let mtime = source.recordedModificationNanoseconds,
+              let size = source.recordedContentSize
+        else { return nil }
+        return (mtime, size)
+    }
+
+    private static func hasContentFingerprint(_ item: CleanableItem) -> Bool {
+        item.recordedModificationNanoseconds != nil && item.recordedContentSize != nil
     }
 
     /// 固定优先级：ModuleIdentifier 声明顺序（与 ModuleRegistry 顺序一致）。
