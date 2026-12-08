@@ -30,6 +30,15 @@ enum AppUninstallerScanStateEvent: Sendable, Equatable {
     case iconLoaded(ApplicationCatalogKey)
     case staleIconCompletionRejected(ApplicationCatalogKey)
     case diskCacheShown
+    /// 卸载进行中到达的扫描完成：暂存，卸载成功则丢弃，失败则随后应用。
+    case completionDeferredByUninstall(UUID)
+}
+
+/// 卸载期间到达的扫描完成结果。
+private struct DeferredScanCompletion {
+    let snapshot: ApplicationScanSnapshot
+    let generation: UUID
+    let requestID: UUID
 }
 
 @Observable
@@ -95,6 +104,7 @@ final class AppUninstallerViewModel {
     private var sessionGeneration = UUID()
     private var uninstallTask: Task<Void, Never>?
     private var uninstallRequestID: UUID?
+    private var deferredScanCompletion: DeferredScanCompletion?
 
     static let iconLoadConcurrencyLimit = 8
 
@@ -150,7 +160,8 @@ final class AppUninstallerViewModel {
         phase == .ready && apps.isEmpty
     }
 
-    /// 当前列表来自上次扫描，新的扫描还没完成。此时只能查看，不能卸载。
+    /// 当前列表来自上次扫描（或卸载后派生），新的扫描还没完成。
+    /// 此时仍可卸载：删除前 service 按扫描时记录的文件身份逐项重新校验。
     var isShowingCachedResults: Bool {
         applicationSnapshot == nil && cachedSnapshot != nil && phase == .loadingApps
     }
@@ -485,7 +496,6 @@ final class AppUninstallerViewModel {
     @discardableResult
     func uninstall() -> Task<Void, Never>? {
         guard uninstallTask == nil,
-              !isShowingCachedResults,
               let app = selectedApp,
               let residuals
         else { return nil }
@@ -494,6 +504,8 @@ final class AppUninstallerViewModel {
             .filter {
                 selectedResidualPaths.contains($0.path) && $0.canSelectIndividually
             }
+        // 派生缓存以卸载前显示的那份结果为基础，卸载期间不会被替换。
+        let baseSnapshot = displaySnapshot
         let requestID = UUID()
         let generation = sessionGeneration
         uninstallRequestID = requestID
@@ -506,16 +518,10 @@ final class AppUninstallerViewModel {
                   self.sessionGeneration == generation,
                   self.uninstallRequestID == requestID
             else { return }
-            self.uninstallRequestID = nil
-            self.uninstallTask = nil
-            self.report = result
-            guard result.appRemoved || result.residualsRemoved > 0 else {
-                self.phase = .ready
-                return
-            }
-            self.showDerivedResults(
-                afterUninstalling: app,
-                report: result,
+            await self.finishUninstall(
+                result,
+                app: app,
+                baseSnapshot: baseSnapshot,
                 submittedResidualPaths: Set(selected.map(\.path))
             )
         }
@@ -523,13 +529,44 @@ final class AppUninstallerViewModel {
         return task
     }
 
+    private func finishUninstall(
+        _ result: UninstallReport,
+        app: InstalledApp,
+        baseSnapshot: ApplicationScanSnapshot?,
+        submittedResidualPaths: Set<String>
+    ) async {
+        uninstallRequestID = nil
+        uninstallTask = nil
+        report = result
+        let deferred = deferredScanCompletion
+        deferredScanCompletion = nil
+        guard result.appRemoved || result.residualsRemoved > 0 else {
+            phase = loadAppsTask == nil && refreshTask == nil ? .ready : .loadingApps
+            if let deferred {
+                await finishScan(
+                    deferred.snapshot,
+                    generation: deferred.generation,
+                    requestID: deferred.requestID
+                )
+            }
+            return
+        }
+        showDerivedResults(
+            from: baseSnapshot,
+            afterUninstalling: app,
+            report: result,
+            submittedResidualPaths: submittedResidualPaths
+        )
+    }
+
     /// 卸载成功后不丢弃缓存：从卸载前的结果派生出新快照先行展示，同时后台重新扫描。
     private func showDerivedResults(
+        from baseSnapshot: ApplicationScanSnapshot?,
         afterUninstalling app: InstalledApp,
         report: UninstallReport,
         submittedResidualPaths: Set<String>
     ) {
-        let derived = displaySnapshot?.applyingUninstall(
+        let derived = baseSnapshot?.applyingUninstall(
             of: app.catalogKey,
             report: report,
             submittedResidualPaths: submittedResidualPaths
@@ -613,6 +650,16 @@ final class AppUninstallerViewModel {
             await scanStateObserver?(.staleCompletionRejected(requestID))
             return
         }
+        // 卸载进行中不覆盖卸载状态；service 卸载成功后会取消在途扫描（返回空结果）。
+        if uninstallRequestID != nil {
+            deferredScanCompletion = DeferredScanCompletion(
+                snapshot: snapshot,
+                generation: generation,
+                requestID: requestID
+            )
+            await scanStateObserver?(.completionDeferredByUninstall(requestID))
+            return
+        }
 
         let selectedKey = selectedApp?.catalogKey
         applicationSnapshot = snapshot
@@ -646,6 +693,7 @@ final class AppUninstallerViewModel {
         sessionGeneration = UUID()
         uninstallRequestID = nil
         uninstallTask = nil
+        deferredScanCompletion = nil
         refreshRequestID = nil
         refreshTask?.cancel()
         refreshTask = nil

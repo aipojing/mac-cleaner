@@ -536,8 +536,7 @@ struct AppUninstallerView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
-            .disabled(viewModel.isUninstalling || viewModel.isShowingCachedResults)
-            .help(viewModel.isShowingCachedResults ? "正在后台更新关联资源，更新完成后才能卸载" : "")
+            .disabled(viewModel.isUninstalling)
             .confirmationDialog("确认卸载", isPresented: $showConfirm) {
                 Button("卸载并清理残留", role: .destructive) {
                     showConfirm = false

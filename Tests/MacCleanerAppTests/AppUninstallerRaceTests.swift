@@ -648,8 +648,8 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.displaySize(for: survivor) == 150)
     }
 
-    @Test("再次进入页面时先显示上次结果，后台扫描完成后替换，期间不能卸载")
-    func reentryShowsCachedResultsWhileRescanning() async {
+    @Test("再次进入页面时先显示上次结果，后台扫描完成后替换；期间可以卸载，失败后保持后台更新")
+    func reentryShowsCachedResultsWhileRescanning() async throws {
         let app = makeApp("com.example.cached")
         let residuals = makeResiduals(label: "cached-residual")
         let service = ControlledApplicationScanService()
@@ -675,7 +675,13 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.associationProgressText == "显示的是上次扫描结果，正在后台更新")
         viewModel.selectApp(app)
         #expect(viewModel.residuals?.groups.first?.id == "cached-residual")
-        #expect(viewModel.uninstall() == nil)
+        let failedUninstall = try #require(viewModel.uninstall())
+        await failedUninstall.value
+        #expect(await service.uninstallCallCount == 1)
+        #expect(viewModel.report?.failures == 1)
+        #expect(viewModel.phase == .loadingApps)
+        #expect(viewModel.isShowingCachedResults)
+        #expect(viewModel.residuals?.groups.first?.id == "cached-residual")
 
         let fresh = makeResiduals(label: "fresh-residual")
         await service.finish(
@@ -689,7 +695,7 @@ struct AppUninstallerRaceTests {
     }
 
     @Test("启动后第一次进入：先显示磁盘上的上次结果，扫描完成后写回磁盘")
-    func firstEntryShowsDiskCacheAndSavesFreshResult() async {
+    func firstEntryShowsDiskCacheAndSavesFreshResult() async throws {
         let app = makeApp("com.example.disk")
         let cache = InMemorySnapshotCache(
             initial: makeSnapshot(
@@ -713,7 +719,9 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.isShowingCachedResults)
         viewModel.selectApp(app)
         #expect(viewModel.residuals?.groups.first?.id == "disk-residual")
-        #expect(viewModel.uninstall() == nil)
+        try await #require(viewModel.uninstall()).value
+        #expect(await service.uninstallCallCount == 1)
+        #expect(viewModel.isShowingCachedResults)
 
         await service.waitUntilRequestCount(1)
         await service.finish(

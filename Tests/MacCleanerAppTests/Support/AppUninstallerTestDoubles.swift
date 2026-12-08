@@ -206,6 +206,7 @@ actor ControlledApplicationScanService: AppUninstalling {
     private var requestWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
     private(set) var scanCallCount = 0
     private(set) var findResidualsCallCount = 0
+    private(set) var uninstallCallCount = 0
 
     func refreshApplications() async {}
 
@@ -228,7 +229,8 @@ actor ControlledApplicationScanService: AppUninstalling {
     }
 
     func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
-        UninstallReport(
+        uninstallCallCount += 1
+        return UninstallReport(
             appName: app.name,
             appRemoved: false,
             residualsRemoved: 0,

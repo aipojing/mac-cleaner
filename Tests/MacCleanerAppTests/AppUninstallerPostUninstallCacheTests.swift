@@ -56,13 +56,18 @@ private func successReport(appRemoved: Bool, residualsRemoved: Int) -> Uninstall
 }
 
 /// 第一次扫描立即返回 `initial`；之后的扫描挂起，直到测试调用 `finishPendingScan`。
+/// `holdUninstall()` 后卸载挂起，直到 `releaseUninstall()`。
 private actor GatedRescanService: AppUninstalling {
     private let initial: ApplicationScanSnapshot
-    private let report: UninstallReport
-    private var pending: CheckedContinuation<ApplicationScanSnapshot, Never>?
+    private var report: UninstallReport
+    private var pending: [CheckedContinuation<ApplicationScanSnapshot, Never>] = []
     private var scanWaiters: [(Int, CheckedContinuation<Void, Never>)] = []
+    private var holdsUninstall = false
+    private var uninstallGate: CheckedContinuation<Void, Never>?
+    private var uninstallStartWaiters: [CheckedContinuation<Void, Never>] = []
     private(set) var scanCallCount = 0
     private(set) var submittedPaths: [String] = []
+    private(set) var uninstalledApps: [ApplicationCatalogKey] = []
 
     init(initial: ApplicationScanSnapshot, report: UninstallReport) {
         self.initial = initial
@@ -79,7 +84,7 @@ private actor GatedRescanService: AppUninstalling {
         scanWaiters.removeAll { scanCallCount >= $0.0 }
         ready.forEach { $0.1.resume() }
         guard scanCallCount > 1 else { return initial }
-        return await withCheckedContinuation { pending = $0 }
+        return await withCheckedContinuation { pending.append($0) }
     }
 
     func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
@@ -88,7 +93,29 @@ private actor GatedRescanService: AppUninstalling {
 
     func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
         submittedPaths = residualItems.map(\.path)
+        uninstalledApps.append(app.catalogKey)
+        if holdsUninstall {
+            uninstallStartWaiters.forEach { $0.resume() }
+            uninstallStartWaiters.removeAll()
+            await withCheckedContinuation { uninstallGate = $0 }
+        }
         return report
+    }
+
+    func setReport(_ report: UninstallReport) { self.report = report }
+
+    func holdUninstall() { holdsUninstall = true }
+
+    func waitUntilUninstallHeld() async {
+        guard uninstallGate == nil else { return }
+        await withCheckedContinuation { uninstallStartWaiters.append($0) }
+    }
+
+    func releaseUninstall() async {
+        while uninstallGate == nil { await Task.yield() }
+        holdsUninstall = false
+        uninstallGate?.resume()
+        uninstallGate = nil
     }
 
     func waitUntilScanCount(_ count: Int) async {
@@ -96,10 +123,11 @@ private actor GatedRescanService: AppUninstalling {
         await withCheckedContinuation { scanWaiters.append((count, $0)) }
     }
 
+    /// 结束所有挂起的扫描（被取消的旧会话扫描也一并返回，结果会被 generation 拒绝）。
     func finishPendingScan(with snapshot: ApplicationScanSnapshot) async {
-        while pending == nil { await Task.yield() }
-        pending?.resume(returning: snapshot)
-        pending = nil
+        while pending.isEmpty { await Task.yield() }
+        pending.forEach { $0.resume(returning: snapshot) }
+        pending.removeAll()
     }
 }
 
@@ -126,7 +154,16 @@ private actor CompletionCounter {
     private var completed = 0
     private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
 
+    private var deferred = 0
+    private var deferredWaiters: [CheckedContinuation<Void, Never>] = []
+
     func record(_ event: AppUninstallerScanStateEvent) {
+        if case .completionDeferredByUninstall = event {
+            deferred += 1
+            deferredWaiters.forEach { $0.resume() }
+            deferredWaiters.removeAll()
+            return
+        }
         guard case .completed = event else { return }
         completed += 1
         let ready = waiters.filter { completed >= $0.0 }
@@ -137,6 +174,11 @@ private actor CompletionCounter {
     func wait(for count: Int) async {
         guard completed < count else { return }
         await withCheckedContinuation { waiters.append((count, $0)) }
+    }
+
+    func waitForDeferredCompletion() async {
+        guard deferred == 0 else { return }
+        await withCheckedContinuation { deferredWaiters.append($0) }
     }
 }
 
@@ -161,6 +203,32 @@ struct AppUninstallerPostUninstallCacheTests {
             (target, postResiduals("target-residual", items: [keep, drop])),
             (other, postResiduals("other-residual", items: [otherItem])),
         ])
+    }
+
+    private let third = postApp("Third")
+    private let thirdItem = postItem("/tmp/third/data", size: 5)
+
+    private var threeApps: ApplicationScanSnapshot {
+        postSnapshot([
+            (target, postResiduals("target-residual", items: [keep, drop])),
+            (other, postResiduals("other-residual", items: [otherItem])),
+            (third, postResiduals("third-residual", items: [thirdItem])),
+        ])
+    }
+
+    /// 初次扫描完成后卸载 target，进入“显示派生缓存、后台扫描进行中”的状态。
+    private func enterCachedStateAfterFirstUninstall(
+        service: GatedRescanService,
+        cache: RecordingSnapshotCache,
+        counter: CompletionCounter
+    ) async throws -> AppUninstallerViewModel {
+        let viewModel = makeViewModel(service: service, cache: cache, counter: counter)
+        viewModel.loadApps()
+        await counter.wait(for: 1)
+        viewModel.selectApp(target)
+        try await #require(viewModel.uninstall()).value
+        await service.waitUntilScanCount(2)
+        return viewModel
     }
 
     private func makeViewModel(
@@ -202,7 +270,6 @@ struct AppUninstallerPostUninstallCacheTests {
         viewModel.selectApp(other)
         #expect(viewModel.residuals?.groups.first?.id == "other-residual")
         #expect(viewModel.displaySize(for: other) == 170)
-        #expect(viewModel.uninstall() == nil)
 
         await cache.waitUntil { $0.savedSnapshots.count >= 2 }
         let derived = try #require(cache.savedSnapshots.last)
@@ -245,7 +312,6 @@ struct AppUninstallerPostUninstallCacheTests {
         #expect(viewModel.residuals?.groups.flatMap(\.items).map(\.path) == [keep.path])
         #expect(viewModel.selectedResidualPaths.isEmpty)
         #expect(viewModel.report?.residualsRemoved == 1)
-        #expect(viewModel.uninstall() == nil)
 
         await cache.waitUntil { $0.savedSnapshots.count >= 2 }
         let derived = try #require(cache.savedSnapshots.last)
@@ -287,5 +353,116 @@ struct AppUninstallerPostUninstallCacheTests {
         await service.finishPendingScan(with: postSnapshot([]))
         await counter.wait(for: 2)
         #expect(viewModel.isApplicationListUnavailable)
+    }
+
+    @Test("显示缓存期间可以卸载；连续卸载两个应用后列表与派生缓存都不含两者")
+    func consecutiveUninstallsWhileShowingCache() async throws {
+        let service = GatedRescanService(
+            initial: threeApps,
+            report: successReport(appRemoved: true, residualsRemoved: 1)
+        )
+        let cache = RecordingSnapshotCache()
+        let counter = CompletionCounter()
+        let viewModel = try await enterCachedStateAfterFirstUninstall(
+            service: service, cache: cache, counter: counter
+        )
+        #expect(viewModel.isShowingCachedResults)
+
+        viewModel.selectApp(other)
+        viewModel.toggleResidual(otherItem)
+        let second = try #require(viewModel.uninstall())
+        await second.value
+        await service.waitUntilScanCount(3)
+
+        #expect(await service.uninstalledApps == [target.catalogKey, other.catalogKey])
+        #expect(await service.submittedPaths == [otherItem.path])
+        #expect(viewModel.apps.map(\.catalogKey) == [third.catalogKey])
+        #expect(viewModel.isShowingCachedResults)
+        await cache.waitUntil { $0.savedSnapshots.count >= 3 }
+        #expect(cache.savedSnapshots.last?.catalog.applications.map(\.catalogKey) == [third.catalogKey])
+
+        let fresh = postSnapshot([(third, postResiduals("third-fresh", items: [thirdItem]))])
+        await service.finishPendingScan(with: fresh)
+        await counter.wait(for: 2)
+        #expect(viewModel.apps.map(\.catalogKey) == [third.catalogKey])
+        #expect(!viewModel.isShowingCachedResults)
+    }
+
+    @Test("卸载进行中到达的后台扫描完成不会打断卸载，成功后以卸载前显示的结果派生")
+    func scanCompletionDuringUninstallIsDeferredThenDiscarded() async throws {
+        let service = GatedRescanService(
+            initial: threeApps,
+            report: successReport(appRemoved: true, residualsRemoved: 0)
+        )
+        let cache = RecordingSnapshotCache()
+        let counter = CompletionCounter()
+        let viewModel = try await enterCachedStateAfterFirstUninstall(
+            service: service, cache: cache, counter: counter
+        )
+        viewModel.selectApp(other)
+        await service.holdUninstall()
+        let task = try #require(viewModel.uninstall())
+        await service.waitUntilUninstallHeld()
+
+        // 后台扫描在卸载期间完成，结果里仍含正在卸载的 other。
+        let staleDuringUninstall = postSnapshot([
+            (other, postResiduals("other-during", items: [otherItem])),
+            (third, postResiduals("third-during", items: [thirdItem])),
+        ])
+        await service.finishPendingScan(with: staleDuringUninstall)
+        await counter.waitForDeferredCompletion()
+        #expect(viewModel.phase == .uninstalling)
+        #expect(viewModel.isUninstalling)
+        #expect(viewModel.selectedApp?.catalogKey == other.catalogKey)
+        #expect(viewModel.applicationSnapshot == nil)
+
+        await service.releaseUninstall()
+        await task.value
+        await service.waitUntilScanCount(3)
+        #expect(viewModel.apps.map(\.catalogKey) == [third.catalogKey])
+        #expect(viewModel.isShowingCachedResults)
+        #expect(viewModel.report?.appRemoved == true)
+        await cache.waitUntil { $0.savedSnapshots.count >= 3 }
+        #expect(cache.savedSnapshots.last?.catalog.applications.map(\.catalogKey) == [third.catalogKey])
+    }
+
+    @Test("缓存期间卸载失败时，卸载中到达的扫描结果在失败后照常应用")
+    func deferredScanAppliesAfterFailedUninstall() async throws {
+        let service = GatedRescanService(
+            initial: threeApps,
+            report: successReport(appRemoved: true, residualsRemoved: 0)
+        )
+        let cache = RecordingSnapshotCache()
+        let counter = CompletionCounter()
+        let viewModel = try await enterCachedStateAfterFirstUninstall(
+            service: service, cache: cache, counter: counter
+        )
+        await service.setReport(UninstallReport(
+            appName: other.name, appRemoved: false, residualsRemoved: 0,
+            failures: 1, bytesMovedToTrash: 0
+        ))
+        viewModel.selectApp(other)
+        await service.holdUninstall()
+        let task = try #require(viewModel.uninstall())
+        await service.waitUntilUninstallHeld()
+
+        let fresh = postSnapshot([
+            (other, postResiduals("other-fresh", items: [otherItem])),
+            (third, postResiduals("third-fresh", items: [thirdItem])),
+        ])
+        await service.finishPendingScan(with: fresh)
+        await counter.waitForDeferredCompletion()
+        #expect(viewModel.isUninstalling)
+
+        await service.releaseUninstall()
+        await task.value
+        await counter.wait(for: 2)
+        #expect(viewModel.phase == .ready)
+        #expect(!viewModel.isShowingCachedResults)
+        #expect(viewModel.report?.failures == 1)
+        #expect(viewModel.apps.map(\.catalogKey) == [other.catalogKey, third.catalogKey])
+        #expect(viewModel.selectedApp?.catalogKey == other.catalogKey)
+        #expect(viewModel.residuals?.groups.first?.id == "other-fresh")
+        #expect(await service.scanCallCount == 2)
     }
 }
