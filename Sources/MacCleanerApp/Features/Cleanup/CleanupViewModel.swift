@@ -120,44 +120,43 @@ final class CleanupViewModel {
     }
 
     var state: State = .idle
+    private let history: CleanupHistoryStore
+
+    init(history: CleanupHistoryStore = .shared) {
+        self.history = history
+    }
 
     func clean(items: [CleanableItem], dryRun: Bool = false) {
         guard !items.isEmpty else { return }
 
         state = .cleaning(progress: 0, current: "")
-
+        let modules = ModuleRegistry.allModules()
         Task {
-            var grouped: [ModuleIdentifier: [CleanableItem]] = [:]
-            for item in items {
-                grouped[item.category, default: []].append(item)
-            }
-
-            let moduleIDs = Array(grouped.keys)
-            var allReports: [CleanupReport] = []
-
-            for (index, moduleID) in moduleIDs.enumerated() {
-                guard let module = ModuleRegistry.module(for: moduleID),
-                      let batch = grouped[moduleID]
-                else { continue }
-
-                let progress = Double(index + 1) / Double(moduleIDs.count)
-                state = .cleaning(progress: progress, current: module.displayName)
-
-                do {
-                    let report = try await module.clean(items: batch, dryRun: dryRun)
-                    allReports.append(report)
-                } catch {
-                    state = .failed("清理 \(module.displayName) 失败: \(error.localizedDescription)")
-                    return
-                }
-            }
-
-            // 持久化清理记录
-            await CleanupHistoryStore.shared.record(reports: allReports, dryRun: dryRun)
-
-            let summary = CleanupSummary(reports: allReports, dryRun: dryRun)
-            state = .done(summary: summary)
+            await runClean(items: items, dryRun: dryRun, modules: modules)
         }
+    }
+
+    /// 测试可等待的清理入口。模块抛错或缺失时记为该模块的失败项并继续，
+    /// 结束后进入完成态并写一次历史。`.failed` 不用于中途失败。
+    func runClean(
+        items: [CleanableItem],
+        dryRun: Bool,
+        modules: [any CleanerModule]
+    ) async {
+        let work = ModuleCleanupBatch.entries(items: items, modules: modules)
+        var reports: [CleanupReport] = []
+        reports.reserveCapacity(work.count)
+        for (index, entry) in work.enumerated() {
+            state = .cleaning(
+                progress: Double(index + 1) / Double(work.count),
+                current: entry.displayName
+            )
+            let result = await entry.execute(dryRun: dryRun)
+            reports.append(result.report)
+        }
+
+        await history.record(reports: reports, dryRun: dryRun)
+        state = .done(summary: CleanupSummary(reports: reports, dryRun: dryRun))
     }
 
     func reset() {

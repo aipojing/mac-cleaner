@@ -99,39 +99,45 @@ public struct InteractiveCommand {
             return
         }
 
-        // Step 7: Execute
+        // Step 7: Execute。单个模块抛错时记为失败并继续，最后仍输出汇总。
         print("\n\(ANSIStyle.bold)🧹 开始清理...\(ANSIStyle.reset)\n")
-
-        var reports: [CleanupReport] = []
-        var grouped: [ModuleIdentifier: [CleanableItem]] = [:]
-        for item in selectedItems {
-            grouped[item.category, default: []].append(item)
-        }
-
-        for module in selectedModules {
-            guard let items = grouped[module.identifier], !items.isEmpty else { continue }
-            print("  清理 \(module.displayName)...", terminator: "")
-            fflush(stdout)
-            let report = try await module.clean(items: items, dryRun: false)
-            reports.append(report)
-            if report.failureCount > 0 {
-                print(" \(ANSIStyle.yellow)⚠\(ANSIStyle.reset) \(report.successCount)/\(items.count)")
-                for failed in report.failedItems {
-                    print("    \(ANSIStyle.red)✗\(ANSIStyle.reset) \(failed.path): \(failed.error)")
-                }
-            } else {
-                print(" \(ANSIStyle.green)✔\(ANSIStyle.reset)")
+        let outcome = await ModuleCleanupBatch.run(
+            items: selectedItems,
+            modules: selectedModules,
+            dryRun: false,
+            notify: { notice in
+                Self.printInteractiveCleanup(notice)
             }
-        }
+        )
 
         // Step 8: Summary
         print("\n\(ANSIStyle.green)✨ 清理完成！\(ANSIStyle.reset)")
-        let facts = CleanupRunFacts(reports: reports, dryRun: false)
-        for line in CleanupCLIPresentation.lines(
-            for: facts,
+        for line in ModuleCleanupBatch.summaryLines(
+            for: outcome,
+            dryRun: false,
             formatSize: ANSIStyle.coloredSize
         ) {
             print(line)
+        }
+    }
+
+    private static func printInteractiveCleanup(_ notice: ModuleCleanupNotice) {
+        switch notice {
+        case .willClean(_, _, let displayName):
+            print("  清理 \(displayName)...", terminator: "")
+            fflush(stdout)
+        case let .didClean(report, errorMessage):
+            if let errorMessage {
+                print(" \(ANSIStyle.red)✘ 失败: \(errorMessage)\(ANSIStyle.reset)")
+            } else if report.failureCount > 0 {
+                let total = report.successCount + report.failureCount
+                print(" \(ANSIStyle.yellow)⚠\(ANSIStyle.reset) \(report.successCount)/\(total)")
+            } else {
+                print(" \(ANSIStyle.green)✔\(ANSIStyle.reset)")
+            }
+            for failed in report.failedItems {
+                print("    \(ANSIStyle.red)✗\(ANSIStyle.reset) \(failed.path): \(failed.error)")
+            }
         }
     }
 

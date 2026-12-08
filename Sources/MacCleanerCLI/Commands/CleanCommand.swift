@@ -205,57 +205,63 @@ public struct CleanCommand: AsyncParsableCommand {
             return
         }
 
+        try await cleanSelectedItems(allItems, modules: modules, dryRun: dryRun)
+    }
+
+    /// 按 `ModuleIdentifier.allCases` 清理。整模块抛错时条目记为失败并继续，
+    /// 汇总打印之后若有模块级错误则以非零退出码结束。
+    private func cleanSelectedItems(
+        _ items: [CleanableItem],
+        modules: [any CleanerModule],
+        dryRun: Bool
+    ) async throws {
         print("\n\(ANSIStyle.bold)🧹 开始清理...\(ANSIStyle.reset)\n")
-
-        var reports: [CleanupReport] = []
-        var failedModules: [(name: String, error: String)] = []
-
-        // Group items by module
-        var grouped: [ModuleIdentifier: [CleanableItem]] = [:]
-        for item in allItems {
-            grouped[item.category, default: []].append(item)
-        }
-
-        for module in modules {
-            guard let items = grouped[module.identifier], !items.isEmpty else { continue }
-            print("  清理 \(module.displayName)...", terminator: "")
-            fflush(stdout)
-            do {
-                let report = try await module.clean(items: items, dryRun: dryRun)
-                reports.append(report)
-
-                if report.failureCount > 0 {
-                    print(" \(ANSIStyle.yellow)⚠\(ANSIStyle.reset) \(report.successCount) 成功, \(report.failureCount) 失败")
-                } else {
-                    print(" \(ANSIStyle.green)✔\(ANSIStyle.reset)")
-                }
-            } catch {
-                // 单模块失败不中断批次：记录后继续后续模块
-                failedModules.append((name: module.displayName, error: error.localizedDescription))
-                print(" \(ANSIStyle.red)✘ 失败: \(error.localizedDescription)\(ANSIStyle.reset)")
+        let outcome = await ModuleCleanupBatch.run(
+            items: items,
+            modules: modules,
+            dryRun: dryRun,
+            notify: { notice in
+                Self.printCleanProgress(notice)
             }
-        }
+        )
 
-        let facts = CleanupRunFacts(reports: reports, dryRun: dryRun)
         print("")
         if dryRun {
             print("\(ANSIStyle.yellow)⚠ 试运行模式 — 以上操作未实际执行\(ANSIStyle.reset)")
         } else {
             print("\(ANSIStyle.green)✨ 清理完成\(ANSIStyle.reset)")
         }
-        for line in CleanupCLIPresentation.lines(
-            for: facts,
+        for line in ModuleCleanupBatch.summaryLines(
+            for: outcome,
+            dryRun: dryRun,
             formatSize: ANSIStyle.coloredSize
         ) {
             print(line)
         }
 
-        if !failedModules.isEmpty {
-            print("\n\(ANSIStyle.red)以下模块清理失败:\(ANSIStyle.reset)")
-            for failure in failedModules {
-                print("  \(ANSIStyle.red)✘\(ANSIStyle.reset) \(failure.name): \(failure.error)")
+        guard !outcome.moduleErrors.isEmpty else { return }
+        print("\n\(ANSIStyle.red)以下模块清理失败:\(ANSIStyle.reset)")
+        for failure in outcome.moduleErrors {
+            print("  \(ANSIStyle.red)✘\(ANSIStyle.reset) \(failure.module.displayName): \(failure.message)")
+        }
+        throw ExitCode.failure
+    }
+
+    private static func printCleanProgress(_ notice: ModuleCleanupNotice) {
+        switch notice {
+        case .willClean(_, _, let displayName):
+            print("  清理 \(displayName)...", terminator: "")
+            fflush(stdout)
+        case let .didClean(report, errorMessage):
+            if let errorMessage {
+                print(" \(ANSIStyle.red)✘ 失败: \(errorMessage)\(ANSIStyle.reset)")
+            } else if report.failureCount > 0 {
+                print(
+                    " \(ANSIStyle.yellow)⚠\(ANSIStyle.reset) \(report.successCount) 成功, \(report.failureCount) 失败"
+                )
+            } else {
+                print(" \(ANSIStyle.green)✔\(ANSIStyle.reset)")
             }
-            throw ExitCode.failure
         }
     }
 

@@ -65,14 +65,14 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 ### CLI Layer (`Sources/MacCleanerCLI/`)
 
-三个子命令（`scan`, `clean`, `list`；`MAC_CLEANER_HOME` 对 `scan`/`clean` 生效）+ 默认 `InteractiveCommand`（TUI 箭头键选择列表）。`clean --yes` 仍打印每条路径、大小和去向，只跳过确认提问；`--yes --dry-run` 的预览文本与不带 `--yes` 的试运行相同。TUI 组件：`ANSIStyle`、`SelectionList`、`TableRenderer`、`ProgressBar`、`ConfirmationPrompt`。
+三个子命令（`scan`, `clean`, `list`；`MAC_CLEANER_HOME` 对 `scan`/`clean` 生效）+ 默认 `InteractiveCommand`（TUI 箭头键选择列表）。`clean --yes` 仍打印每条路径、大小和去向，只跳过确认提问；`--yes --dry-run` 的预览文本与不带 `--yes` 的试运行相同。多模块清理由 `ModuleCleanupBatch` 按 `ModuleIdentifier.allCases` 执行；单个模块抛错时该模块条目记为失败并继续，`clean` 在汇总后仍以非零退出码结束。TUI 组件：`ANSIStyle`、`SelectionList`、`TableRenderer`、`ProgressBar`、`ConfirmationPrompt`。
 
 ### App Layer (`Sources/MacCleanerApp/`)
 
 SwiftUI macOS 14+ 应用，使用 `@Observable` ViewModels：
 - **ScanViewModel**: 状态机 idle → scanning → done/failed
 - **ResultsViewModel**: 管理选择状态，`.destructive` 项勾选时触发二次确认弹窗；`scanIssues(for:)` 供模块标题显示“N 处未能读取”
-- **CleanupViewModel**: 删除进度和结果
+- **CleanupViewModel**: 删除进度和结果。单个模块抛错或找不到模块时，该模块条目记为失败并继续，最后进入完成态并写一次历史；`.failed` 不用于中途失败。
 
 App 流程: FDA 权限检查 → 模块选择 → 扫描 → 结果展示（sidebar + detail）→ 确认 → 执行删除。
 
