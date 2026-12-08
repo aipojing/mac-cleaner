@@ -14,6 +14,7 @@ struct ImmediateRetryClock: AIRetryClock {
 /// 支持 gate 阻塞（测试并发上限与取消），不访问真实网络。
 actor RecordingAssessmentProvider: AIAssessmentProviding {
     private let fixedResults: [AIAssessment]?
+    private let fixedFailures: [String: AIResponseFailure]
     private let summary: String
     private let repeatingError: (any Error)?
     private var errorQueue: [any Error]
@@ -31,12 +32,14 @@ actor RecordingAssessmentProvider: AIAssessmentProviding {
     ///   - errors: 按调用顺序依次抛出的错误队列，耗尽后返回成功。
     init(
         results: [AIAssessment]? = nil,
+        failures: [String: AIResponseFailure] = [:],
         summary: String = "fresh",
         error: (any Error)? = nil,
         errors: [any Error] = [],
         gated: Bool = false
     ) {
         fixedResults = results
+        fixedFailures = failures
         self.summary = summary
         repeatingError = error
         errorQueue = errors
@@ -57,7 +60,7 @@ actor RecordingAssessmentProvider: AIAssessmentProviding {
         waiters.forEach { $0.resume() }
     }
 
-    func assess(_ subjects: [AIAssessmentSubject]) async throws -> [AIAssessment] {
+    func assess(_ subjects: [AIAssessmentSubject]) async throws -> AIAssessmentBatch {
         callCount += 1
         batchSizes.append(subjects.count)
         inFlight += 1
@@ -74,14 +77,19 @@ actor RecordingAssessmentProvider: AIAssessmentProviding {
 
         if let repeatingError { throw repeatingError }
         if !errorQueue.isEmpty { throw errorQueue.removeFirst() }
-        if let fixedResults { return fixedResults }
-        return subjects.map {
-            // swiftlint:disable:next force_try
-            (try! AIAssessment.fixture(
-                subjectID: $0.subjectID,
-                fingerprint: $0.fingerprint,
-                summary: summary
-            ))
+        if let fixedResults {
+            return AIAssessmentBatch(assessments: fixedResults, failures: fixedFailures)
         }
+        let assessments = subjects
+            .filter { fixedFailures[$0.subjectID] == nil }
+            .map {
+                // swiftlint:disable:next force_try
+                (try! AIAssessment.fixture(
+                    subjectID: $0.subjectID,
+                    fingerprint: $0.fingerprint,
+                    summary: summary
+                ))
+            }
+        return AIAssessmentBatch(assessments: assessments, failures: fixedFailures)
     }
 }

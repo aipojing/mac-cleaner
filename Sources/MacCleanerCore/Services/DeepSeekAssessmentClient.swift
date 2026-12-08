@@ -84,7 +84,7 @@ public struct DeepSeekAssessmentClient: AIAssessmentProviding {
         self.now = now
     }
 
-    public func assess(_ subjects: [AIAssessmentSubject]) async throws -> [AIAssessment] {
+    public func assess(_ subjects: [AIAssessmentSubject]) async throws -> AIAssessmentBatch {
         guard (1...Self.maxSubjectsPerRequest).contains(subjects.count) else {
             throw AssessmentValidationError.mismatchedSubjects
         }
@@ -101,14 +101,7 @@ public struct DeepSeekAssessmentClient: AIAssessmentProviding {
         }
 
         try mapStatus(response)
-
-        let decoded: DeepSeekChatResponse
-        do {
-            decoded = try JSONDecoder().decode(DeepSeekChatResponse.self, from: data)
-        } catch {
-            throw AssessmentValidationError.invalidSchema
-        }
-        return try validate(decoded, against: subjects)
+        return try DeepSeekResponseValidator(now: now).validate(data: data, against: subjects)
     }
 
     // MARK: - 请求构造
@@ -174,67 +167,6 @@ public struct DeepSeekAssessmentClient: AIAssessmentProviding {
             throw DeepSeekClientError.serviceUnavailable
         default:
             throw DeepSeekClientError.httpStatus(response.statusCode)
-        }
-    }
-
-    // MARK: - 响应校验
-
-    /// 只解析 `submit_assessments` 工具调用；校验响应数量、subject ID
-    /// 集合和 fingerprint 与本次输入完全一致，拒绝重复、缺失、多余项。
-    private func validate(
-        _ response: DeepSeekChatResponse,
-        against subjects: [AIAssessmentSubject]
-    ) throws -> [AIAssessment] {
-        let toolCall = response.choices
-            .flatMap { $0.message.toolCalls ?? [] }
-            .first { $0.function.name == DeepSeekRequestSchema.toolName }
-        guard let toolCall else { throw AssessmentValidationError.invalidSchema }
-
-        let arguments: SubmitAssessmentsArguments
-        do {
-            arguments = try JSONDecoder().decode(
-                SubmitAssessmentsArguments.self,
-                from: Data(toolCall.function.arguments.utf8)
-            )
-        } catch {
-            throw AssessmentValidationError.invalidSchema
-        }
-
-        let payloads = arguments.assessments
-        guard payloads.count == subjects.count,
-              Set(payloads.map(\.subjectID)).count == payloads.count else {
-            throw AssessmentValidationError.mismatchedSubjects
-        }
-
-        var byID: [String: SubmitAssessmentsArguments.AssessmentPayload] = [:]
-        for payload in payloads {
-            byID[payload.subjectID] = payload
-        }
-
-        return try subjects.map { subject in
-            guard let payload = byID[subject.subjectID] else {
-                throw AssessmentValidationError.mismatchedSubjects
-            }
-            guard payload.fingerprint == subject.fingerprint else {
-                throw AssessmentValidationError.mismatchedFingerprint
-            }
-            guard let risk = AIRiskLevel(rawValue: payload.risk),
-                  let recommendation = AIRecommendation(rawValue: payload.recommendation),
-                  let confidence = AIConfidence(rawValue: payload.confidence) else {
-                throw AssessmentValidationError.invalidSchema
-            }
-            return try AIAssessment(
-                subjectID: payload.subjectID,
-                fingerprint: payload.fingerprint,
-                summary: payload.summary,
-                explanation: payload.explanation,
-                risk: risk,
-                recommendation: recommendation,
-                confidence: confidence,
-                evidence: payload.evidence,
-                model: response.model,
-                assessedAt: now()
-            )
         }
     }
 }

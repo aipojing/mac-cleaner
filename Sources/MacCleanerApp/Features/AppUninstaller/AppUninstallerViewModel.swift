@@ -8,7 +8,8 @@ protocol ApplicationIconProviding: Sendable {
 
 struct WorkspaceApplicationIconProvider: ApplicationIconProviding {
     func icon(for app: InstalledApp) async -> NSImage {
-        let loaded = await Task.detached(priority: .utility) {
+        // 列表可见时就要显示图标；utility 会被同时进行的全盘关联扫描饿住。
+        let loaded = await Task.detached(priority: .userInitiated) {
             LoadedApplicationIcon(
                 image: NSWorkspace.shared.icon(forFile: app.path)
             )
@@ -29,6 +30,15 @@ enum AppUninstallerScanStateEvent: Sendable, Equatable {
     case iconLoaded(ApplicationCatalogKey)
     case staleIconCompletionRejected(ApplicationCatalogKey)
     case diskCacheShown
+    /// 卸载进行中到达的扫描完成：暂存，卸载成功则丢弃，失败则随后应用。
+    case completionDeferredByUninstall(UUID)
+}
+
+/// 卸载期间到达的扫描完成结果。
+private struct DeferredScanCompletion {
+    let snapshot: ApplicationScanSnapshot
+    let generation: UUID
+    let requestID: UUID
 }
 
 @Observable
@@ -71,15 +81,18 @@ final class AppUninstallerViewModel {
     private var cachedSnapshot: ApplicationScanSnapshot?
     private let snapshotCache: (any ApplicationScanSnapshotCaching)?
     private var didRequestDiskCache = false
+    private var diskCacheWrite: Task<Void, Never>?
     private(set) var associationProgressCompleted = 0
     private(set) var associationProgressTotal = 0
 
     private let service: any AppUninstalling
     private let iconProvider: any ApplicationIconProviding
-    private let iconLoadLimiter = AsyncLimiter(limit: 4)
+    private let iconLoadLimiter = AsyncLimiter(limit: AppUninstallerViewModel.iconLoadConcurrencyLimit)
     private let scanStateObserver: ScanStateObserver?
     private let fallbackIcon = NSImage(systemSymbolName: "app", accessibilityDescription: nil)
         ?? NSImage(size: NSSize(width: 32, height: 32))
+    /// 已加载的图标跨页面会话保留（catalogKey 含规范路径，路径变化即新键）；
+    /// 扫描完成时剔除已不在目录中的应用。
     private var iconsByCatalogKey: [ApplicationCatalogKey: NSImage] = [:]
     private var iconLoadTasks: [ApplicationCatalogKey: Task<Void, Never>] = [:]
     private var iconSessionRequestID: UUID?
@@ -91,6 +104,9 @@ final class AppUninstallerViewModel {
     private var sessionGeneration = UUID()
     private var uninstallTask: Task<Void, Never>?
     private var uninstallRequestID: UUID?
+    private var deferredScanCompletion: DeferredScanCompletion?
+
+    static let iconLoadConcurrencyLimit = 8
 
     init(
         service: any AppUninstalling = AppUninstallerService(),
@@ -144,7 +160,8 @@ final class AppUninstallerViewModel {
         phase == .ready && apps.isEmpty
     }
 
-    /// 当前列表来自上次扫描，新的扫描还没完成。此时只能查看，不能卸载。
+    /// 当前列表来自上次扫描（或卸载后派生），新的扫描还没完成。
+    /// 此时仍可卸载：删除前 service 按扫描时记录的文件身份逐项重新校验。
     var isShowingCachedResults: Bool {
         applicationSnapshot == nil && cachedSnapshot != nil && phase == .loadingApps
     }
@@ -184,7 +201,6 @@ final class AppUninstallerViewModel {
         let requestID = UUID()
         let generation = sessionGeneration
         loadAppsRequestID = requestID
-        iconSessionRequestID = requestID
         let pair = AsyncStream.makeStream(of: ApplicationScanEvent.self)
         let eventConsumer = Task { [weak self] in
             for await event in pair.stream {
@@ -218,9 +234,11 @@ final class AppUninstallerViewModel {
         }
     }
 
+    /// 先显示上次结果，并立即为这些应用调度图标，不等后台扫描的 discovered 事件。
     private func showCachedApplicationsIfNeeded() {
         guard apps.isEmpty, let cachedSnapshot else { return }
         apps = cachedSnapshot.catalog.applications
+        apps.forEach(scheduleIconIfNeeded)
     }
 
     /// 启动后第一次进入：从磁盘读上次的结果，读到时新扫描还没完成就先展示它。
@@ -372,26 +390,90 @@ final class AppUninstallerViewModel {
     }
 
     var bulkSelectionActionTitle: String {
-        areAllSelectableResidualsSelected ? "取消选择专属项" : "选择专属项"
+        areAllBulkSelectableResidualsSelected ? "取消选择专属项" : "选择专属项"
     }
 
-    var hasSelectableResiduals: Bool {
+    var hasBulkSelectableResiduals: Bool {
         !bulkSelectableResidualPaths.isEmpty
     }
 
-    var areAllSelectableResidualsSelected: Bool {
-        let selectablePaths = bulkSelectableResidualPaths
-        return !selectablePaths.isEmpty && selectablePaths.isSubset(of: selectedResidualPaths)
+    var areAllBulkSelectableResidualsSelected: Bool {
+        areAllSelected(bulkSelectableResidualPaths)
     }
 
-    func toggleSelectAllResiduals() {
-        guard !isUninstalling else { return }
-        let selectablePaths = bulkSelectableResidualPaths
-        guard !selectablePaths.isEmpty else { return }
-        if selectablePaths.isSubset(of: selectedResidualPaths) {
-            selectedResidualPaths.subtract(selectablePaths)
+    /// “选择专属项”：只勾选/取消有文件身份的专属条目。
+    func toggleBulkSelectableResiduals() {
+        toggleSelection(of: bulkSelectableResidualPaths)
+    }
+
+    /// “全选”范围：有文件身份且不与其他已安装应用共用的条目。
+    func isInSelectAllScope(_ item: ResidualItem) -> Bool {
+        item.canSelectIndividually && item.ownership != .shared
+    }
+
+    private var selectAllScopeResidualPaths: Set<String> {
+        guard let residuals else { return [] }
+        return Set(
+            residuals.groups.flatMap(\.items)
+                .filter(isInSelectAllScope)
+                .map(\.path)
+        )
+    }
+
+    var hasSelectAllScopeResiduals: Bool {
+        !selectAllScopeResidualPaths.isEmpty
+    }
+
+    var areAllSelectAllScopeResidualsSelected: Bool {
+        areAllSelected(selectAllScopeResidualPaths)
+    }
+
+    /// 顶部全选控件的三态。
+    var selectAllScopeSelectionState: SelectionState {
+        selectionState(of: selectAllScopeResidualPaths)
+    }
+
+    /// 左侧全选控件：只作用于全选范围内的条目，手动勾选的共用条目不受影响；
+    /// 部分已选时点击补齐全选。
+    func toggleSelectAllScopeResiduals() {
+        toggleSelection(of: selectAllScopeResidualPaths)
+    }
+
+    private func selectAllScopePaths(in group: ResidualGroup) -> Set<String> {
+        Set(group.items.filter(isInSelectAllScope).map(\.path))
+    }
+
+    func hasSelectAllScopeResiduals(in group: ResidualGroup) -> Bool {
+        !selectAllScopePaths(in: group).isEmpty
+    }
+
+    /// 分组标题勾选控件的三态，范围规则与顶部全选一致。
+    func selectAllScopeSelectionState(in group: ResidualGroup) -> SelectionState {
+        selectionState(of: selectAllScopePaths(in: group))
+    }
+
+    /// 全选/取消本组全选范围内的条目，不影响其他分组与共用条目。
+    func toggleSelectAllScopeResiduals(in group: ResidualGroup) {
+        toggleSelection(of: selectAllScopePaths(in: group))
+    }
+
+    private func selectionState(of paths: Set<String>) -> SelectionState {
+        SelectionState.of(
+            selected: paths.intersection(selectedResidualPaths).count,
+            total: paths.count
+        )
+    }
+
+    private func areAllSelected(_ paths: Set<String>) -> Bool {
+        !paths.isEmpty && paths.isSubset(of: selectedResidualPaths)
+    }
+
+    private func toggleSelection(of paths: Set<String>) {
+        guard !isUninstalling, !paths.isEmpty else { return }
+        if paths.isSubset(of: selectedResidualPaths) {
+            selectedResidualPaths.subtract(paths)
         } else {
-            selectedResidualPaths.formUnion(selectablePaths)
+            selectedResidualPaths.formUnion(paths)
         }
     }
 
@@ -414,7 +496,6 @@ final class AppUninstallerViewModel {
     @discardableResult
     func uninstall() -> Task<Void, Never>? {
         guard uninstallTask == nil,
-              !isShowingCachedResults,
               let app = selectedApp,
               let residuals
         else { return nil }
@@ -423,6 +504,8 @@ final class AppUninstallerViewModel {
             .filter {
                 selectedResidualPaths.contains($0.path) && $0.canSelectIndividually
             }
+        // 派生缓存以卸载前显示的那份结果为基础，卸载期间不会被替换。
+        let baseSnapshot = displaySnapshot
         let requestID = UUID()
         let generation = sessionGeneration
         uninstallRequestID = requestID
@@ -435,20 +518,82 @@ final class AppUninstallerViewModel {
                   self.sessionGeneration == generation,
                   self.uninstallRequestID == requestID
             else { return }
-            self.uninstallRequestID = nil
-            self.uninstallTask = nil
-            self.report = result
-            guard result.appRemoved || result.residualsRemoved > 0 else {
-                self.phase = .ready
-                return
-            }
-            self.cachedSnapshot = nil
-            self.snapshotCache?.clear()
-            self.invalidateSession(clearReport: false)
-            self.loadApps()
+            await self.finishUninstall(
+                result,
+                app: app,
+                baseSnapshot: baseSnapshot,
+                submittedResidualPaths: Set(selected.map(\.path))
+            )
         }
         uninstallTask = task
         return task
+    }
+
+    private func finishUninstall(
+        _ result: UninstallReport,
+        app: InstalledApp,
+        baseSnapshot: ApplicationScanSnapshot?,
+        submittedResidualPaths: Set<String>
+    ) async {
+        uninstallRequestID = nil
+        uninstallTask = nil
+        report = result
+        let deferred = deferredScanCompletion
+        deferredScanCompletion = nil
+        guard result.appRemoved || result.residualsRemoved > 0 else {
+            phase = loadAppsTask == nil && refreshTask == nil ? .ready : .loadingApps
+            if let deferred {
+                await finishScan(
+                    deferred.snapshot,
+                    generation: deferred.generation,
+                    requestID: deferred.requestID
+                )
+            }
+            return
+        }
+        showDerivedResults(
+            from: baseSnapshot,
+            afterUninstalling: app,
+            report: result,
+            submittedResidualPaths: submittedResidualPaths
+        )
+    }
+
+    /// 卸载成功后不丢弃缓存：从卸载前的结果派生出新快照先行展示，同时后台重新扫描。
+    private func showDerivedResults(
+        from baseSnapshot: ApplicationScanSnapshot?,
+        afterUninstalling app: InstalledApp,
+        report: UninstallReport,
+        submittedResidualPaths: Set<String>
+    ) {
+        let derived = baseSnapshot?.applyingUninstall(
+            of: app.catalogKey,
+            report: report,
+            submittedResidualPaths: submittedResidualPaths
+        )
+        let retained = derived.flatMap { $0.catalog.applications.isEmpty ? nil : $0 }
+        cachedSnapshot = retained
+        persistToDiskCache(retained)
+        invalidateSession(clearReport: false)
+        loadApps()
+        if let retained, let kept = retained.catalog.byKey[app.catalogKey] {
+            selectedApp = kept
+            residuals = retained.residuals.residuals(for: kept.catalogKey)
+        }
+    }
+
+    /// 按调用顺序串行写入磁盘缓存；nil 表示清除。
+    private func persistToDiskCache(_ snapshot: ApplicationScanSnapshot?) {
+        guard let snapshotCache else { return }
+        let previous = diskCacheWrite
+        diskCacheWrite = Task.detached(priority: .utility) {
+            await previous?.value
+            if let snapshot {
+                snapshotCache.save(snapshot)
+            } else {
+                snapshotCache.clear()
+            }
+        }
     }
 
     /// SwiftUI render path: dictionary lookup only; path-based work happens at scan ingestion.
@@ -473,11 +618,7 @@ final class AppUninstallerViewModel {
                 apps.append(app)
             }
             await scanStateObserver?(.discovered(app.catalogKey))
-            scheduleIconIfNeeded(
-                for: app,
-                generation: generation,
-                requestID: requestID
-            )
+            scheduleIconIfNeeded(for: app)
 
         case .appSizeUpdated(let key, let size):
             if let index = apps.firstIndex(where: { $0.catalogKey == key }) {
@@ -509,23 +650,26 @@ final class AppUninstallerViewModel {
             await scanStateObserver?(.staleCompletionRejected(requestID))
             return
         }
+        // 卸载进行中不覆盖卸载状态；service 卸载成功后会取消在途扫描（返回空结果）。
+        if uninstallRequestID != nil {
+            deferredScanCompletion = DeferredScanCompletion(
+                snapshot: snapshot,
+                generation: generation,
+                requestID: requestID
+            )
+            await scanStateObserver?(.completionDeferredByUninstall(requestID))
+            return
+        }
 
         let selectedKey = selectedApp?.catalogKey
         applicationSnapshot = snapshot
         if !snapshot.catalog.applications.isEmpty {
             cachedSnapshot = snapshot
-            if let snapshotCache {
-                Task.detached(priority: .utility) { snapshotCache.save(snapshot) }
-            }
+            persistToDiskCache(snapshot)
         }
         apps = snapshot.catalog.applications
-        for app in apps {
-            scheduleIconIfNeeded(
-                for: app,
-                generation: generation,
-                requestID: requestID
-            )
-        }
+        iconsByCatalogKey = iconsByCatalogKey.filter { snapshot.catalog.byKey[$0.key] != nil }
+        apps.forEach(scheduleIconIfNeeded)
         associationProgressCompleted = apps.count
         associationProgressTotal = apps.count
         loadAppsTask = nil
@@ -549,6 +693,7 @@ final class AppUninstallerViewModel {
         sessionGeneration = UUID()
         uninstallRequestID = nil
         uninstallTask = nil
+        deferredScanCompletion = nil
         refreshRequestID = nil
         refreshTask?.cancel()
         refreshTask = nil
@@ -560,7 +705,6 @@ final class AppUninstallerViewModel {
         iconSessionRequestID = nil
         iconLoadTasks.values.forEach { $0.cancel() }
         iconLoadTasks.removeAll(keepingCapacity: false)
-        iconsByCatalogKey.removeAll(keepingCapacity: false)
         apps = []
         selectedApp = nil
         residuals = nil
@@ -571,15 +715,22 @@ final class AppUninstallerViewModel {
         phase = .idle
     }
 
-    private func scheduleIconIfNeeded(
-        for app: InstalledApp,
-        generation: UUID,
-        requestID: UUID
-    ) {
+    /// 图标会话：在途取图只能写回发起它的会话，会话结束后完成的结果被拒绝；
+    /// 已写入的图标与会话无关，跨会话保留。
+    private func currentIconSessionID() -> UUID {
+        if let iconSessionRequestID { return iconSessionRequestID }
+        let id = UUID()
+        iconSessionRequestID = id
+        return id
+    }
+
+    private func scheduleIconIfNeeded(for app: InstalledApp) {
         let key = app.catalogKey
         guard iconsByCatalogKey[key] == nil,
               iconLoadTasks[key] == nil
         else { return }
+        let generation = sessionGeneration
+        let requestID = currentIconSessionID()
 
         let iconProvider = iconProvider
         let iconLoadLimiter = iconLoadLimiter

@@ -375,50 +375,89 @@ struct AppUninstallerView: View {
     private func residualsList(_ residuals: AppResidualFiles) -> some View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 0) {
-                HStack(spacing: 8) {
-                    Text("残留文件 \(viewModel.selectedSelectableResidualCount)/\(viewModel.selectableResidualCount) 项已选 · 专属可批量 \(viewModel.bulkSelectableResidualCount) 项")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-
-                    Spacer()
-
-                    Button(viewModel.bulkSelectionActionTitle) {
-                        viewModel.toggleSelectAllResiduals()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                    .disabled(!viewModel.hasSelectableResiduals || viewModel.isUninstalling)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
+                residualsSummaryHeader
+                    .padding(.vertical, 8)
 
                 Divider()
 
                 ForEach(residuals.groups) { group in
-                    HStack {
-                        Text(group.label)
-                        Spacer()
-                        Text("\(group.items.count) 项 · \(SizeFormatter.format(bytes: group.totalSize))")
-                    }
-                    .font(.caption)
-                    .fontWeight(.semibold)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 4)
+                    residualGroupHeader(group)
+                        .padding(.top, 12)
+                        .padding(.bottom, 4)
 
                     ForEach(group.items) { item in
                         residualRow(item)
-                        Divider().padding(.leading, 48)
+                        Divider().padding(.leading, checkboxMetrics.contentLeading)
                     }
                 }
             }
         }
     }
 
+    /// 关联文件列表的勾选列：全选、分组全选与条目行共用，保证同列对齐。
+    private var checkboxMetrics: SelectionCheckboxMetrics { .residualList }
+
+    private var residualsSummaryHeader: some View {
+        HStack(spacing: checkboxMetrics.spacing) {
+            SelectionCheckbox(
+                state: viewModel.selectAllScopeSelectionState,
+                isEnabled: viewModel.hasSelectAllScopeResiduals && !viewModel.isUninstalling,
+                metrics: checkboxMetrics,
+                accessibilityLabel: "全选",
+                help: "勾选全部可删除的关联文件；与其他应用共用的条目不会被勾选"
+            ) {
+                viewModel.toggleSelectAllScopeResiduals()
+            }
+
+            Text("全选")
+                .font(.callout)
+                .fontWeight(.medium)
+
+            Text("\(viewModel.selectedSelectableResidualCount)/\(viewModel.selectableResidualCount) 项已选 · 专属可批量 \(viewModel.bulkSelectableResidualCount) 项")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Button(viewModel.bulkSelectionActionTitle) {
+                viewModel.toggleBulkSelectableResiduals()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(!viewModel.hasBulkSelectableResiduals || viewModel.isUninstalling)
+        }
+        .padding(.leading, checkboxMetrics.leadingInset)
+        .padding(.trailing, 16)
+    }
+
+    private func residualGroupHeader(_ group: ResidualGroup) -> some View {
+        HStack(spacing: checkboxMetrics.spacing) {
+            SelectionCheckbox(
+                state: viewModel.selectAllScopeSelectionState(in: group),
+                isEnabled: viewModel.hasSelectAllScopeResiduals(in: group) && !viewModel.isUninstalling,
+                metrics: checkboxMetrics,
+                accessibilityLabel: "全选本组",
+                help: "勾选本组全部可删除的关联文件；与其他应用共用的条目不会被勾选"
+            ) {
+                viewModel.toggleSelectAllScopeResiduals(in: group)
+            }
+
+            HStack {
+                Text(group.label)
+                Spacer()
+                Text("\(group.items.count) 项 · \(SizeFormatter.format(bytes: group.totalSize))")
+            }
+            .font(.caption)
+            .fontWeight(.semibold)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.leading, checkboxMetrics.leadingInset)
+        .padding(.trailing, 16)
+    }
+
     private func residualRow(_ item: ResidualItem) -> some View {
         let selectable = viewModel.canSelect(item)
-        return HStack(spacing: 10) {
+        return HStack(spacing: checkboxMetrics.spacing) {
             Button {
                 viewModel.toggleResidual(item)
             } label: {
@@ -428,6 +467,7 @@ struct AppUninstallerView: View {
                     .foregroundStyle(selectable
                         ? (viewModel.isResidualSelected(item) ? Color.blue : Color.secondary)
                         : Color.secondary.opacity(0.4))
+                    .selectionCheckboxColumn(checkboxMetrics)
             }
             .buttonStyle(.plain)
             .disabled(!selectable || viewModel.isUninstalling)
@@ -472,7 +512,8 @@ struct AppUninstallerView: View {
             }
             .buttonStyle(.plain)
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, checkboxMetrics.leadingInset)
+        .padding(.trailing, 16)
         .padding(.vertical, 4)
     }
 
@@ -495,8 +536,7 @@ struct AppUninstallerView: View {
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
-            .disabled(viewModel.isUninstalling || viewModel.isShowingCachedResults)
-            .help(viewModel.isShowingCachedResults ? "正在后台更新关联资源，更新完成后才能卸载" : "")
+            .disabled(viewModel.isUninstalling)
             .confirmationDialog("确认卸载", isPresented: $showConfirm) {
                 Button("卸载并清理残留", role: .destructive) {
                     showConfirm = false

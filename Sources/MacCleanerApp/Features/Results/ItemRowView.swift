@@ -38,11 +38,11 @@ struct ItemRowView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 12) {
+            HStack(spacing: SelectionCheckboxMetrics.resultsList.spacing) {
                 Button(action: onToggle) {
                     Image(systemName: checkboxSymbol)
-                        .font(.title3)
                         .foregroundStyle(isSelected && !isToggleDisabled ? .blue : .secondary)
+                        .selectionCheckboxColumn(.resultsList)
                 }
                 .buttonStyle(.plain)
                 .disabled(isToggleDisabled)

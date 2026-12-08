@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// 退避时钟边界：便于测试替换为立即返回的实现。
 public protocol AIRetryClock: Sendable {
@@ -22,6 +23,7 @@ public actor AIAnalysisCoordinator {
     public static let maxBatchSize = 10
     public static let maxConcurrentBatches = 2
     public static let maxRetries = 2
+    private static let logger = Logger(subsystem: "com.maccleaner.core", category: "AIAnalysis")
 
     private let provider: any AIAssessmentProviding
     private let cache: AIAssessmentCache
@@ -149,23 +151,11 @@ public actor AIAnalysisCoordinator {
                 return await cancelledStates(batch)
             }
             do {
-                let assessments = try await provider.assess(batch)
+                let result = try await provider.assess(batch)
                 if Task.isCancelled || generation != generationAtStart {
                     return await cancelledStates(batch)
                 }
-                var states: [String: AIAssessmentState] = [:]
-                for assessment in assessments {
-                    try? await cache.put(assessment)
-                    states[assessment.subjectID] = .fresh(assessment)
-                }
-                // 响应缺项：标记失败，不覆盖旧缓存
-                for subject in batch where states[subject.subjectID] == nil {
-                    states[subject.subjectID] = await failedState(
-                        for: subject,
-                        message: "AI 响应缺少该对象"
-                    )
-                }
-                return states
+                return await states(for: batch, from: result)
             } catch let error as DeepSeekClientError {
                 switch error {
                 case let .rateLimited(retryAfter):
@@ -187,15 +177,47 @@ public actor AIAnalysisCoordinator {
                 case .transport:
                     return await failedStates(batch, message: "网络连接失败")
                 case .invalidResponse:
-                    return await failedStates(batch, message: "AI 返回结果无法验证")
+                    return await failedStates(batch, message: "AI 服务返回了无法识别的响应，请重试")
                 }
+            } catch let failure as AIResponseFailure {
+                return await failedStates(batch, message: failure.userMessage)
             } catch {
                 if error is CancellationError {
                     return await cancelledStates(batch)
                 }
-                return await failedStates(batch, message: "AI 返回结果无法验证")
+                return await unexpectedFailureStates(batch, error: error)
             }
         }
+    }
+
+    /// 未归类的错误：只记录错误类型与批大小，不记录内容。
+    private func unexpectedFailureStates(
+        _ batch: [AIAssessmentSubject],
+        error: any Error
+    ) async -> [String: AIAssessmentState] {
+        Self.logger.error(
+            "AI analysis failed: error=\(String(describing: type(of: error)), privacy: .public) batch=\(batch.count, privacy: .public)"
+        )
+        return await failedStates(batch, message: "AI 分析失败，请重试")
+    }
+
+    /// 逐条落地：通过校验的写缓存；字段不合格的按原因失败；缺项标记缺失。
+    /// 失败一律不覆盖旧缓存。
+    private func states(
+        for batch: [AIAssessmentSubject],
+        from result: AIAssessmentBatch
+    ) async -> [String: AIAssessmentState] {
+        let expectedIDs = Set(batch.map(\.subjectID))
+        var states: [String: AIAssessmentState] = [:]
+        for assessment in result.assessments where expectedIDs.contains(assessment.subjectID) {
+            try? await cache.put(assessment)
+            states[assessment.subjectID] = .fresh(assessment)
+        }
+        for subject in batch where states[subject.subjectID] == nil {
+            let message = result.failures[subject.subjectID]?.userMessage ?? "AI 响应缺少该对象"
+            states[subject.subjectID] = await failedState(for: subject, message: message)
+        }
+        return states
     }
 
     /// 退避并检查取消；返回 false 表示已取消，不应继续重试。

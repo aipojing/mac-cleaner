@@ -74,6 +74,28 @@ struct MockHTTPResponse: Sendable {
         chatResponse(payloads: [validPayload(fingerprint: String(repeating: "c", count: 64))])
     }
 
+    /// 工具参数缺少 fingerprint 字段。
+    static func missingFingerprintResponse() -> MockHTTPResponse {
+        var payload = validPayload()
+        payload.removeValue(forKey: "fingerprint")
+        return chatResponse(payloads: [payload])
+    }
+
+    /// 任意条目组成的工具响应，用于逐条校验测试。
+    static func toolResponse(payloads: [[String: Any]], finishReason: String? = nil) -> MockHTTPResponse {
+        chatResponse(payloads: payloads, finishReason: finishReason)
+    }
+
+    /// 工具参数不是合法 JSON（例如被截断）。
+    static func malformedArgumentsResponse(finishReason: String? = "stop") -> MockHTTPResponse {
+        chatResponse(rawArguments: "{\"assessments\": [{\"subject_id\": \"cleanup:fix", finishReason: finishReason)
+    }
+
+    /// 响应体不是 JSON。
+    static func nonJSONBodyResponse() -> MockHTTPResponse {
+        MockHTTPResponse(status: 200, body: Data("<html>gateway</html>".utf8))
+    }
+
     /// 无工具调用的纯文本响应。
     static func plainTextResponse() -> MockHTTPResponse {
         let body: [String: Any] = [
@@ -88,7 +110,7 @@ struct MockHTTPResponse: Sendable {
         )
     }
 
-    private static func validPayload(
+    static func validPayload(
         subjectID: String = AIAssessmentSubject.cleanupFixture().subjectID,
         fingerprint: String = AIAssessmentSubject.cleanupFixture().fingerprint
     ) -> [String: Any] {
@@ -104,11 +126,19 @@ struct MockHTTPResponse: Sendable {
         ]
     }
 
-    private static func chatResponse(payloads: [[String: Any]]) -> MockHTTPResponse {
+    private static func chatResponse(
+        payloads: [[String: Any]],
+        finishReason: String? = nil
+    ) -> MockHTTPResponse {
         let arguments = try! JSONSerialization.data(withJSONObject: ["assessments": payloads])
-        let body: [String: Any] = [
-            "model": "deepseek-v4-pro",
-            "choices": [[
+        return chatResponse(
+            rawArguments: String(decoding: arguments, as: UTF8.self),
+            finishReason: finishReason
+        )
+    }
+
+    private static func chatResponse(rawArguments: String, finishReason: String?) -> MockHTTPResponse {
+        var choice: [String: Any] = [
                 "message": [
                     "role": "assistant",
                     "tool_calls": [[
@@ -116,12 +146,13 @@ struct MockHTTPResponse: Sendable {
                         "type": "function",
                         "function": [
                             "name": "submit_assessments",
-                            "arguments": String(decoding: arguments, as: UTF8.self),
+                            "arguments": rawArguments,
                         ],
                     ]],
                 ],
-            ]],
         ]
+        if let finishReason { choice["finish_reason"] = finishReason }
+        let body: [String: Any] = ["model": "deepseek-v4-pro", "choices": [choice]]
         return MockHTTPResponse(
             status: 200,
             body: try! JSONSerialization.data(withJSONObject: body)
