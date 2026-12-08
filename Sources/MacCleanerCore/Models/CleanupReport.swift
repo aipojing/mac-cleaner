@@ -159,6 +159,8 @@ public enum FailureReason: String, Sendable {
     case stagingFailed = "staging_failed"
     /// 删除失败且自动回滚不能安全恢复原名，需要人工恢复。
     case recoveryRequired = "recovery_required"
+    /// 应用本体未移除，关联残留未执行删除。
+    case appNotRemoved = "app_not_removed"
     /// 其他未知错误
     case unknown = "unknown"
 
@@ -174,6 +176,7 @@ public enum FailureReason: String, Sendable {
         case .contentModified: return "文件内容在扫描后已变化，已拒绝执行"
         case .stagingFailed: return "无法安全隔离目标，原文件未删除"
         case .recoveryRequired: return "自动回滚失败，请从隔离路径恢复"
+        case .appNotRemoved: return "应用本体未移除，已跳过"
         case .unknown: return "未知错误"
         }
     }

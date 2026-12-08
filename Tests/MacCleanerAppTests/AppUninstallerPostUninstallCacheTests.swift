@@ -91,7 +91,11 @@ private actor GatedRescanService: AppUninstalling {
         initial.residuals.residuals(for: app.catalogKey)
     }
 
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
         submittedPaths = residualItems.map(\.path)
         uninstalledApps.append(app.catalogKey)
         if holdsUninstall {

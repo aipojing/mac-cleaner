@@ -63,6 +63,7 @@ enum CleanupFailurePresentation {
             return "shield.slash.fill"
         case .stagingFailed: return "shippingbox.fill"
         case .recoveryRequired: return "lifepreserver.fill"
+        case .appNotRemoved: return "nosign"
         case .unknown: return "exclamationmark.circle"
         }
     }

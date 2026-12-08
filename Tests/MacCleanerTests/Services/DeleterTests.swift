@@ -378,7 +378,7 @@ struct FailedItemClassificationTests {
         for reason in [
             FailureReason.permissionDenied, .fileInUse, .notFound, .diskFull,
             .unsafeTarget, .identityChanged, .identityUnavailable,
-            .contentModified, .unknown,
+            .contentModified, .stagingFailed, .recoveryRequired, .appNotRemoved, .unknown,
         ] {
             #expect(!reason.localizedDescription.isEmpty)
         }

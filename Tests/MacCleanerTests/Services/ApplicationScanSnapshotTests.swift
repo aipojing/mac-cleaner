@@ -482,8 +482,9 @@ struct ApplicationScanSnapshotTests {
             )
 
             let report = await fixture.service.uninstall(
-                app: app.withFileIdentity(nil),
-                residualItems: [residual]
+                app: app,
+                residualItems: [residual],
+                mode: .residualsOnly
             )
             let second = await fixture.service.scanApplications(onEvent: nil)
 

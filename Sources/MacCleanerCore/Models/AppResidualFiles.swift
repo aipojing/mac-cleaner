@@ -287,6 +287,12 @@ private enum ResidualStoredSizeCalculator {
     }
 }
 
+/// 卸载意图。`.application` 在应用本体未移除时不删除残留。
+public enum UninstallMode: Sendable, Equatable {
+    case application
+    case residualsOnly
+}
+
 public struct UninstallReport: Sendable {
     public let appName: String
     public let appRemoved: Bool
@@ -329,5 +335,15 @@ public struct UninstallReport: Sendable {
         self.residualFailures = residualFailures
         self.legacyFailureCount = nil
         self.bytesMovedToTrash = bytesMovedToTrash
+    }
+
+    /// 报告页标题。应用本体未移除、关联文件也未改动时，不写成“卸载完成”。
+    public var completionTitle: String {
+        let residualsUntouched = residualsRemoved == 0
+            && residualFailures.allSatisfy { $0.reason == .appNotRemoved }
+        if !appRemoved && residualsUntouched && (appFailure != nil || !residualFailures.isEmpty) {
+            return "应用未能移除，关联文件未改动"
+        }
+        return "卸载完成"
     }
 }

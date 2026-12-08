@@ -50,7 +50,11 @@ private actor ImmediateSnapshotService: AppUninstalling {
         return snapshot.residuals.residuals(for: app.catalogKey)
     }
 
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
         UninstallReport(
             appName: app.name,
             appRemoved: false,

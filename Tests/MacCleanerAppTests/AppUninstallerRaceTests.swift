@@ -38,7 +38,11 @@ private actor StatefulApplicationScanService: AppUninstalling {
         return currentSnapshot.residuals.residuals(for: app.catalogKey)
     }
 
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
         if reportToReturn.appRemoved || reportToReturn.residualsRemoved > 0 {
             currentSnapshot = nextSnapshot
         }
@@ -76,7 +80,11 @@ private actor RefreshOrderingApplicationScanService: AppUninstalling {
         AppResidualFiles(groups: [])
     }
 
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
         UninstallReport(
             appName: app.name,
             appRemoved: false,
@@ -131,7 +139,11 @@ private actor GatedUninstallApplicationScanService: AppUninstalling {
         AppResidualFiles(groups: [])
     }
 
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
         let waiters = uninstallWaiters
         uninstallWaiters.removeAll()
         waiters.forEach { $0.resume() }
@@ -191,7 +203,11 @@ private actor PageSessionLifecycleApplicationScanService: AppUninstalling {
         AppResidualFiles(groups: [])
     }
 
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
         UninstallReport(
             appName: app.name,
             appRemoved: false,

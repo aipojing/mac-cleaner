@@ -228,7 +228,11 @@ actor ControlledApplicationScanService: AppUninstalling {
         return AppResidualFiles(groups: [])
     }
 
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
         uninstallCallCount += 1
         return UninstallReport(
             appName: app.name,

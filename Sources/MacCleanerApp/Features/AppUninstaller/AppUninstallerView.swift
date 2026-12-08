@@ -79,7 +79,7 @@ struct AppUninstallerView: View {
                       : "exclamationmark.triangle.fill")
                     .font(.title)
                     .foregroundStyle(report.failures == 0 ? .green : .orange)
-                Text("卸载完成")
+                Text(report.completionTitle)
                     .font(.title2)
                     .fontWeight(.semibold)
                 Spacer()
