@@ -305,9 +305,10 @@ struct AppUninstallerSelectionTests {
         #expect(viewModel.bulkSelectableResidualCount == 1)
         #expect(viewModel.selectedBulkResidualCount == 0)
         #expect(viewModel.bulkSelectionActionTitle == "选择专属项")
-        viewModel.toggleSelectAllResiduals()
+        #expect(viewModel.hasBulkSelectableResiduals)
+        viewModel.toggleBulkSelectableResiduals()
         #expect(viewModel.selectedResidualPaths == [exclusive.path])
-        #expect(viewModel.areAllSelectableResidualsSelected)
+        #expect(viewModel.areAllBulkSelectableResidualsSelected)
         #expect(viewModel.selectedBulkResidualCount == 1)
         #expect(viewModel.bulkSelectionActionTitle == "取消选择专属项")
 
@@ -320,11 +321,130 @@ struct AppUninstallerSelectionTests {
         viewModel.toggleResidual(unverifiable)
         #expect(!viewModel.selectedResidualPaths.contains(unverifiable.path))
 
-        viewModel.toggleSelectAllResiduals()
+        viewModel.toggleBulkSelectableResiduals()
         #expect(!viewModel.selectedResidualPaths.contains(exclusive.path))
         #expect(viewModel.selectedResidualPaths == [shared.path, heuristic.path, unknown.path])
         #expect(viewModel.selectedBulkResidualCount == 0)
         #expect(viewModel.bulkSelectionActionTitle == "选择专属项")
+    }
+
+    @Test("全选范围包含有身份的专属/推断/未知条目，排除共用与无身份条目")
+    func selectAllScopeExcludesSharedAndUnverifiable() async {
+        let items = mixedOwnershipItems()
+        let viewModel = await loadedViewModel(items: items.all)
+
+        #expect(viewModel.isInSelectAllScope(items.exclusive))
+        #expect(viewModel.isInSelectAllScope(items.heuristic))
+        #expect(viewModel.isInSelectAllScope(items.unknown))
+        #expect(!viewModel.isInSelectAllScope(items.shared))
+        #expect(!viewModel.isInSelectAllScope(items.unverifiable))
+        #expect(viewModel.hasSelectAllScopeResiduals)
+        #expect(viewModel.selectAllActionTitle == "全选")
+
+        viewModel.toggleSelectAllScopeResiduals()
+
+        #expect(viewModel.selectedResidualPaths == [
+            items.exclusive.path, items.heuristic.path, items.unknown.path,
+        ])
+        #expect(viewModel.areAllSelectAllScopeResidualsSelected)
+        #expect(viewModel.selectAllActionTitle == "取消全选")
+        #expect(viewModel.selectedSelectableResidualCount == 3)
+        #expect(viewModel.selectableResidualCount == 4)
+    }
+
+    @Test("再次点击取消全选，不影响手动勾选的共用条目")
+    func deselectAllKeepsManuallySelectedShared() async {
+        let items = mixedOwnershipItems()
+        let viewModel = await loadedViewModel(items: items.all)
+
+        viewModel.toggleResidual(items.shared)
+        viewModel.toggleResidual(items.heuristic)
+        #expect(viewModel.selectAllActionTitle == "全选")
+
+        viewModel.toggleSelectAllScopeResiduals()
+        #expect(viewModel.selectedResidualPaths == [
+            items.exclusive.path, items.heuristic.path, items.unknown.path, items.shared.path,
+        ])
+        #expect(viewModel.selectAllActionTitle == "取消全选")
+
+        viewModel.toggleSelectAllScopeResiduals()
+        #expect(viewModel.selectedResidualPaths == [items.shared.path])
+        #expect(!viewModel.areAllSelectAllScopeResidualsSelected)
+        #expect(viewModel.selectAllActionTitle == "全选")
+    }
+
+    @Test("全选范围为空时不可用且点击无效")
+    func selectAllUnavailableWhenScopeEmpty() async {
+        let items = mixedOwnershipItems()
+        let viewModel = await loadedViewModel(items: [items.shared, items.unverifiable])
+
+        #expect(!viewModel.hasSelectAllScopeResiduals)
+        #expect(!viewModel.areAllSelectAllScopeResidualsSelected)
+        #expect(viewModel.selectAllActionTitle == "全选")
+
+        viewModel.toggleSelectAllScopeResiduals()
+        #expect(viewModel.selectedResidualPaths.isEmpty)
+    }
+
+    @Test("选择专属项不受全选影响，仍只勾专属条目")
+    func bulkSelectionUnchangedBySelectAll() async {
+        let items = mixedOwnershipItems()
+        let viewModel = await loadedViewModel(items: items.all)
+
+        viewModel.toggleSelectAllScopeResiduals()
+        #expect(viewModel.areAllBulkSelectableResidualsSelected)
+        #expect(viewModel.bulkSelectionActionTitle == "取消选择专属项")
+
+        viewModel.toggleBulkSelectableResiduals()
+        #expect(viewModel.selectedResidualPaths == [items.heuristic.path, items.unknown.path])
+        #expect(viewModel.selectAllActionTitle == "全选")
+
+        viewModel.toggleBulkSelectableResiduals()
+        #expect(viewModel.selectedResidualPaths == [
+            items.exclusive.path, items.heuristic.path, items.unknown.path,
+        ])
+        #expect(viewModel.selectAllActionTitle == "取消全选")
+    }
+
+    private struct MixedOwnershipItems {
+        let exclusive: ResidualItem
+        let shared: ResidualItem
+        let heuristic: ResidualItem
+        let unknown: ResidualItem
+        let unverifiable: ResidualItem
+
+        var all: [ResidualItem] { [exclusive, shared, heuristic, unknown, unverifiable] }
+    }
+
+    private func mixedOwnershipItems() -> MixedOwnershipItems {
+        let identity = FileIdentity(device: 1, inode: 3, kind: .regularFile)
+        return MixedOwnershipItems(
+            exclusive: selectionItem(path: "/tmp/exclusive", ownership: .exclusive, identity: identity),
+            shared: selectionItem(path: "/tmp/shared", ownership: .shared, identity: identity),
+            heuristic: selectionItem(
+                path: "/tmp/JetBrains/IntelliJIdea2026.1",
+                ownership: .heuristic,
+                identity: identity
+            ),
+            unknown: selectionItem(path: "/tmp/unknown", ownership: .unknown, identity: identity),
+            unverifiable: selectionItem(path: "/tmp/unverifiable", ownership: .exclusive, identity: nil)
+        )
+    }
+
+    private func loadedViewModel(items: [ResidualItem]) async -> AppUninstallerViewModel {
+        let app = selectionApp()
+        let residuals = AppResidualFiles(groups: [
+            ResidualGroup(id: "mixed", label: "Mixed", items: items),
+        ])
+        let service = ImmediateSnapshotService(
+            apps: [app],
+            residualsByKey: [app.catalogKey: residuals]
+        )
+        let (viewModel, gate) = makeViewModel(service: service)
+        viewModel.loadApps()
+        await gate.wait()
+        viewModel.selectApp(app)
+        return viewModel
     }
 
     @Test("搜索只过滤内存 catalog 且不改变当前选择")

@@ -383,11 +383,19 @@ struct AppUninstallerView: View {
                     Spacer()
 
                     Button(viewModel.bulkSelectionActionTitle) {
-                        viewModel.toggleSelectAllResiduals()
+                        viewModel.toggleBulkSelectableResiduals()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
-                    .disabled(!viewModel.hasSelectableResiduals || viewModel.isUninstalling)
+                    .disabled(!viewModel.hasBulkSelectableResiduals || viewModel.isUninstalling)
+
+                    Button(viewModel.selectAllActionTitle) {
+                        viewModel.toggleSelectAllScopeResiduals()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("勾选全部可删除的关联文件；与其他应用共用的条目不会被勾选")
+                    .disabled(!viewModel.hasSelectAllScopeResiduals || viewModel.isUninstalling)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)

@@ -372,26 +372,63 @@ final class AppUninstallerViewModel {
     }
 
     var bulkSelectionActionTitle: String {
-        areAllSelectableResidualsSelected ? "取消选择专属项" : "选择专属项"
+        areAllBulkSelectableResidualsSelected ? "取消选择专属项" : "选择专属项"
     }
 
-    var hasSelectableResiduals: Bool {
+    var hasBulkSelectableResiduals: Bool {
         !bulkSelectableResidualPaths.isEmpty
     }
 
-    var areAllSelectableResidualsSelected: Bool {
-        let selectablePaths = bulkSelectableResidualPaths
-        return !selectablePaths.isEmpty && selectablePaths.isSubset(of: selectedResidualPaths)
+    var areAllBulkSelectableResidualsSelected: Bool {
+        areAllSelected(bulkSelectableResidualPaths)
     }
 
-    func toggleSelectAllResiduals() {
-        guard !isUninstalling else { return }
-        let selectablePaths = bulkSelectableResidualPaths
-        guard !selectablePaths.isEmpty else { return }
-        if selectablePaths.isSubset(of: selectedResidualPaths) {
-            selectedResidualPaths.subtract(selectablePaths)
+    /// “选择专属项”：只勾选/取消有文件身份的专属条目。
+    func toggleBulkSelectableResiduals() {
+        toggleSelection(of: bulkSelectableResidualPaths)
+    }
+
+    /// “全选”范围：有文件身份且不与其他已安装应用共用的条目。
+    func isInSelectAllScope(_ item: ResidualItem) -> Bool {
+        item.canSelectIndividually && item.ownership != .shared
+    }
+
+    private var selectAllScopeResidualPaths: Set<String> {
+        guard let residuals else { return [] }
+        return Set(
+            residuals.groups.flatMap(\.items)
+                .filter(isInSelectAllScope)
+                .map(\.path)
+        )
+    }
+
+    var hasSelectAllScopeResiduals: Bool {
+        !selectAllScopeResidualPaths.isEmpty
+    }
+
+    var areAllSelectAllScopeResidualsSelected: Bool {
+        areAllSelected(selectAllScopeResidualPaths)
+    }
+
+    var selectAllActionTitle: String {
+        areAllSelectAllScopeResidualsSelected ? "取消全选" : "全选"
+    }
+
+    /// “全选 / 取消全选”：只作用于全选范围内的条目，手动勾选的共用条目不受影响。
+    func toggleSelectAllScopeResiduals() {
+        toggleSelection(of: selectAllScopeResidualPaths)
+    }
+
+    private func areAllSelected(_ paths: Set<String>) -> Bool {
+        !paths.isEmpty && paths.isSubset(of: selectedResidualPaths)
+    }
+
+    private func toggleSelection(of paths: Set<String>) {
+        guard !isUninstalling, !paths.isEmpty else { return }
+        if paths.isSubset(of: selectedResidualPaths) {
+            selectedResidualPaths.subtract(paths)
         } else {
-            selectedResidualPaths.formUnion(selectablePaths)
+            selectedResidualPaths.formUnion(paths)
         }
     }
 

@@ -745,7 +745,8 @@ struct AppUninstallerRaceTests {
         await service.waitUntilUninstallStarted()
         #expect(viewModel.phase == .uninstalling)
         viewModel.toggleResidual(item)
-        viewModel.toggleSelectAllResiduals()
+        viewModel.toggleBulkSelectableResiduals()
+        viewModel.toggleSelectAllScopeResiduals()
         viewModel.selectApp(second)
         viewModel.selectAppFromURL(URL(fileURLWithPath: second.path))
 
