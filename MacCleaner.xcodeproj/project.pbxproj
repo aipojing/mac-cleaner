@@ -38,9 +38,11 @@
 		742A8403B27F074D981CC802 /* MacCleanerCore in Frameworks */ = {isa = PBXBuildFile; productRef = DB41482CE730AC05892E19A9 /* MacCleanerCore */; };
 		74C5DE075DBA8517732372A3 /* AISettingsViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5E9FEA13FF4D04CCE366BFC4 /* AISettingsViewModelTests.swift */; };
 		7A744DE40412183010CB57FE /* AppUninstallerSortTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F801C743D96E4D3AD909892 /* AppUninstallerSortTests.swift */; };
+		7B0ECD6E75AA3E0944BA6608 /* AppUninstallerTestDoubles.swift in Sources */ = {isa = PBXBuildFile; fileRef = AD88F4BAC8D955B446D11CB9 /* AppUninstallerTestDoubles.swift */; };
 		7C7F2BF7CBC073E6FA032DB7 /* ResultsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41B161703CF4EBA4D5DD8E20 /* ResultsView.swift */; };
 		8089DEF45A685C93F1822439 /* ActivityMonitorViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8CDD0A0B445688F7B0A20D55 /* ActivityMonitorViewModel.swift */; };
 		85248959E65658A7BCED67E5 /* BrandDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81DE4620A5468C8E3F58B1B7 /* BrandDesign.swift */; };
+		867F9CCE1F0DC19C4D098186 /* AppUninstallerIconLoadingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18EBCC60C745AEE3336FBCFB /* AppUninstallerIconLoadingTests.swift */; };
 		877E67E86600EE30DB9CB1CD /* ProjectRootsSettingsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07B60ABBAA56743252A48D8D /* ProjectRootsSettingsViewModel.swift */; };
 		888476F57A15F4B3E22BF3D2 /* ResultsSearchAIUpsertTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86CCB268FF130CE03FBD7EB1 /* ResultsSearchAIUpsertTests.swift */; };
 		88A6F6A59EA572CF5EC1E8EF /* ResultsAIViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F6344206F4490D297FF6D5E /* ResultsAIViewModelTests.swift */; };
@@ -103,6 +105,7 @@
 		07B60ABBAA56743252A48D8D /* ProjectRootsSettingsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectRootsSettingsViewModel.swift; sourceTree = "<group>"; };
 		09205986F2B94BC55260B2FF /* AISettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AISettingsView.swift; sourceTree = "<group>"; };
 		11EECDCE5270AA6C6CDF53D6 /* AIAssessmentCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAssessmentCard.swift; sourceTree = "<group>"; };
+		18EBCC60C745AEE3336FBCFB /* AppUninstallerIconLoadingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUninstallerIconLoadingTests.swift; sourceTree = "<group>"; };
 		232A42AEB2C8AA8EB660B639 /* en */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
 		237E188F7A0EE8144EA4715E /* PermissionDiagnosticView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionDiagnosticView.swift; sourceTree = "<group>"; };
 		32832B6474E1B4C7D897A5F3 /* AppEnvironment.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppEnvironment.swift; sourceTree = "<group>"; };
@@ -146,6 +149,7 @@
 		A53A6EB86342FC2744BCC26B /* ScanViewModelLiveResultsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanViewModelLiveResultsTests.swift; sourceTree = "<group>"; };
 		AC18394D1E38D146610EF627 /* CleanupViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupViewModel.swift; sourceTree = "<group>"; };
 		ACFC513C3E67BC9E7224EC2C /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		AD88F4BAC8D955B446D11CB9 /* AppUninstallerTestDoubles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUninstallerTestDoubles.swift; sourceTree = "<group>"; };
 		B8F6215F2497E3CC72434579 /* LanguageManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LanguageManager.swift; sourceTree = "<group>"; };
 		C53A7379EA03C6E82FEDDC71 /* MenuBarPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPopoverView.swift; sourceTree = "<group>"; };
 		C81A9D9C3F5EE2F4C623E97A /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -255,6 +259,7 @@
 			isa = PBXGroup;
 			children = (
 				9FBA8EEF14858456B249D720 /* AppAITestDoubles.swift */,
+				AD88F4BAC8D955B446D11CB9 /* AppUninstallerTestDoubles.swift */,
 			);
 			path = Support;
 			sourceTree = "<group>";
@@ -288,6 +293,7 @@
 				3D54AD339D54416978AC1612 /* ActivityMonitorSearchViewModelTests.swift */,
 				5E9FEA13FF4D04CCE366BFC4 /* AISettingsViewModelTests.swift */,
 				479E55A8ED3B4513E8699283 /* AppEnvironmentTests.swift */,
+				18EBCC60C745AEE3336FBCFB /* AppUninstallerIconLoadingTests.swift */,
 				0189DAA84C278AB4DE851B82 /* AppUninstallerPostUninstallCacheTests.swift */,
 				CB5B6F304090B63FE25424F2 /* AppUninstallerRaceTests.swift */,
 				896AA947BDEE0424EF3EADC5 /* AppUninstallerSelectionTests.swift */,
@@ -545,10 +551,12 @@
 				8F31F77688CD7776498FDBCF /* ActivityMonitorSearchViewModelTests.swift in Sources */,
 				28C9795314981AE2E203E223 /* AppAITestDoubles.swift in Sources */,
 				FF3CBBC174B156444B447456 /* AppEnvironmentTests.swift in Sources */,
+				867F9CCE1F0DC19C4D098186 /* AppUninstallerIconLoadingTests.swift in Sources */,
 				62449CC4C94355DAED6598B2 /* AppUninstallerPostUninstallCacheTests.swift in Sources */,
 				950F168F65BBADE3B59A98A9 /* AppUninstallerRaceTests.swift in Sources */,
 				89CA0BB355148E7521AC67A7 /* AppUninstallerSelectionTests.swift in Sources */,
 				7A744DE40412183010CB57FE /* AppUninstallerSortTests.swift in Sources */,
+				7B0ECD6E75AA3E0944BA6608 /* AppUninstallerTestDoubles.swift in Sources */,
 				D19A7D266A9BB8DF055E362C /* DuplicateFinderViewModelTests.swift in Sources */,
 				FFFE276838E5625B695CB227 /* HomeToolCardTests.swift in Sources */,
 				05C2D49AAD5FBE36910CC691 /* MainWindowFinderTests.swift in Sources */,

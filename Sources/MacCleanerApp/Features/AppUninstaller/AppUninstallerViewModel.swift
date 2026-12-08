@@ -8,7 +8,8 @@ protocol ApplicationIconProviding: Sendable {
 
 struct WorkspaceApplicationIconProvider: ApplicationIconProviding {
     func icon(for app: InstalledApp) async -> NSImage {
-        let loaded = await Task.detached(priority: .utility) {
+        // 列表可见时就要显示图标；utility 会被同时进行的全盘关联扫描饿住。
+        let loaded = await Task.detached(priority: .userInitiated) {
             LoadedApplicationIcon(
                 image: NSWorkspace.shared.icon(forFile: app.path)
             )
@@ -77,10 +78,12 @@ final class AppUninstallerViewModel {
 
     private let service: any AppUninstalling
     private let iconProvider: any ApplicationIconProviding
-    private let iconLoadLimiter = AsyncLimiter(limit: 4)
+    private let iconLoadLimiter = AsyncLimiter(limit: AppUninstallerViewModel.iconLoadConcurrencyLimit)
     private let scanStateObserver: ScanStateObserver?
     private let fallbackIcon = NSImage(systemSymbolName: "app", accessibilityDescription: nil)
         ?? NSImage(size: NSSize(width: 32, height: 32))
+    /// 已加载的图标跨页面会话保留（catalogKey 含规范路径，路径变化即新键）；
+    /// 扫描完成时剔除已不在目录中的应用。
     private var iconsByCatalogKey: [ApplicationCatalogKey: NSImage] = [:]
     private var iconLoadTasks: [ApplicationCatalogKey: Task<Void, Never>] = [:]
     private var iconSessionRequestID: UUID?
@@ -92,6 +95,8 @@ final class AppUninstallerViewModel {
     private var sessionGeneration = UUID()
     private var uninstallTask: Task<Void, Never>?
     private var uninstallRequestID: UUID?
+
+    static let iconLoadConcurrencyLimit = 8
 
     init(
         service: any AppUninstalling = AppUninstallerService(),
@@ -185,7 +190,6 @@ final class AppUninstallerViewModel {
         let requestID = UUID()
         let generation = sessionGeneration
         loadAppsRequestID = requestID
-        iconSessionRequestID = requestID
         let pair = AsyncStream.makeStream(of: ApplicationScanEvent.self)
         let eventConsumer = Task { [weak self] in
             for await event in pair.stream {
@@ -219,9 +223,11 @@ final class AppUninstallerViewModel {
         }
     }
 
+    /// 先显示上次结果，并立即为这些应用调度图标，不等后台扫描的 discovered 事件。
     private func showCachedApplicationsIfNeeded() {
         guard apps.isEmpty, let cachedSnapshot else { return }
         apps = cachedSnapshot.catalog.applications
+        apps.forEach(scheduleIconIfNeeded)
     }
 
     /// 启动后第一次进入：从磁盘读上次的结果，读到时新扫描还没完成就先展示它。
@@ -575,11 +581,7 @@ final class AppUninstallerViewModel {
                 apps.append(app)
             }
             await scanStateObserver?(.discovered(app.catalogKey))
-            scheduleIconIfNeeded(
-                for: app,
-                generation: generation,
-                requestID: requestID
-            )
+            scheduleIconIfNeeded(for: app)
 
         case .appSizeUpdated(let key, let size):
             if let index = apps.firstIndex(where: { $0.catalogKey == key }) {
@@ -619,13 +621,8 @@ final class AppUninstallerViewModel {
             persistToDiskCache(snapshot)
         }
         apps = snapshot.catalog.applications
-        for app in apps {
-            scheduleIconIfNeeded(
-                for: app,
-                generation: generation,
-                requestID: requestID
-            )
-        }
+        iconsByCatalogKey = iconsByCatalogKey.filter { snapshot.catalog.byKey[$0.key] != nil }
+        apps.forEach(scheduleIconIfNeeded)
         associationProgressCompleted = apps.count
         associationProgressTotal = apps.count
         loadAppsTask = nil
@@ -660,7 +657,6 @@ final class AppUninstallerViewModel {
         iconSessionRequestID = nil
         iconLoadTasks.values.forEach { $0.cancel() }
         iconLoadTasks.removeAll(keepingCapacity: false)
-        iconsByCatalogKey.removeAll(keepingCapacity: false)
         apps = []
         selectedApp = nil
         residuals = nil
@@ -671,15 +667,22 @@ final class AppUninstallerViewModel {
         phase = .idle
     }
 
-    private func scheduleIconIfNeeded(
-        for app: InstalledApp,
-        generation: UUID,
-        requestID: UUID
-    ) {
+    /// 图标会话：在途取图只能写回发起它的会话，会话结束后完成的结果被拒绝；
+    /// 已写入的图标与会话无关，跨会话保留。
+    private func currentIconSessionID() -> UUID {
+        if let iconSessionRequestID { return iconSessionRequestID }
+        let id = UUID()
+        iconSessionRequestID = id
+        return id
+    }
+
+    private func scheduleIconIfNeeded(for app: InstalledApp) {
         let key = app.catalogKey
         guard iconsByCatalogKey[key] == nil,
               iconLoadTasks[key] == nil
         else { return }
+        let generation = sessionGeneration
+        let requestID = currentIconSessionID()
 
         let iconProvider = iconProvider
         let iconLoadLimiter = iconLoadLimiter
