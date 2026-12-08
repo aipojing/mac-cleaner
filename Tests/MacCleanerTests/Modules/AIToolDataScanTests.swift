@@ -224,4 +224,32 @@ struct AIToolDataScanTests {
 
         #expect(Fixture.module(home).isAvailable())
     }
+
+    @Test("每个 dataPaths 条目带 tool-data 且不具备批量资格")
+    func dataPathItemsAreNotBulkEligible() async throws {
+        let home = try TemporaryHome.fixture()
+        defer { home.remove() }
+        let paths = Set(AIToolCachesModule.dataPaths(home: home.path))
+        #expect(!paths.isEmpty)
+        for path in paths {
+            let file = (path as NSString).appendingPathComponent("payload.bin")
+            try FileManager.default.createDirectory(
+                atPath: (file as NSString).deletingLastPathComponent,
+                withIntermediateDirectories: true
+            )
+            try Data("data".utf8).write(to: URL(fileURLWithPath: file))
+        }
+        try Fixture.write(home, ".codex/cache/payload.bin", "cache")
+
+        let result = try await Fixture.scan(Fixture.module(home))
+        let dataItems = result.items.filter { paths.contains($0.path) }
+
+        #expect(Set(dataItems.map(\.path)) == paths)
+        #expect(dataItems.allSatisfy { $0.evidenceTags.contains(AIToolDataTags.toolData) })
+        #expect(dataItems.allSatisfy { $0.displayName.contains("含数据") })
+        #expect(dataItems.allSatisfy { !CleanupSelectionPolicy.isBulkEligible($0) })
+        let cache = try #require(result.items.first { $0.path == home.path(".codex/cache") })
+        #expect(!cache.evidenceTags.contains(AIToolDataTags.toolData))
+        #expect(CleanupSelectionPolicy.isBulkEligible(cache))
+    }
 }

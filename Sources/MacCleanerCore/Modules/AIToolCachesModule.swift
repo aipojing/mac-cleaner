@@ -13,7 +13,7 @@ public struct AIToolCachesModule: CleanerModule {
         let tag: String
         /// 纯缓存路径
         let cachePaths: [String]
-        /// 含用户数据的路径：展示时标注“含数据”，用 trash 删除
+        /// 含用户数据的路径：展示时标注“含数据”，不进入批量清理，删除仍进废纸篓。
         let dataPaths: [String]
 
         init(name: String, tag: String, cachePaths: [String], dataPaths: [String] = []) {
@@ -58,10 +58,10 @@ public struct AIToolCachesModule: CleanerModule {
             ]),
 
             // --- IDE 插件 / 编程助手 ---
-            AITool(name: "GitHub Copilot", tag: "copilot", cachePaths: [
+            AITool(name: "GitHub Copilot", tag: "copilot", cachePaths: [], dataPaths: [
                 "\(home)/.copilot",
             ]),
-            AITool(name: "通义灵码", tag: "lingma", cachePaths: [
+            AITool(name: "通义灵码", tag: "lingma", cachePaths: [], dataPaths: [
                 "\(home)/.lingma",
             ]),
             AITool(name: "豆包 MarsCode", tag: "doubao", cachePaths: [
@@ -118,8 +118,9 @@ public struct AIToolCachesModule: CleanerModule {
                 "\(home)/.ollama",
             ]),
             AITool(name: "LM Studio", tag: "lmstudio", cachePaths: [
-                "\(home)/.cache/lm-studio",
                 "\(home)/Library/Caches/ai.elementlabs.LMStudio",
+            ], dataPaths: [
+                "\(home)/.cache/lm-studio",
             ]),
         ]
     }
@@ -134,6 +135,11 @@ public struct AIToolCachesModule: CleanerModule {
     /// 整目录条目（manifest 里的 cachePaths 与 dataPaths）。
     static func manifestPaths(home: String) -> [String] {
         makeTools(home: home).flatMap { $0.cachePaths + $0.dataPaths }
+    }
+
+    /// manifest 中含用户数据的整目录。这些条目不进入批量清理。
+    public static func dataPaths(home: String) -> [String] {
+        makeTools(home: home).flatMap(\.dataPaths)
     }
 
     /// git status 的默认时限（扫描期间的只读命令）。
@@ -256,13 +262,17 @@ public struct AIToolCachesModule: CleanerModule {
 
         let dirName = (path as NSString).lastPathComponent
         let suffix = isDataPath ? " (含数据)" : ""
+        var tags = ["cache", "ai-tool", tool.tag]
+        if isDataPath {
+            tags.append(AIToolDataTags.toolData)
+        }
         return CleanableItem(
             path: path,
             displayName: "\(tool.name) (\(dirName))\(suffix)",
             size: size,
             category: .aiToolCaches,
             subcategory: tool.tag,
-            evidenceTags: ["cache", "ai-tool", tool.tag]
+            evidenceTags: tags
         )
     }
 

@@ -32,7 +32,7 @@ public enum CleanupSelectionPolicy {
             // 容器运行时条目按动作判断：全部未使用镜像与已停止的容器只能逐项确认。
             return ContainerRuntimeItem.reference(of: item)?.action.isBulkEligible ?? true
         case .aiToolCaches:
-            // 工作产出、会话记录与有改动（或状态未知）的工作树只能逐项确认。
+            // 工作产出、会话记录、含用户数据的整目录，以及有改动（或状态未知）的工作树只能逐项确认。
             return AIToolDataTags.restricted.isDisjoint(with: item.evidenceTags)
         default:
             return true
@@ -53,7 +53,7 @@ public enum CleanupSelectionPolicy {
         case .docker:
             return "容器镜像、已停止的容器或仅供说明的条目"
         case .aiToolCaches:
-            return "工作产出、会话记录或可能有未提交改动的 Codex 工作树"
+            return "工作产出、会话记录、含用户数据的工具目录或可能有未提交改动的 Codex 工作树"
         default:
             return "普通应用缓存"
         }
