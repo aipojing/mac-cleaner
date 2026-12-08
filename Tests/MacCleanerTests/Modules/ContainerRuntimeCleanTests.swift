@@ -30,6 +30,56 @@ struct ContainerRuntimeCleanTests {
         )
     }
 
+    @Test("指向远程端点的条目不执行 prune，并记为失败")
+    func remoteEndpointItemIsRejectedWithoutPrune() async throws {
+        let home = try TemporaryHome.fixture()
+        defer { home.remove() }
+        let item = CleanableItem(
+            path: "docker-context:remote/build-cache",
+            displayName: "remote",
+            size: 10,
+            category: .docker,
+            subcategory: "container-runtime:build-cache",
+            evidenceTags: [
+                "build-cache", "container", "docker", "docker-engine",
+                "docker-endpoint=ssh://host",
+            ]
+        )
+        let shell = MockShellExecutor()
+
+        let report = await cleaner(home: home, shell: shell).clean(items: [item], dryRun: false)
+
+        #expect(shell.executedCommands.isEmpty)
+        #expect(report.deleted.isEmpty)
+        let failure = try #require(report.failed.first)
+        #expect(failure.path == item.path)
+        #expect(failure.error.contains("远程上下文"))
+    }
+
+    @Test("空端点的条目按不可清理拒绝")
+    func emptyEndpointItemIsRejectedWithoutPrune() async throws {
+        let home = try TemporaryHome.fixture()
+        defer { home.remove() }
+        let item = CleanableItem(
+            path: "docker-context:blank/build-cache",
+            displayName: "blank",
+            size: 10,
+            category: .docker,
+            subcategory: "container-runtime:build-cache",
+            evidenceTags: [
+                "build-cache", "container", "docker", "docker-engine",
+                "docker-endpoint=",
+            ]
+        )
+        let shell = MockShellExecutor()
+
+        let report = await cleaner(home: home, shell: shell).clean(items: [item], dryRun: false)
+
+        #expect(shell.executedCommands.isEmpty)
+        #expect(report.failed.count == 1)
+        #expect(report.deleted.isEmpty)
+    }
+
     @Test("A5.3 清理构建缓存恰好执行带对应 --context 的 docker builder prune -f")
     func buildCacheUsesContextScopedBuilderPrune() async throws {
         let home = try TemporaryHome.fixture()

@@ -51,6 +51,34 @@ struct ContainerRuntimeScanTests {
         result.items.filter { ContainerRuntimeItem.reference(of: $0) != nil }
     }
 
+    @Test("只有 unix 端点产出可勾选条目，远程与空端点只作说明")
+    func remoteAndEmptyEndpointsStayInformational() async throws {
+        let home = try TemporaryHome.fixture()
+        defer { home.remove() }
+        let shell = MockShellExecutor()
+        shell.setResponse(for: "docker context ls --format json", stdout: """
+        {"DockerEndpoint":"ssh://host","Name":"remote-ssh"}
+        {"DockerEndpoint":"tcp://1.2.3.4:2375","Name":"remote-tcp"}
+        {"DockerEndpoint":"unix:///h/.colima/default/docker.sock","Name":"local"}
+        {"DockerEndpoint":"","Name":"blank"}
+        """)
+        shell.setResponse(for: "docker --context local system df --format json", stdout: Self.orbDF)
+
+        let result = try await Self.module(home: home, shell: shell).scan(context: ScanContext())
+        let selectable = result.items.filter(CleanupSelectionPolicy.isSelectable)
+
+        #expect(selectable.map(\.path) == ["docker-context:local/build-cache"])
+        #expect(result.items.filter { !CleanupSelectionPolicy.isSelectable($0) }.map(\.displayName).sorted() == [
+            "blank：远程上下文，不在此清理",
+            "remote-ssh：远程上下文，不在此清理",
+            "remote-tcp：远程上下文，不在此清理",
+        ])
+        let commands = shell.executedCommands.map { $0.arguments.joined(separator: " ") }
+        #expect(commands.allSatisfy { command in
+            !command.contains("remote-ssh") && !command.contains("remote-tcp") && !command.contains("blank")
+        })
+    }
+
     @Test("A5.1 两个上下文按可回收量大于 0 产出条目，大小与 system df 一致")
     func producesItemsPerContextWithReportedSizes() async throws {
         let home = try TemporaryHome.fixture()
