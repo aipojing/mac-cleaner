@@ -287,4 +287,68 @@ struct ResultsBulkSelectionTests {
         viewModel.toggleModule(.applicationCaches)
         #expect(viewModel.selectedItemIDs == Set([unknown.id]))
     }
+
+    @Test("未搜索时全选仍选中全部可批量项")
+    func selectAllWithoutSearchSelectsEveryBulkEligibleItem() {
+        let viewModel = bulkSelectionViewModel()
+        #expect(viewModel.selectAllButtonTitle == "全选可清理项")
+        viewModel.selectAllEligible()
+        #expect(viewModel.selectedItemIDs.count == 10)
+    }
+
+    @Test("搜索后全选和模块全选只作用于可见的可批量项")
+    func selectAllDuringSearchSelectsOnlyVisibleItems() async {
+        let viewModel = bulkSelectionViewModel()
+        viewModel.searchText = "visible"
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        #expect(viewModel.visibleItems.count == 3)
+        #expect(viewModel.selectAllButtonTitle == "全选当前结果（3）")
+
+        viewModel.selectAllEligible()
+        #expect(viewModel.selectedItemIDs.count == 3)
+        #expect(Set(viewModel.visibleItems.map(\.id)) == viewModel.selectedItemIDs)
+
+        viewModel.deselectAll()
+        viewModel.toggleModule(.developerCaches)
+        #expect(viewModel.selectedItemIDs.count == 3)
+    }
+
+    @Test("搜索状态下取消全选只取消可见项")
+    func deselectAllDuringSearchKeepsHiddenSelection() async {
+        let viewModel = bulkSelectionViewModel()
+        viewModel.selectAllEligible()
+        #expect(viewModel.selectedItemIDs.count == 10)
+
+        viewModel.searchText = "visible"
+        await viewModel.updateSearchResultsImmediatelyForTesting()
+        let visibleIDs = Set(viewModel.visibleItems.map(\.id))
+        #expect(visibleIDs.count == 3)
+
+        viewModel.toggleModule(.developerCaches)
+        #expect(viewModel.selectedItemIDs.count == 7)
+        #expect(viewModel.selectedItemIDs.isDisjoint(with: visibleIDs))
+
+        viewModel.toggleModule(.developerCaches)
+        viewModel.deselectAll()
+        #expect(viewModel.selectedItemIDs.count == 7)
+        #expect(viewModel.selectedItemIDs.isDisjoint(with: visibleIDs))
+    }
+
+    private func bulkSelectionViewModel() -> ResultsViewModel {
+        let items = (1...10).map { index in
+            let name = index <= 3 ? "visible-\(index)" : "other-\(index)"
+            return CleanableItem(
+                path: "/tmp/\(name)",
+                displayName: name,
+                size: 100,
+                category: .developerCaches,
+                evidenceTags: ["cache"],
+                fileIdentity: FileIdentity(device: 1, inode: UInt64(index), kind: .directory)
+            )
+        }
+        return ResultsViewModel(
+            results: [ScanResult(module: .developerCaches, items: items)],
+            aiService: RecordingAIService()
+        )
+    }
 }

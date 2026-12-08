@@ -71,7 +71,7 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 SwiftUI macOS 14+ 应用，使用 `@Observable` ViewModels：
 - **ScanViewModel**: 状态机 idle → scanning → done/failed
-- **ResultsViewModel**: 管理选择状态，`.destructive` 项勾选时触发二次确认弹窗；`scanIssues(for:)` 供模块标题显示“N 处未能读取”
+- **ResultsViewModel**: 管理选择状态，`.destructive` 项勾选时触发二次确认弹窗；`scanIssues(for:)` 供模块标题显示“N 处未能读取”。搜索或筛选激活时，全选、取消全选和模块全选只改当前可见条目，按钮文案为“全选当前结果（N）”
 - **CleanupViewModel**: 删除进度和结果。单个模块抛错或找不到模块时，该模块条目记为失败并继续，最后进入完成态并写一次历史；`.failed` 不用于中途失败。
 
 App 流程: FDA 权限检查 → 模块选择 → 扫描 → 结果展示（sidebar + detail）→ 确认 → 执行删除。

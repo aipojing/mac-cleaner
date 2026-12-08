@@ -349,7 +349,7 @@ struct ResultsView: View {
                 .help("每次最多分析 10 项；也可点击每一行的“AI 分析”单独检查")
             }
 
-            Button("全选可清理项") {
+            Button(viewModel.selectAllButtonTitle) {
                 viewModel.selectAllEligible()
             }
             .controlSize(.small)
