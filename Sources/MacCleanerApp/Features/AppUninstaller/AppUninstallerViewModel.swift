@@ -71,6 +71,7 @@ final class AppUninstallerViewModel {
     private var cachedSnapshot: ApplicationScanSnapshot?
     private let snapshotCache: (any ApplicationScanSnapshotCaching)?
     private var didRequestDiskCache = false
+    private var diskCacheWrite: Task<Void, Never>?
     private(set) var associationProgressCompleted = 0
     private(set) var associationProgressTotal = 0
 
@@ -479,13 +480,50 @@ final class AppUninstallerViewModel {
                 self.phase = .ready
                 return
             }
-            self.cachedSnapshot = nil
-            self.snapshotCache?.clear()
-            self.invalidateSession(clearReport: false)
-            self.loadApps()
+            self.showDerivedResults(
+                afterUninstalling: app,
+                report: result,
+                submittedResidualPaths: Set(selected.map(\.path))
+            )
         }
         uninstallTask = task
         return task
+    }
+
+    /// 卸载成功后不丢弃缓存：从卸载前的结果派生出新快照先行展示，同时后台重新扫描。
+    private func showDerivedResults(
+        afterUninstalling app: InstalledApp,
+        report: UninstallReport,
+        submittedResidualPaths: Set<String>
+    ) {
+        let derived = displaySnapshot?.applyingUninstall(
+            of: app.catalogKey,
+            report: report,
+            submittedResidualPaths: submittedResidualPaths
+        )
+        let retained = derived.flatMap { $0.catalog.applications.isEmpty ? nil : $0 }
+        cachedSnapshot = retained
+        persistToDiskCache(retained)
+        invalidateSession(clearReport: false)
+        loadApps()
+        if let retained, let kept = retained.catalog.byKey[app.catalogKey] {
+            selectedApp = kept
+            residuals = retained.residuals.residuals(for: kept.catalogKey)
+        }
+    }
+
+    /// 按调用顺序串行写入磁盘缓存；nil 表示清除。
+    private func persistToDiskCache(_ snapshot: ApplicationScanSnapshot?) {
+        guard let snapshotCache else { return }
+        let previous = diskCacheWrite
+        diskCacheWrite = Task.detached(priority: .utility) {
+            await previous?.value
+            if let snapshot {
+                snapshotCache.save(snapshot)
+            } else {
+                snapshotCache.clear()
+            }
+        }
     }
 
     /// SwiftUI render path: dictionary lookup only; path-based work happens at scan ingestion.
@@ -551,9 +589,7 @@ final class AppUninstallerViewModel {
         applicationSnapshot = snapshot
         if !snapshot.catalog.applications.isEmpty {
             cachedSnapshot = snapshot
-            if let snapshotCache {
-                Task.detached(priority: .utility) { snapshotCache.save(snapshot) }
-            }
+            persistToDiskCache(snapshot)
         }
         apps = snapshot.catalog.applications
         for app in apps {

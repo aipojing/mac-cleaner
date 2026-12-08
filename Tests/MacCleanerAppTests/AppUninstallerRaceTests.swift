@@ -848,7 +848,7 @@ struct AppUninstallerRaceTests {
         #expect(await service.scanCallCount == 1)
     }
 
-    @Test("应用删除或仅残留删除都会清空旧状态并只重新扫描一次", arguments: [true, false])
+    @Test("应用删除或仅残留删除后只重新扫描一次，完成后以新结果替换派生缓存", arguments: [true, false])
     func successfulMutationStartsOneFreshCompositeScan(appRemoved: Bool) async throws {
         let removed = makeApp("com.example.removed")
         let survivor = makeApp("com.example.survivor")
