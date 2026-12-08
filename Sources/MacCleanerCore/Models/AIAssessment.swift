@@ -21,9 +21,8 @@ public enum AssessmentValidationError: Error, Equatable, Sendable {
     case invalidSummaryLength
     case invalidExplanationLength
     case invalidEvidence
-    case mismatchedFingerprint
+    /// 一次请求的对象数量不在 1...10 之内（调用方错误）。
     case mismatchedSubjects
-    case invalidSchema
 }
 
 /// 一次 AI 判断的结果。只包含解释、风险、建议和依据，

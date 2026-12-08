@@ -9,6 +9,13 @@ struct DeepSeekChatResponse: Decodable {
 
     struct Choice: Decodable {
         let message: Message
+        /// `length` 表示输出被截断；可选，旧响应可能没有。
+        let finishReason: String?
+
+        enum CodingKeys: String, CodingKey {
+            case message
+            case finishReason = "finish_reason"
+        }
     }
 
     struct Message: Decodable {
@@ -33,19 +40,31 @@ struct DeepSeekChatResponse: Decodable {
 struct SubmitAssessmentsArguments: Decodable {
     let assessments: [AssessmentPayload]
 
+    /// 单条载荷宽松解码：字段缺失或类型不符记为 nil，由逐条校验给出具体原因，
+    /// 不让一条坏数据拖垮整批。fingerprint 只为兼容旧回传，值被忽略。
     struct AssessmentPayload: Decodable {
-        let subjectID: String
-        let fingerprint: String
-        let summary: String
-        let explanation: String
-        let risk: String
-        let recommendation: String
-        let confidence: String
-        let evidence: [String]
+        let subjectID: String?
+        let summary: String?
+        let explanation: String?
+        let risk: String?
+        let recommendation: String?
+        let confidence: String?
+        let evidence: [String]?
 
         enum CodingKeys: String, CodingKey {
             case subjectID = "subject_id"
-            case fingerprint, summary, explanation, risk, recommendation, confidence, evidence
+            case summary, explanation, risk, recommendation, confidence, evidence
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            subjectID = try? container.decodeIfPresent(String.self, forKey: .subjectID)
+            summary = try? container.decodeIfPresent(String.self, forKey: .summary)
+            explanation = try? container.decodeIfPresent(String.self, forKey: .explanation)
+            risk = try? container.decodeIfPresent(String.self, forKey: .risk)
+            recommendation = try? container.decodeIfPresent(String.self, forKey: .recommendation)
+            confidence = try? container.decodeIfPresent(String.self, forKey: .confidence)
+            evidence = try? container.decodeIfPresent([String].self, forKey: .evidence)
         }
     }
 }
@@ -68,11 +87,12 @@ enum DeepSeekRequestSchema {
                     "items": [
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["subject_id", "fingerprint", "summary", "explanation",
+                        // fingerprint 由本地按 subject_id 对回，不要求模型回传。
+                        "required": ["subject_id", "summary", "explanation",
                                      "risk", "recommendation", "confidence", "evidence"],
                         "properties": [
                             "subject_id": ["type": "string"],
-                            "fingerprint": ["type": "string", "pattern": "^[0-9a-f]{64}$"],
+                            "fingerprint": ["type": "string"],
                             "summary": ["type": "string"],
                             "explanation": ["type": "string"],
                             "risk": ["type": "string",
