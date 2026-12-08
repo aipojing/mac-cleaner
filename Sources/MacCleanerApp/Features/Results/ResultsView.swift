@@ -281,11 +281,11 @@ struct ResultsView: View {
                                 protectedZone: viewModel.protectedZone(for: item),
                                 isInformational: !viewModel.isSelectable(item)
                             )
-                            .padding(.leading, 40)
+                            .padding(.leading, SelectionCheckboxMetrics.resultsList.leadingInset)
                             .padding(.trailing, 20)
                             .padding(.vertical, 2)
 
-                            Divider().padding(.leading, 72)
+                            Divider().padding(.leading, SelectionCheckboxMetrics.resultsList.contentLeading)
                         }
                     }
                 }
@@ -459,11 +459,11 @@ struct ResultsView: View {
                                         protectedZone: viewModel.protectedZone(for: item),
                                         isInformational: !viewModel.isSelectable(item)
                                     )
-                                    .padding(.leading, 40)
+                                    .padding(.leading, SelectionCheckboxMetrics.resultsList.leadingInset)
                                     .padding(.trailing, 20)
                                     .padding(.vertical, 2)
 
-                                    Divider().padding(.leading, 72)
+                                    Divider().padding(.leading, SelectionCheckboxMetrics.resultsList.contentLeading)
                                 }
                             }
                         } header: {
@@ -493,6 +493,8 @@ struct ResultsView: View {
         let selectedSize = selectedSizeForModule(result.module)
 
         return HStack(spacing: 10) {
+            moduleSelectionCheckbox(result.module)
+
             // 折叠箭头
             Image(systemName: isCollapsed ? "chevron.right" : "chevron.down")
                 .font(.caption)
@@ -520,22 +522,9 @@ struct ResultsView: View {
             scanIssuesBadge(viewModel.scanIssues(for: result.module))
 
             Spacer()
-
-            Button {
-                viewModel.toggleModule(result.module)
-            } label: {
-                Label(
-                    viewModel.allBulkEligibleSelected(for: result.module) ? "取消全选" : "全选本模块",
-                    systemImage: viewModel.allBulkEligibleSelected(for: result.module)
-                        ? "checkmark.circle.fill" : "checkmark.circle"
-                )
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
-            .help("勾选本模块中可批量清理的条目；需要逐项确认的条目不会被勾选")
-            .disabled(!viewModel.hasBulkEligibleItems(for: result.module))
         }
-        .padding(.horizontal, 16)
+        .padding(.leading, SelectionCheckboxMetrics.resultsList.leadingInset)
+        .padding(.trailing, 16)
         .padding(.vertical, 10)
         .background(.bar)
         .contentShape(Rectangle())
@@ -547,6 +536,19 @@ struct ResultsView: View {
                     collapsedModules.insert(result.module)
                 }
             }
+        }
+    }
+
+    /// 模块标题最左侧的三态全选控件，与条目行勾选圈同列对齐。
+    private func moduleSelectionCheckbox(_ module: ModuleIdentifier) -> some View {
+        SelectionCheckbox(
+            state: viewModel.moduleSelectionState(for: module),
+            isEnabled: viewModel.hasBulkEligibleItems(for: module),
+            metrics: .resultsList,
+            accessibilityLabel: "全选本模块",
+            help: "勾选本模块中可批量清理的条目；需要逐项确认的条目不会被勾选"
+        ) {
+            viewModel.toggleModule(module)
         }
     }
 

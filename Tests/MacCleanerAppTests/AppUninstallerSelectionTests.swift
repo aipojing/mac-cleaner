@@ -339,7 +339,7 @@ struct AppUninstallerSelectionTests {
         #expect(!viewModel.isInSelectAllScope(items.shared))
         #expect(!viewModel.isInSelectAllScope(items.unverifiable))
         #expect(viewModel.hasSelectAllScopeResiduals)
-        #expect(viewModel.selectAllActionTitle == "全选")
+        #expect(viewModel.selectAllScopeSelectionState == .none)
 
         viewModel.toggleSelectAllScopeResiduals()
 
@@ -347,7 +347,7 @@ struct AppUninstallerSelectionTests {
             items.exclusive.path, items.heuristic.path, items.unknown.path,
         ])
         #expect(viewModel.areAllSelectAllScopeResidualsSelected)
-        #expect(viewModel.selectAllActionTitle == "取消全选")
+        #expect(viewModel.selectAllScopeSelectionState == .all)
         #expect(viewModel.selectedSelectableResidualCount == 3)
         #expect(viewModel.selectableResidualCount == 4)
     }
@@ -359,18 +359,18 @@ struct AppUninstallerSelectionTests {
 
         viewModel.toggleResidual(items.shared)
         viewModel.toggleResidual(items.heuristic)
-        #expect(viewModel.selectAllActionTitle == "全选")
+        #expect(viewModel.selectAllScopeSelectionState == .partial)
 
         viewModel.toggleSelectAllScopeResiduals()
         #expect(viewModel.selectedResidualPaths == [
             items.exclusive.path, items.heuristic.path, items.unknown.path, items.shared.path,
         ])
-        #expect(viewModel.selectAllActionTitle == "取消全选")
+        #expect(viewModel.selectAllScopeSelectionState == .all)
 
         viewModel.toggleSelectAllScopeResiduals()
         #expect(viewModel.selectedResidualPaths == [items.shared.path])
         #expect(!viewModel.areAllSelectAllScopeResidualsSelected)
-        #expect(viewModel.selectAllActionTitle == "全选")
+        #expect(viewModel.selectAllScopeSelectionState == .none)
     }
 
     @Test("全选范围为空时不可用且点击无效")
@@ -380,7 +380,7 @@ struct AppUninstallerSelectionTests {
 
         #expect(!viewModel.hasSelectAllScopeResiduals)
         #expect(!viewModel.areAllSelectAllScopeResidualsSelected)
-        #expect(viewModel.selectAllActionTitle == "全选")
+        #expect(viewModel.selectAllScopeSelectionState == .none)
 
         viewModel.toggleSelectAllScopeResiduals()
         #expect(viewModel.selectedResidualPaths.isEmpty)
@@ -397,13 +397,99 @@ struct AppUninstallerSelectionTests {
 
         viewModel.toggleBulkSelectableResiduals()
         #expect(viewModel.selectedResidualPaths == [items.heuristic.path, items.unknown.path])
-        #expect(viewModel.selectAllActionTitle == "全选")
+        #expect(viewModel.selectAllScopeSelectionState == .partial)
 
         viewModel.toggleBulkSelectableResiduals()
         #expect(viewModel.selectedResidualPaths == [
             items.exclusive.path, items.heuristic.path, items.unknown.path,
         ])
-        #expect(viewModel.selectAllActionTitle == "取消全选")
+        #expect(viewModel.selectAllScopeSelectionState == .all)
+    }
+
+    @Test("分组三态：未选 / 部分 / 全部，点击部分已选的分组会补齐本组")
+    func groupSelectionStateAndToggle() async {
+        let fixture = twoGroupFixture()
+        let viewModel = await loadedViewModel(groups: fixture.groups)
+        let logs = fixture.groups[0]
+
+        #expect(viewModel.selectAllScopeSelectionState(in: logs) == .none)
+        #expect(viewModel.hasSelectAllScopeResiduals(in: logs))
+
+        viewModel.toggleResidual(fixture.logsA)
+        #expect(viewModel.selectAllScopeSelectionState(in: logs) == .partial)
+        #expect(viewModel.selectAllScopeSelectionState == .partial)
+
+        viewModel.toggleSelectAllScopeResiduals(in: logs)
+        #expect(viewModel.selectAllScopeSelectionState(in: logs) == .all)
+        #expect(viewModel.selectedResidualPaths == [fixture.logsA.path, fixture.logsB.path])
+
+        viewModel.toggleSelectAllScopeResiduals(in: logs)
+        #expect(viewModel.selectAllScopeSelectionState(in: logs) == .none)
+        #expect(viewModel.selectedResidualPaths.isEmpty)
+    }
+
+    @Test("分组切换不影响其他分组，也不动手动勾选的共用条目")
+    func groupToggleLeavesOtherGroupsAndSharedUntouched() async {
+        let fixture = twoGroupFixture()
+        let viewModel = await loadedViewModel(groups: fixture.groups)
+        let logs = fixture.groups[0]
+        let prefs = fixture.groups[1]
+
+        viewModel.toggleResidual(fixture.logsShared)
+        viewModel.toggleResidual(fixture.prefsA)
+
+        viewModel.toggleSelectAllScopeResiduals(in: logs)
+        #expect(viewModel.selectedResidualPaths == [
+            fixture.logsA.path, fixture.logsB.path, fixture.logsShared.path, fixture.prefsA.path,
+        ])
+        #expect(viewModel.selectAllScopeSelectionState(in: prefs) == .all)
+        #expect(viewModel.selectAllScopeSelectionState == .all)
+
+        viewModel.toggleSelectAllScopeResiduals(in: logs)
+        #expect(viewModel.selectedResidualPaths == [fixture.logsShared.path, fixture.prefsA.path])
+        #expect(viewModel.selectAllScopeSelectionState == .partial)
+    }
+
+    @Test("分组内没有全选范围条目时控件不可用且点击无效")
+    func groupWithoutScopeItemsIsUnavailable() async {
+        let fixture = twoGroupFixture()
+        let viewModel = await loadedViewModel(groups: fixture.groups)
+        let sharedOnly = fixture.groups[2]
+
+        #expect(!viewModel.hasSelectAllScopeResiduals(in: sharedOnly))
+        #expect(viewModel.selectAllScopeSelectionState(in: sharedOnly) == .none)
+
+        viewModel.toggleResidual(fixture.sharedOnly)
+        viewModel.toggleSelectAllScopeResiduals(in: sharedOnly)
+        #expect(viewModel.selectedResidualPaths == [fixture.sharedOnly.path])
+        #expect(viewModel.selectAllScopeSelectionState(in: sharedOnly) == .none)
+    }
+
+    private struct TwoGroupFixture {
+        let logsA: ResidualItem
+        let logsB: ResidualItem
+        let logsShared: ResidualItem
+        let prefsA: ResidualItem
+        let sharedOnly: ResidualItem
+
+        var groups: [ResidualGroup] {
+            [
+                ResidualGroup(id: "logs", label: "Logs", items: [logsA, logsB, logsShared]),
+                ResidualGroup(id: "prefs", label: "Preferences", items: [prefsA]),
+                ResidualGroup(id: "shared", label: "Shared", items: [sharedOnly]),
+            ]
+        }
+    }
+
+    private func twoGroupFixture() -> TwoGroupFixture {
+        let identity = FileIdentity(device: 1, inode: 3, kind: .regularFile)
+        return TwoGroupFixture(
+            logsA: selectionItem(path: "/tmp/logs/a", ownership: .exclusive, identity: identity),
+            logsB: selectionItem(path: "/tmp/logs/b", ownership: .unknown, identity: identity),
+            logsShared: selectionItem(path: "/tmp/logs/shared", ownership: .shared, identity: identity),
+            prefsA: selectionItem(path: "/tmp/prefs/a", ownership: .exclusive, identity: identity),
+            sharedOnly: selectionItem(path: "/tmp/shared/only", ownership: .shared, identity: identity)
+        )
     }
 
     private struct MixedOwnershipItems {
@@ -432,10 +518,12 @@ struct AppUninstallerSelectionTests {
     }
 
     private func loadedViewModel(items: [ResidualItem]) async -> AppUninstallerViewModel {
+        await loadedViewModel(groups: [ResidualGroup(id: "mixed", label: "Mixed", items: items)])
+    }
+
+    private func loadedViewModel(groups: [ResidualGroup]) async -> AppUninstallerViewModel {
         let app = selectionApp()
-        let residuals = AppResidualFiles(groups: [
-            ResidualGroup(id: "mixed", label: "Mixed", items: items),
-        ])
+        let residuals = AppResidualFiles(groups: groups)
         let service = ImmediateSnapshotService(
             apps: [app],
             residualsByKey: [app.catalogKey: residuals]

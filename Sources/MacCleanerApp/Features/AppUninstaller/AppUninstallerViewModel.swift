@@ -411,13 +411,40 @@ final class AppUninstallerViewModel {
         areAllSelected(selectAllScopeResidualPaths)
     }
 
-    var selectAllActionTitle: String {
-        areAllSelectAllScopeResidualsSelected ? "取消全选" : "全选"
+    /// 顶部全选控件的三态。
+    var selectAllScopeSelectionState: SelectionState {
+        selectionState(of: selectAllScopeResidualPaths)
     }
 
-    /// “全选 / 取消全选”：只作用于全选范围内的条目，手动勾选的共用条目不受影响。
+    /// 左侧全选控件：只作用于全选范围内的条目，手动勾选的共用条目不受影响；
+    /// 部分已选时点击补齐全选。
     func toggleSelectAllScopeResiduals() {
         toggleSelection(of: selectAllScopeResidualPaths)
+    }
+
+    private func selectAllScopePaths(in group: ResidualGroup) -> Set<String> {
+        Set(group.items.filter(isInSelectAllScope).map(\.path))
+    }
+
+    func hasSelectAllScopeResiduals(in group: ResidualGroup) -> Bool {
+        !selectAllScopePaths(in: group).isEmpty
+    }
+
+    /// 分组标题勾选控件的三态，范围规则与顶部全选一致。
+    func selectAllScopeSelectionState(in group: ResidualGroup) -> SelectionState {
+        selectionState(of: selectAllScopePaths(in: group))
+    }
+
+    /// 全选/取消本组全选范围内的条目，不影响其他分组与共用条目。
+    func toggleSelectAllScopeResiduals(in group: ResidualGroup) {
+        toggleSelection(of: selectAllScopePaths(in: group))
+    }
+
+    private func selectionState(of paths: Set<String>) -> SelectionState {
+        SelectionState.of(
+            selected: paths.intersection(selectedResidualPaths).count,
+            total: paths.count
+        )
     }
 
     private func areAllSelected(_ paths: Set<String>) -> Bool {

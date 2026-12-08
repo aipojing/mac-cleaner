@@ -706,7 +706,7 @@ final class ResultsViewModel {
             && protectedZone(for: item) == nil
     }
 
-    private func bulkEligibleItems(for moduleID: ModuleIdentifier) -> [CleanableItem] {
+    func bulkEligibleItems(for moduleID: ModuleIdentifier) -> [CleanableItem] {
         let items = allItemsStorage.filter { $0.category == moduleID }
         return items.filter(isBulkSelectable)
     }
