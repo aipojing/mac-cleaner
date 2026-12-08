@@ -65,7 +65,7 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 ### CLI Layer (`Sources/MacCleanerCLI/`)
 
-三个子命令（`scan`, `clean`, `list`；`MAC_CLEANER_HOME` 对 `scan`/`clean` 生效）+ 默认 `InteractiveCommand`（TUI 箭头键选择列表）。TUI 组件：`ANSIStyle`、`SelectionList`、`TableRenderer`、`ProgressBar`、`ConfirmationPrompt`。
+三个子命令（`scan`, `clean`, `list`；`MAC_CLEANER_HOME` 对 `scan`/`clean` 生效）+ 默认 `InteractiveCommand`（TUI 箭头键选择列表）。`clean --yes` 仍打印每条路径、大小和去向，只跳过确认提问；`--yes --dry-run` 的预览文本与不带 `--yes` 的试运行相同。TUI 组件：`ANSIStyle`、`SelectionList`、`TableRenderer`、`ProgressBar`、`ConfirmationPrompt`。
 
 ### App Layer (`Sources/MacCleanerApp/`)
 

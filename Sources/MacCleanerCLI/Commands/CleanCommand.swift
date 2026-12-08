@@ -47,7 +47,7 @@ public struct CleanCommand: AsyncParsableCommand {
     @Flag(name: .long, help: "列出所有可用清理方案")
     var listProfiles: Bool = false
 
-    @Flag(name: .long, help: "跳过确认提示")
+    @Flag(name: .long, help: "跳过确认提问，仍打印每条路径、大小和去向")
     var yes: Bool = false
 
     @Flag(name: .long, help: "预览模式，不实际删除")
@@ -194,9 +194,12 @@ public struct CleanCommand: AsyncParsableCommand {
             return
         }
 
-        // 试运行始终打印逐条清单（--yes 只跳过确认，不隐藏预览内容）
-        let shouldProceed = (yes && !dryRun)
-            || ConfirmationPrompt.showSummaryAndConfirm(items: allItems, dryRun: dryRun)
+        // --yes 只跳过确认提问。真实清理仍先打印路径、大小和去向。
+        let shouldProceed = ConfirmationPrompt.showSummaryAndConfirm(
+            items: allItems,
+            dryRun: dryRun,
+            skipConfirmation: yes
+        )
         guard shouldProceed else {
             print("\n已取消")
             return

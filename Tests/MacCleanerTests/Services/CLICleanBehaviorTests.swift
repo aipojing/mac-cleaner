@@ -147,4 +147,55 @@ struct CLICleanBehaviorTests {
         #expect(result.output.contains("需在图形界面逐项确认"))
         #expect(result.output.contains("试运行"))
     }
+
+    @Test("clean --xcode --yes 打印每条路径、大小和去向，且不提问")
+    func yesPrintsEachPathWithoutConfirmation() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Developer/Xcode/DerivedData/FixtureApp-abc/Build/dummy":
+                String(repeating: "d", count: 64 * 1024),
+            "Library/Developer/Xcode/Archives/2026-01-01/Info.plist": "archive",
+        ])
+        defer { home.remove() }
+        let derived = home.path("Library/Developer/Xcode/DerivedData/FixtureApp-abc")
+        let archive = home.path("Library/Developer/Xcode/Archives/2026-01-01")
+
+        let result = try runCLI(["clean", "--xcode", "--yes"], homeDirectory: home.url)
+
+        #expect(result.status == 0)
+        #expect(!result.output.contains("确认执行清理"))
+        expectListed(derived, in: result.output, destination: "永久删除")
+        expectListed(archive, in: result.output, destination: "永久删除")
+        #expect(!FileManager.default.fileExists(atPath: derived))
+        #expect(!FileManager.default.fileExists(atPath: archive))
+    }
+
+    @Test("--yes --dry-run 的输出与不带 --yes 的试运行一致")
+    func yesDryRunMatchesPlainDryRun() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Logs/DevCleanTest/test.log": String(repeating: "a", count: 2 * 1024 * 1024),
+        ])
+        defer { home.remove() }
+
+        let plain = try runCLI(
+            ["clean", "--profile", "日志清理", "--dry-run"],
+            homeDirectory: home.url
+        )
+        let withYes = try runCLI(
+            ["clean", "--profile", "日志清理", "--dry-run", "--yes"],
+            homeDirectory: home.url
+        )
+
+        #expect(plain.status == 0)
+        #expect(withYes.status == 0)
+        #expect(withYes.output == plain.output)
+        #expect(plain.output.contains("试运行"))
+        #expect(plain.output.contains(home.path("Library/Logs/DevCleanTest")))
+    }
+
+    private func expectListed(_ path: String, in output: String, destination: String) {
+        let line = output.split(separator: "\n").first { $0.contains(path) }.map(String.init)
+        #expect(line?.contains("(") == true)
+        #expect(line?.contains(")") == true)
+        #expect(line?.contains(destination) == true)
+    }
 }
