@@ -105,4 +105,79 @@ struct DiskTreeBuilderTests {
         #expect(executor.diagnostics.activeJobs == 0)
         #expect(executor.diagnostics.pendingJobs == 0)
     }
+
+    @Test("跳过 .Trash 后根大小仍等于可见分支之和，与枚举顺序无关")
+    func skippedDirectoryDoesNotShiftFrames() async throws {
+        let root = NSTemporaryDirectory().appending("tree-skip-\(UUID().uuidString)")
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(atPath: root) }
+
+        try writeFile(root, ".Trash/t.bin", count: 64 * 1024)
+        try writeFile(root, "a/file.bin", count: 1024)
+        try writeFile(root, "root.bin", count: 2048)
+        try writeFile(root, "z/file.bin", count: 4096)
+
+        let tree = await DiskTreeBuilder().buildTree(at: root, maxDepth: 2)
+
+        #expect(!tree.children.contains { $0.name == ".Trash" })
+        let branchA = try #require(tree.children.first { $0.name == "a" })
+        let branchZ = try #require(tree.children.first { $0.name == "z" })
+        let rootFile = try #require(tree.children.first { $0.name == "root.bin" })
+        #expect(branchA.size > 0)
+        #expect(branchZ.size > 0)
+        #expect(rootFile.size > 0)
+        #expect(tree.size == branchA.size + branchZ.size + rootFile.size)
+        expectSizesMatchChildren(tree)
+    }
+
+    @Test("不可读目录不把树清空，根大小只含可读部分")
+    func unreadableDirectoryDoesNotLeakFrame() async throws {
+        let root = NSTemporaryDirectory().appending("tree-dnr-\(UUID().uuidString)")
+        let fm = FileManager.default
+        try fm.createDirectory(atPath: root, withIntermediateDirectories: true)
+        let locked = (root as NSString).appendingPathComponent("locked")
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked)
+            try? fm.removeItem(atPath: root)
+        }
+
+        try writeFile(root, "a/file.bin", count: 1024)
+        try writeFile(root, "locked/secret.bin", count: 8192)
+        try fm.setAttributes([.posixPermissions: 0], ofItemAtPath: locked)
+        try writeFile(root, "z/file.bin", count: 4096)
+        try writeFile(root, "root.bin", count: 2048)
+
+        let tree = await DiskTreeBuilder().buildTree(at: root, maxDepth: 2)
+
+        #expect(!tree.children.isEmpty)
+        #expect(tree.size > 0)
+        let branchA = try #require(tree.children.first { $0.name == "a" })
+        let branchZ = try #require(tree.children.first { $0.name == "z" })
+        let rootFile = try #require(tree.children.first { $0.name == "root.bin" })
+        if let lockedNode = tree.children.first(where: { $0.name == "locked" }) {
+            #expect(lockedNode.size == 0)
+        }
+        #expect(tree.size == branchA.size + branchZ.size + rootFile.size)
+        expectSizesMatchChildren(tree)
+    }
+
+    private func writeFile(_ root: String, _ relative: String, count: Int) throws {
+        let path = (root as NSString).appendingPathComponent(relative)
+        try FileManager.default.createDirectory(
+            atPath: (path as NSString).deletingLastPathComponent,
+            withIntermediateDirectories: true
+        )
+        try Data(count: count).write(to: URL(fileURLWithPath: path))
+    }
+
+    private func expectSizesMatchChildren(_ node: DirectoryNode, sourceLocation: SourceLocation = #_sourceLocation) {
+        if !node.children.isEmpty {
+            let sum = node.children.reduce(Int64(0)) { $0 + $1.size }
+            #expect(node.size == sum, "\(node.path) 的大小应等于子节点之和", sourceLocation: sourceLocation)
+        }
+        for child in node.children {
+            expectSizesMatchChildren(child, sourceLocation: sourceLocation)
+        }
+    }
 }
