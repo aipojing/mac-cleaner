@@ -179,7 +179,8 @@ final class ResultsViewModel {
         searchIndex: any ResultSearchIndexServing = ResultSearchIndex(),
         searchDebouncer: any ResultSearchDebouncing = ProductionResultSearchDebouncer(),
         searchDocumentBuilder: any ResultSearchDocumentBuilding = DefaultResultSearchDocumentBuilder(),
-        largeFileProtectedZones: [LargeFileProtectedZone] = LargeFileProtection.zones(home: DiskScanner.homeDirectory)
+        largeFileProtectedZones: [LargeFileProtectedZone] = LargeFileProtection.zones(home: DiskScanner.homeDirectory),
+        lastSelection: LastCleanupSelectionStore? = nil
     ) {
         let items = results.flatMap(\.items)
         self.results = results
@@ -204,8 +205,10 @@ final class ResultsViewModel {
         )
         self.selectedModuleID = results.first?.module
         self.visibleItems = items
+        self.restoredSelectionCount = 0
         self.selectedItemIDs = initialIDs
         startSearchIndexBuild()
+        restoreLastSelection(lastSelection?.load())
     }
 
     var allItems: [CleanableItem] {
@@ -280,6 +283,8 @@ final class ResultsViewModel {
 
     /// 为真时列表只显示当前已勾选的条目。
     var showsSelectedOnly = false
+    /// 本次结果页按上次清理自动勾上的数量。清空选择后归零。
+    var restoredSelectionCount = 0
 
     /// 全部候选的物理占用。结果列表变化时算一次。
     var totalSize: Int64 {

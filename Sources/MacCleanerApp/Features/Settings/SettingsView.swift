@@ -6,6 +6,7 @@ struct SettingsView: View {
     let environment: AppEnvironment
     @State private var showRestartHint = false
     @AppStorage(SettingsNavigation.selectedTabStorageKey) private var selectedTab = SettingsTab.appearance.rawValue
+    @AppStorage(LastCleanupSelectionPreference.storageKey) private var rememberLastSelection = true
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -48,6 +49,10 @@ struct SettingsView: View {
             .tag(SettingsTab.ai.rawValue)
         }
         .frame(width: windowSize.width, height: windowSize.height)
+        .onChange(of: rememberLastSelection) { _, enabled in
+            guard !enabled else { return }
+            LastCleanupSelectionStore().deleteFile()
+        }
     }
 
     private var windowSize: SettingsWindowSize {
@@ -65,6 +70,10 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.vertical, 8)
+            }
+
+            Section("清理") {
+                Toggle("记住上次清理的勾选", isOn: $rememberLastSelection)
             }
 
             Section("窗口外观") {

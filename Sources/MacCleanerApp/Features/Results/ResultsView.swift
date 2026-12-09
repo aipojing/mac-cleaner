@@ -26,6 +26,9 @@ struct ResultsView: View {
     var body: some View {
         VStack(spacing: 0) {
             topBar
+            if viewModel.restoredSelectionCount > 0 {
+                restoredSelectionBanner
+            }
             Divider()
             searchBar
             Divider()
@@ -315,6 +318,21 @@ struct ResultsView: View {
                 .background(Color(.textBackgroundColor))
             }
         }
+    }
+
+    private var restoredSelectionBanner: some View {
+        HStack(spacing: 12) {
+            Text(LastSelectionBanner.text(count: viewModel.restoredSelectionCount))
+                .font(.callout)
+            Spacer()
+            Button("清空选择") {
+                viewModel.clearSelection()
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 20)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.08))
     }
 
     private var keyboardShortcuts: some View {

@@ -124,6 +124,7 @@ extension ResultsViewModel {
     /// 清空全部勾选，包括搜索筛掉的条目和手动勾选的受限条目。
     func clearSelection() {
         selectedItemIDs.removeAll()
+        restoredSelectionCount = 0
     }
 
     func displayedItems(_ items: [CleanableItem]) -> [CleanableItem] {

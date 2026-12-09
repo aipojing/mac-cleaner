@@ -90,11 +90,7 @@ struct ContentView: View {
                     results: scanVM.results,
                     onViewDetails: {
                         resultsVM = ResultsDetailReuse.viewModel(existing: resultsVM) {
-                            ResultsViewModel(
-                                results: scanVM.results,
-                                aiService: environment.aiService,
-                                subjectFactory: environment.subjectFactory
-                            )
+                            makeResultsViewModel(results: scanVM.results)
                         }
                         screen = .results
                     },
@@ -171,6 +167,7 @@ struct ContentView: View {
                 allKnownItems: resultsVM?.allItems ?? pendingCleanItems,
                 onConfirm: {
                     showCleanConfirm = false
+                    LastCleanupSelectionStore().record(items: pendingCleanItems, dryRun: false)
                     cleanupVM.reset()
                     cleanupVM.clean(items: pendingCleanItems)
                     showCleanup = true
@@ -230,14 +227,21 @@ struct ContentView: View {
         }
     }
 
+    private func makeResultsViewModel(results: [ScanResult]) -> ResultsViewModel {
+        ResultsViewModel(
+            results: results,
+            aiService: environment.aiService,
+            subjectFactory: environment.subjectFactory,
+            lastSelection: LastCleanupSelectionPreference.isEnabled()
+                ? LastCleanupSelectionStore()
+                : nil
+        )
+    }
+
     /// 菜单栏「查看」交出 24 小时内的后台结果，不启动新的磁盘扫描。
     private func adoptScheduledResults(_ results: [ScanResult]) {
         scanVM.results = results
-        resultsVM = ResultsViewModel(
-            results: results,
-            aiService: environment.aiService,
-            subjectFactory: environment.subjectFactory
-        )
+        resultsVM = makeResultsViewModel(results: results)
         let wasScanning = scanVM.isScanning
         screen = .results
         if !wasScanning {
