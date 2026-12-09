@@ -73,6 +73,10 @@ struct IsolatedHomeCleanTests {
         ])
         defer { home.remove() }
         let path = home.path("Library/Logs/FixtureApp")
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-40 * 24 * 60 * 60)],
+            ofItemAtPath: path
+        )
 
         let report = try await scanAndClean(SystemLogsModule(homeDirectory: home.url), path: path)
 

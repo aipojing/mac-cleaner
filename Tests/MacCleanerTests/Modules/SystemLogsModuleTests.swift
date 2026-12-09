@@ -8,12 +8,30 @@ struct SystemLogsModuleTests {
     /// 隔离的临时主目录 fixture：用户日志（>1MB）、诊断报告、
     /// 已归档崩溃报告、Spindump 各一份，不触碰真实主目录。
     private func makeLogHome() throws -> TemporaryHome {
-        try TemporaryHome.fixture(files: [
+        let home = try TemporaryHome.fixture(files: [
             "Library/Logs/MyApp/big.log": String(repeating: "x", count: 1_300_000),
             "Library/Logs/DiagnosticReports/a.crash": "a-crash-content-for-size",
             "Library/Logs/DiagnosticReports/Retired/old.crash": "old-crash-content",
             "Library/Logs/Spindump/sample.spindump": "spindump-content",
         ])
+        try ageLogCandidates(home)
+        return home
+    }
+
+    /// 现有夹具代表“可以清理的旧日志”。阈值生效后，把候选路径的修改时间拨到阈值之前。
+    private func ageLogCandidates(_ home: TemporaryHome) throws {
+        let old = Date().addingTimeInterval(-40 * 24 * 60 * 60)
+        let paths = [
+            "Library/Logs/MyApp",
+            "Library/Logs/DiagnosticReports/a.crash",
+            "Library/Logs/DiagnosticReports/Retired/old.crash",
+            "Library/Logs/Spindump",
+        ]
+        for relative in paths {
+            let path = home.path(relative)
+            guard FileManager.default.fileExists(atPath: path) else { continue }
+            try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: path)
+        }
     }
 
     @Test("Module has correct identifier")
@@ -52,6 +70,7 @@ struct SystemLogsModuleTests {
             "Library/Logs/MyApp/tiny.log": "tiny",
         ])
         defer { home.remove() }
+        try ageLogCandidates(home)
 
         let logsRoot = home.path("Library/Logs")
         let appLogPath = home.path("Library/Logs/MyApp")
@@ -143,6 +162,7 @@ struct SystemLogsModuleTests {
             ]
         )
         defer { home.remove() }
+        try ageLogCandidates(home)
 
         let module = SystemLogsModule(homeDirectory: home.url)
         let result = try await module.scan(context: ScanContext())
@@ -151,5 +171,27 @@ struct SystemLogsModuleTests {
         #expect(paths.contains(home.path("Library/Logs/DiagnosticReports/a.crash")))
         #expect(!paths.contains(home.path("Library/Logs/DiagnosticReports")))
         #expect(!paths.contains(home.path("Library/Logs/DiagnosticReports/Retired")))
+    }
+
+    @Test("只列出早于阈值的日志")
+    func staleThresholdKeepsOnlyOldLogs() async throws {
+        let home = try TemporaryHome.fixture(files: [
+            "Library/Logs/DiagnosticReports/old.crash": "old",
+            "Library/Logs/DiagnosticReports/new.crash": "new",
+        ])
+        defer { home.remove() }
+        let oldPath = home.path("Library/Logs/DiagnosticReports/old.crash")
+        let newPath = home.path("Library/Logs/DiagnosticReports/new.crash")
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-40 * 24 * 60 * 60)],
+            ofItemAtPath: oldPath
+        )
+
+        let result = try await SystemLogsModule(homeDirectory: home.url, staleThresholdDays: 30)
+            .scan(context: ScanContext())
+        let paths = Set(result.items.map(\.path))
+
+        #expect(paths.contains(oldPath))
+        #expect(!paths.contains(newPath))
     }
 }

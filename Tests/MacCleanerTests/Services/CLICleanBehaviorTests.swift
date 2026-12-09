@@ -83,6 +83,10 @@ struct CLICleanBehaviorTests {
             "Library/Logs/CLITest/big.log": String(repeating: "x", count: 1_300_000),
         ])
         defer { home.remove() }
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-40 * 24 * 60 * 60)],
+            ofItemAtPath: home.path("Library/Logs/CLITest")
+        )
 
         let result = try runCLI(["clean", "--all", "--dry-run"], homeDirectory: home.url)
         #expect(result.status == 0)
@@ -99,6 +103,10 @@ struct CLICleanBehaviorTests {
         ])
         defer { home.remove() }
         let fakeDir = home.path("Library/Logs/DevCleanTest")
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-40 * 24 * 60 * 60)],
+            ofItemAtPath: fakeDir
+        )
 
         let result = try runCLI(
             ["clean", "--profile", "日志清理", "--dry-run"],
@@ -175,6 +183,10 @@ struct CLICleanBehaviorTests {
             "Library/Logs/DevCleanTest/test.log": String(repeating: "a", count: 2 * 1024 * 1024),
         ])
         defer { home.remove() }
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-40 * 24 * 60 * 60)],
+            ofItemAtPath: home.path("Library/Logs/DevCleanTest")
+        )
 
         let plain = try runCLI(
             ["clean", "--profile", "日志清理", "--dry-run"],

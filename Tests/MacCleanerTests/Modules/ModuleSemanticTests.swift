@@ -235,7 +235,7 @@ struct ModuleSemanticTests {
     }
 
     private func makeSemanticFixture() throws -> TemporaryHome {
-        try TemporaryHome.fixture(files: [
+        let home = try TemporaryHome.fixture(files: [
             "Library/Logs/MyApp/big.log": String(repeating: "x", count: 1_300_000),
             "Library/Containers/com.docker.docker/Data/log/vm/docker.log": "docker-log-content",
             ".docker/buildx/cache.db": "buildx-cache-content-for-size",
@@ -243,6 +243,11 @@ struct ModuleSemanticTests {
             "Documents/copy1.txt": "duplicate-content",
             "Desktop/copy2.txt": "duplicate-content",
         ])
+        try FileManager.default.setAttributes(
+            [.modificationDate: Date().addingTimeInterval(-40 * 24 * 60 * 60)],
+            ofItemAtPath: home.path("Library/Logs/MyApp")
+        )
+        return home
     }
 
     @Test("所有存在的文件候选都记录了扫描身份")
