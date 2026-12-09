@@ -9,15 +9,36 @@ public struct IOSSimulatorsModule: CleanerModule {
     private let shell: ShellExecutor
     private let home: String
     private let identityProvider: any FileIdentityProviding
+    private let scanCommandTimeout: Duration
+
+    /// 只读 `simctl list` 的默认时限。删除命令不使用它。
+    public static let defaultScanCommandTimeout: Duration = .seconds(15)
 
     public init(
         homeDirectory: URL? = nil,
         shell: ShellExecutor = ProcessRunner(),
-        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider()
+        identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
+        scanCommandTimeout: Duration = IOSSimulatorsModule.defaultScanCommandTimeout
     ) {
         self.home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.shell = shell
         self.identityProvider = identityProvider
+        self.scanCommandTimeout = scanCommandTimeout
+    }
+
+    private struct SimulatorScanSlice: Sendable {
+        var items: [CleanableItem] = []
+        var issues: [ScanIssue] = []
+    }
+
+    /// 扫描列表走短时限。删除与删除后的核对列表仍用原始执行器。
+    private func runScanCommand(_ arguments: [String]) async throws -> ShellOutput {
+        try await TimeoutShellExecutor(base: shell, timeout: scanCommandTimeout)
+            .run("xcrun", arguments: arguments)
+    }
+
+    private func timeoutIssue(_ error: ShellCommandTimeoutError) -> ScanIssue {
+        ScanIssue(path: error.command, reason: .timedOut, message: "\(error)，已跳过该列表")
     }
 
     public var directorySizeRoots: [String] {
@@ -33,32 +54,37 @@ public struct IOSSimulatorsModule: CleanerModule {
 
     public func scan(context: ScanContext) async throws -> ScanResult {
         let start = Date()
-        var items: [CleanableItem] = []
-
-        // 1. 扫描设备实例（按 runtime 分组）
-        let deviceItems = try await scanDevices(context: context)
-        items.append(contentsOf: deviceItems)
-
-        // 2. 扫描 runtime 镜像（真正占大空间的）
-        let runtimeItems = try await scanRuntimes(context: context)
-        items.append(contentsOf: runtimeItems)
+        // 设备列表与 runtime 列表互不依赖，并行执行。
+        async let deviceSlice = scanDevices(context: context)
+        async let runtimeSlice = scanRuntimes(context: context)
+        let devices = try await deviceSlice
+        let runtimes = try await runtimeSlice
+        let items = devices.items + runtimes.items
 
         return ScanResult(
             module: .iosSimulators,
             items: await context.recordIdentities(of: items),
-            scanDuration: Date().timeIntervalSince(start)
+            scanDuration: Date().timeIntervalSince(start),
+            issues: devices.issues + runtimes.issues
         )
     }
 
     // MARK: - 扫描设备实例
 
-    private func scanDevices(context: ScanContext) async throws -> [CleanableItem] {
-        let output = try await shell.run("xcrun", arguments: ["simctl", "list", "devices", "-j"])
+    private func scanDevices(context: ScanContext) async throws -> SimulatorScanSlice {
+        let output: ShellOutput
+        do {
+            output = try await runScanCommand(["simctl", "list", "devices", "-j"])
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as ShellCommandTimeoutError {
+            return SimulatorScanSlice(issues: [timeoutIssue(error)])
+        }
         guard output.isSuccess,
               let data = output.stdout.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let devices = json["devices"] as? [String: [[String: Any]]]
-        else { return [] }
+        else { return SimulatorScanSlice() }
 
         var runtimeGroups: [(runtime: String, version: SemanticVersion, devices: [[String: Any]])] = []
 
@@ -140,21 +166,37 @@ public struct IOSSimulatorsModule: CleanerModule {
                 evidenceTags: ["simulator", "developer-tool", "device-data"]
             ))
         }
-        return items
+        return SimulatorScanSlice(items: items)
     }
 
     // MARK: - 扫描 Runtime 镜像
 
-    private func scanRuntimes(context: ScanContext) async throws -> [CleanableItem] {
+    private func scanRuntimes(context: ScanContext) async throws -> SimulatorScanSlice {
         // Xcode 15+ 支持 simctl runtime list
-        let output = try await shell.run("xcrun", arguments: ["simctl", "runtime", "list", "-j"])
+        let output: ShellOutput
+        do {
+            output = try await runScanCommand(["simctl", "runtime", "list", "-j"])
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as ShellCommandTimeoutError {
+            return SimulatorScanSlice(issues: [timeoutIssue(error)])
+        }
         guard output.isSuccess,
               let data = output.stdout.data(using: .utf8),
               let runtimes = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-        else { return [] }
+        else { return SimulatorScanSlice() }
 
         // 也从 simctl list runtimes 获取可用状态
-        let listOutput = try await shell.run("xcrun", arguments: ["simctl", "list", "runtimes", "-j"])
+        var issues: [ScanIssue] = []
+        let listOutput: ShellOutput
+        do {
+            listOutput = try await runScanCommand(["simctl", "list", "runtimes", "-j"])
+        } catch let error as CancellationError {
+            throw error
+        } catch let error as ShellCommandTimeoutError {
+            issues.append(timeoutIssue(error))
+            listOutput = ShellOutput(stdout: "", stderr: "", exitCode: 1)
+        }
         let availableIdentifiers: Set<String> = {
             guard let data = listOutput.stdout.data(using: .utf8),
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -199,7 +241,7 @@ public struct IOSSimulatorsModule: CleanerModule {
                 evidenceTags: ["simulator", "developer-tool", "runtime"]
             ))
         }
-        return items
+        return SimulatorScanSlice(items: items, issues: issues)
     }
 
     // MARK: - 清理
