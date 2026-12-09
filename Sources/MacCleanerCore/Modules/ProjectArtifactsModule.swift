@@ -36,6 +36,26 @@ public struct ProjectArtifactsModule: CleanerModule {
         minimumIncrementalSize: Int64 = defaultMinimumIncrementalSize,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
+        self.init(
+            homeDirectory: homeDirectory,
+            rootOverrides: rootOverrides,
+            rootStore: rootStore,
+            minimumArtifactSize: minimumArtifactSize,
+            minimumIncrementalSize: minimumIncrementalSize,
+            now: now,
+            traversalExecutor: .shared
+        )
+    }
+
+    package init(
+        homeDirectory: URL? = nil,
+        rootOverrides: [String]? = nil,
+        rootStore: ProjectRootStore? = nil,
+        minimumArtifactSize: Int64 = defaultMinimumArtifactSize,
+        minimumIncrementalSize: Int64 = defaultMinimumIncrementalSize,
+        now: @escaping @Sendable () -> Date = { Date() },
+        traversalExecutor: FileTraversalExecutor
+    ) {
         let home = homeDirectory?.path ?? DiskScanner.homeDirectory
         self.home = home
         self.rootOverrides = rootOverrides
@@ -43,11 +63,13 @@ public struct ProjectArtifactsModule: CleanerModule {
         self.minimumArtifactSize = minimumArtifactSize
         self.minimumIncrementalSize = minimumIncrementalSize
         self.now = now
-        self.traversalExecutor = .shared
+        self.traversalExecutor = traversalExecutor
     }
 
     /// 本模块走已有的回退测量路径，不声明共享快照根。
     public var directorySizeRoots: [String] { [] }
+
+    package var homePath: String { home }
 
     public func isAvailable() -> Bool { true }
 
@@ -63,6 +85,10 @@ public struct ProjectArtifactsModule: CleanerModule {
 
         var located: [(match: ProjectArtifactMatch, root: String)] = []
         for root in resolution.roots {
+            if let shared = context.sharedWalks.walk(for: root) {
+                located.append(contentsOf: shared.artifactMatches.map { (match: $0, root: root) })
+                continue
+            }
             let result = try await context.fileTaskLimiter.withPermit {
                 try await discovery.discover(root: root)
             }

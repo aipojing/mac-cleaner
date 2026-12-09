@@ -92,6 +92,12 @@ public struct ScanCoordinator: Sendable {
             hashTaskLimit: maxConcurrentHashTasks,
             onLargeFileUpdate: largeFileUpdateHandler
         )
+        try await SharedWalkPlanner.fill(
+            context.sharedWalks,
+            modules: modules,
+            executor: traversalExecutor,
+            onLargeFileUpdate: largeFileUpdateHandler
+        )
         let moduleLimiter = AsyncLimiter(limit: maxConcurrentModules)
         let counter = CompletionCounter()
         let total = modules.count
