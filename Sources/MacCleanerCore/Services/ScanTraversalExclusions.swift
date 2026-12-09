@@ -22,6 +22,14 @@ public enum ScanTraversalExclusions {
     public static let common: Set<String> =
         repositoryDirectories.union(toolchainCacheDirectories)
 
+    /// `Library` 只在扫描根的直属子目录（`fts_level == 1`）跳过。
+    /// 其余名称在任意深度跳过。
+    public static func skipsDirectory(name: String, level: Int, names: Set<String>) -> Bool {
+        guard names.contains(name) else { return false }
+        if name == "Library" { return level == 1 }
+        return true
+    }
+
     /// 目录是否为已识别的项目构建产物（由项目构建产物模块负责）。
     /// 目录名不在规则表里时不做任何系统调用。
     public static func isProjectArtifact(path: String, name: String) -> Bool {

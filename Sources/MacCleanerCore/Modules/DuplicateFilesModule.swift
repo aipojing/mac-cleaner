@@ -359,7 +359,11 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
                 if entry.pointee.fts_info == FTS_D {
                     let dirPath = String(cString: entry.pointee.fts_path)
                     let dirName = (dirPath as NSString).lastPathComponent
-                    if skipDirs.contains(dirName) {
+                    if ScanTraversalExclusions.skipsDirectory(
+                        name: dirName,
+                        level: Int(entry.pointee.fts_level),
+                        names: skipDirs
+                    ) {
                         fts_set(fts, entry, FTS_SKIP)
                         continue
                     }

@@ -150,8 +150,11 @@ public struct LargeFileScannerModule: CleanerModule {
                 // 只有名称命中构建产物规则时才拼完整路径做证据检查。
                 if entry.pointee.fts_info == FTS_D {
                     let name = FTSEntryName.string(entry)
-                    if skipDirs.contains(name)
-                        || (ProjectArtifactRules.directoryNames.contains(name)
+                    if ScanTraversalExclusions.skipsDirectory(
+                        name: name,
+                        level: Int(entry.pointee.fts_level),
+                        names: skipDirs
+                    ) || (ProjectArtifactRules.directoryNames.contains(name)
                             && ScanTraversalExclusions.isProjectArtifact(
                                 path: String(cString: entry.pointee.fts_path), name: name
                             )) {
