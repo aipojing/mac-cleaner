@@ -48,6 +48,24 @@ struct CleanupPartialFailureTests {
         let records = await store.allRecords
         #expect(records.first?.modules.map(\.moduleID) == ["dev-caches", "xcode"])
     }
+
+    @Test("失败行同时给出原因分类和具体错误")
+    func failureRowShowsSpecificError() {
+        let item = FailedItem(
+            path: "/tmp/locked",
+            error: "Operation not permitted",
+            reason: .permissionDenied
+        )
+        let blank = FailedItem(path: "/tmp/blank", error: "   ", reason: .unknown)
+        let presentation = CleanupFailureDetailsPresentation(items: [item, blank])
+
+        #expect(presentation.visibleDetails[0].specificError == "Operation not permitted")
+        #expect(presentation.visibleDetails[1].specificError == nil)
+        #expect(
+            presentation.visibleDetails[0].item.reason.localizedDescription
+                == FailureReason.permissionDenied.localizedDescription
+        )
+    }
 }
 
 private struct PartialFailureCleanModule: CleanerModule {

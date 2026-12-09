@@ -233,6 +233,13 @@ struct CleanupView: View {
                             Text(item.reason.localizedDescription)
                                 .foregroundStyle(.secondary)
                         }
+                        if let specificError = detail.specificError {
+                            Text(specificError)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .textSelection(.enabled)
+                                .padding(.leading, 18)
+                        }
                         if let recoveryPath = detail.finderRevealPath {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {
                                 Text("需要恢复: \(recoveryPath)")

@@ -79,6 +79,11 @@ struct CleanupFailureDetailsPresentation {
     struct Detail {
         let item: FailedItem
         var finderRevealPath: String? { item.recoveryPath }
+        /// 原因分类之外的具体错误。空白时不显示。
+        var specificError: String? {
+            let text = item.error.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.isEmpty ? nil : text
+        }
     }
 
     let visibleDetails: [Detail]
