@@ -33,15 +33,25 @@ extension RunningProcess {
     }
 }
 
+struct ScriptedProcessExitWaiter: ProcessExitWaiting {
+    var didExit: Bool
+
+    func waitUntilExited(pid: Int32, timeout: Duration) async -> Bool {
+        didExit
+    }
+}
+
 extension ActivityMonitorViewModel {
     static func fixture(
         aiService: RecordingAIService,
         terminationService: RecordingTerminationService = RecordingTerminationService(),
+        exitWaiter: any ProcessExitWaiting = ScriptedProcessExitWaiter(didExit: true),
         processes: [RunningProcess] = [.appFixture()]
     ) async -> ActivityMonitorViewModel {
         let viewModel = ActivityMonitorViewModel(
             fetcher: StubProcessListFetcher(processes: processes),
             terminationService: terminationService,
+            exitWaiter: exitWaiter,
             aiService: aiService
         )
         await viewModel.refresh()
@@ -198,6 +208,124 @@ struct ActivityMonitorAIViewModelTests {
         #expect(await termination.signalCount == 1)
         #expect(viewModel.terminationError == nil)
         #expect(viewModel.processes.isEmpty)
+        #expect(!viewModel.offerForceQuit)
+    }
+
+    @Test("终止失败区分无权限、已退出和受保护进程")
+    func terminationFailuresUseDistinctMessages() {
+        #expect(ProcessTerminationOutcome.describe(.permissionDenied) == "无权限")
+        #expect(ProcessTerminationOutcome.describe(.processExited) == "进程已退出")
+        #expect(ProcessTerminationOutcome.describe(.protectedProcess) == "受保护进程")
+        #expect(ProcessTerminationOutcome.error(for: .permissionDenied) == .permissionDenied)
+        #expect(ProcessTerminationOutcome.error(for: .noSuchProcess) == .processExited)
+        #expect(ProcessTerminationOutcome.error(for: .protectedProcess) == .protectedProcess)
+        #expect(ProcessTerminationOutcome.error(for: .sent) == nil)
+    }
+
+    @Test("SIGTERM 后进程仍在时提示可以强制结束")
+    func stillRunningOffersForceQuit() async throws {
+        let viewModel = await ActivityMonitorViewModel.fixture(
+            aiService: RecordingAIService(),
+            exitWaiter: ScriptedProcessExitWaiter(didExit: false)
+        )
+        let process = try #require(viewModel.processes.first)
+        await viewModel.requestTermination(process)
+        #expect(viewModel.terminationError == .stillRunning)
+        #expect(viewModel.offerForceQuit)
+        #expect(viewModel.lastError?.contains("可以强制结束") == true)
+        #expect(viewModel.processes.count == 1)
+    }
+
+    @Test("切换选中进程时清除终止错误")
+    func changingSelectionClearsTerminationError() async throws {
+        let termination = RecordingTerminationService(result: .permissionDenied)
+        let second = RunningProcess.appFixture(pid: 4_243)
+        let viewModel = await ActivityMonitorViewModel.fixture(
+            aiService: RecordingAIService(),
+            terminationService: termination,
+            processes: [.appFixture(), second]
+        )
+        let process = try #require(viewModel.processes.first)
+        await viewModel.requestTermination(process)
+        #expect(viewModel.lastError?.contains("无权限") == true)
+        viewModel.selectedProcess = second
+        #expect(viewModel.lastError == nil)
+        #expect(viewModel.terminationError == nil)
+        #expect(!viewModel.offerForceQuit)
+    }
+
+    @Test("进程获取器把无权限和已退出交给界面，受保护进程不发信号")
+    func fetcherReportsSignalResultsWithoutCollapsingThem() async {
+        let identity = ProcessIdentity(
+            pid: 99,
+            executablePath: "/bin/echo",
+            startTimeTicks: 5
+        )
+        let denied = CountingSignalSender(result: .permissionDenied)
+        let deniedFetcher = ProcessFetcher(
+            shell: UnavailableShellExecutor(),
+            terminationGuard: ProcessTerminationGuard(
+                currentPID: 300,
+                helperBundleIdentifiers: [],
+                resolver: FixedProcessResolver(identity: identity),
+                sender: denied
+            )
+        )
+        let process = RunningProcess.appFixture(pid: 99, path: "/bin/echo", identity: identity)
+        #expect(await deniedFetcher.terminate(process, force: false) == .permissionDenied)
+        #expect(denied.count == 1)
+
+        let gone = CountingSignalSender(result: .noSuchProcess)
+        let goneFetcher = ProcessFetcher(
+            shell: UnavailableShellExecutor(),
+            terminationGuard: ProcessTerminationGuard(
+                currentPID: 300,
+                helperBundleIdentifiers: [],
+                resolver: FixedProcessResolver(identity: identity),
+                sender: gone
+            )
+        )
+        #expect(await goneFetcher.terminate(process, force: false) == .processExited)
+
+        let protected = CountingSignalSender(result: .sent)
+        let protectedFetcher = ProcessFetcher(
+            shell: UnavailableShellExecutor(),
+            terminationGuard: ProcessTerminationGuard(
+                currentPID: 99,
+                helperBundleIdentifiers: [],
+                resolver: FixedProcessResolver(identity: identity),
+                sender: protected
+            )
+        )
+        #expect(await protectedFetcher.terminate(process, force: true) == .protectedProcess)
+        #expect(protected.count == 0)
+    }
+}
+
+private struct FixedProcessResolver: ProcessExecutableResolving {
+    let identity: ProcessIdentity
+
+    func identity(for pid: Int32) async throws -> ProcessIdentity {
+        identity
+    }
+}
+
+private final class CountingSignalSender: ProcessSignalSending, @unchecked Sendable {
+    let result: ProcessSignalResult
+    private(set) var count = 0
+
+    init(result: ProcessSignalResult) {
+        self.result = result
+    }
+
+    func send(_ signal: Int32, to pid: Int32) -> Bool {
+        count += 1
+        return result == .sent
+    }
+
+    func sendReporting(_ signal: Int32, to pid: Int32) -> ProcessSignalResult {
+        count += 1
+        return result
     }
 }
 

@@ -18,12 +18,67 @@ extension AIAssessmentSubjectFactory: ProcessSubjectMaking {}
 
 /// 进程终止的本地拒绝原因。AI 结论无权影响终止裁决。
 enum ProcessTerminationError: Error, Equatable, Sendable {
-    /// 本地 guard 判定进程受保护（PID 复用、自身/helper、非法 PID）。
+    /// 本地 guard 判定进程受保护（自身、helper、非法 PID）。
     case protectedProcess
     /// 无法解析进程身份，不可终止。
     case identityUnavailable
-    /// 信号发送失败（权限等）。
+    /// 扫描后的身份与当前进程不一致。
+    case identityChanged
+    /// `kill` 返回 EPERM。
+    case permissionDenied
+    /// `kill` 返回 ESRCH，进程已经退出。
+    case processExited
+    /// 信号已送出，等待后进程仍在。
+    case stillRunning
+    /// 其他信号发送失败。
     case failed
+}
+
+enum ProcessTerminationOutcome {
+    static func error(for attempt: ProcessTerminationAttempt) -> ProcessTerminationError? {
+        switch attempt {
+        case .sent: return nil
+        case .protectedProcess: return .protectedProcess
+        case .identityUnavailable: return .identityUnavailable
+        case .identityChanged: return .identityChanged
+        case .permissionDenied: return .permissionDenied
+        case .noSuchProcess: return .processExited
+        case .failed: return .failed
+        }
+    }
+
+    static func describe(_ error: ProcessTerminationError) -> String {
+        switch error {
+        case .protectedProcess: return "受保护进程"
+        case .identityUnavailable: return "无法验证进程身份"
+        case .identityChanged: return "进程身份已变化"
+        case .permissionDenied: return "无权限"
+        case .processExited: return "进程已退出"
+        case .stillRunning: return "进程仍在运行，可以强制结束"
+        case .failed: return "终止失败"
+        }
+    }
+}
+
+protocol ProcessExitWaiting: Sendable {
+    func waitUntilExited(pid: Int32, timeout: Duration) async -> Bool
+}
+
+struct PollingProcessExitWaiter: ProcessExitWaiting {
+    var pollInterval: Duration = .milliseconds(200)
+    var isRunning: @Sendable (Int32) -> Bool = { kill($0, 0) == 0 }
+
+    func waitUntilExited(pid: Int32, timeout: Duration) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while clock.now < deadline {
+            if !isRunning(pid) { return true }
+            let remaining = deadline - clock.now
+            if remaining <= .zero { break }
+            try? await Task.sleep(for: min(pollInterval, remaining))
+        }
+        return !isRunning(pid)
+    }
 }
 
 /// 进程终止边界：拒绝时不得发送任何信号。
@@ -33,9 +88,7 @@ protocol ProcessTerminating: Sendable {
 
 extension ProcessFetcher: ProcessListFetching, ProcessTerminating {
     func terminate(_ process: RunningProcess, force: Bool) async -> ProcessTerminationError? {
-        guard process.identity != nil else { return .identityUnavailable }
-        let success = force ? await forceKill(process) : await terminate(process)
-        return success ? nil : .protectedProcess
+        ProcessTerminationOutcome.error(for: await attemptTermination(process, force: force))
     }
 }
 
@@ -75,7 +128,16 @@ final class ActivityMonitorViewModel {
     /// 已展开的分组 id；分组键稳定，自动刷新不会丢失。
     private(set) var expandedGroupIDs: Set<String> = []
     private var searchTask: Task<Void, Never>?
-    var selectedProcess: RunningProcess? = nil
+    var selectedProcess: RunningProcess? = nil {
+        didSet {
+            guard oldValue?.id != selectedProcess?.id else { return }
+            lastError = nil
+            terminationError = nil
+            offerForceQuit = false
+        }
+    }
+    /// SIGTERM 之后进程仍在，界面可以改走强制终止。
+    var offerForceQuit = false
     var showKillConfirm: Bool = false
     var pendingKillProcess: RunningProcess? = nil
     var pendingForceKill: Bool = false
@@ -97,6 +159,7 @@ final class ActivityMonitorViewModel {
 
     private let fetcher: any ProcessListFetching
     private let terminationService: any ProcessTerminating
+    private let exitWaiter: any ProcessExitWaiting
     private let aiService: any AIAnalysisServing
     private let subjectFactory: any ProcessSubjectMaking
     private var refreshTask: Task<Void, Never>?
@@ -112,11 +175,13 @@ final class ActivityMonitorViewModel {
     init(
         fetcher: any ProcessListFetching = ProcessFetcher(),
         terminationService: (any ProcessTerminating)? = nil,
+        exitWaiter: any ProcessExitWaiting = PollingProcessExitWaiter(),
         aiService: any AIAnalysisServing,
         subjectFactory: any ProcessSubjectMaking = AIAssessmentSubjectFactory()
     ) {
         self.fetcher = fetcher
         self.terminationService = terminationService ?? ProcessFetcher()
+        self.exitWaiter = exitWaiter
         self.aiService = aiService
         self.subjectFactory = subjectFactory
     }
@@ -407,17 +472,31 @@ final class ActivityMonitorViewModel {
     /// 拒绝时不发送任何信号，只记录错误。
     func requestTermination(_ process: RunningProcess, force: Bool = false) async {
         let error = await terminationService.terminate(process, force: force)
-        terminationError = error
         if let error {
-            lastError = "无法终止进程 \(process.id)：\(Self.describe(error))"
+            terminationError = error
+            offerForceQuit = false
+            lastError = "无法终止进程 \(process.id)：\(ProcessTerminationOutcome.describe(error))"
             logger.error("failed to kill pid \(process.id)")
-        } else {
-            logger.notice("terminated pid \(process.id) (force=\(force))")
-            processes = processes.filter { $0.id != process.id }
-            await updateFilteredProcesses()
-            if selectedProcess?.id == process.id {
-                selectedProcess = nil
+            return
+        }
+        if !force {
+            let exited = await exitWaiter.waitUntilExited(pid: process.id, timeout: .seconds(3))
+            if !exited {
+                terminationError = .stillRunning
+                offerForceQuit = true
+                lastError = "无法终止进程 \(process.id)：\(ProcessTerminationOutcome.describe(.stillRunning))"
+                logger.notice("pid \(process.id) still running after SIGTERM")
+                return
             }
+        }
+        terminationError = nil
+        offerForceQuit = false
+        lastError = nil
+        logger.notice("terminated pid \(process.id) (force=\(force))")
+        processes = processes.filter { $0.id != process.id }
+        await updateFilteredProcesses()
+        if selectedProcess?.id == process.id {
+            selectedProcess = nil
         }
     }
 
@@ -427,16 +506,6 @@ final class ActivityMonitorViewModel {
         showKillConfirm = false
     }
 
-    private static func describe(_ error: ProcessTerminationError) -> String {
-        switch error {
-        case .protectedProcess:
-            return "本地安全校验未通过"
-        case .identityUnavailable:
-            return "无法验证进程身份"
-        case .failed:
-            return "权限不足或进程身份已变化"
-        }
-    }
 }
 
 /// 在主线程外按（进程号，启动时间）复用指纹，并用当前进程事实重建证据。
