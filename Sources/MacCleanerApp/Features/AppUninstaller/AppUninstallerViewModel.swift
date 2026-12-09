@@ -272,11 +272,13 @@ final class AppUninstallerViewModel {
         beginServiceRefresh(reloadAfterRefresh: true, clearReport: true)
     }
 
-    /// 页面会话结束会立即释放所有 snapshot/UI 状态，并同步废弃 service stores。
+    /// 离开页面只取消界面任务并清掉页面上的快照。服务存储保持有效，
+    /// 再次进入时由 `scanApplications` 按根、应用、厂商签名决定是否复用。
     @discardableResult
     func endSession() -> Task<Void, Never> {
         guard !isUninstalling else { return Task {} }
-        return beginServiceRefresh(reloadAfterRefresh: false, clearReport: true)
+        invalidateSession(clearReport: true)
+        return Task {}
     }
 
     @discardableResult
@@ -551,7 +553,7 @@ final class AppUninstallerViewModel {
             }
             return
         }
-        showDerivedResults(
+        await showDerivedResults(
             from: baseSnapshot,
             afterUninstalling: app,
             report: result,
@@ -559,13 +561,13 @@ final class AppUninstallerViewModel {
         )
     }
 
-    /// 卸载成功后不丢弃缓存：从卸载前的结果派生出新快照先行展示，同时后台重新扫描。
+    /// 卸载成功后先展示派生快照，并强制让服务存储失效，再后台重新扫描。
     private func showDerivedResults(
         from baseSnapshot: ApplicationScanSnapshot?,
         afterUninstalling app: InstalledApp,
         report: UninstallReport,
         submittedResidualPaths: Set<String>
-    ) {
+    ) async {
         let derived = baseSnapshot?.applyingUninstall(
             of: app.catalogKey,
             report: report,
@@ -575,6 +577,11 @@ final class AppUninstallerViewModel {
         cachedSnapshot = retained
         persistToDiskCache(retained)
         invalidateSession(clearReport: false)
+        showCachedApplicationsIfNeeded()
+        phase = .loadingApps
+        let generation = sessionGeneration
+        await service.refreshApplications()
+        guard sessionGeneration == generation else { return }
         loadApps()
         if let retained, let kept = retained.catalog.byKey[app.catalogKey] {
             selectedApp = kept

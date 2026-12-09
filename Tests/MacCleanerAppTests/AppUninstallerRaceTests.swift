@@ -170,8 +170,6 @@ private actor GatedUninstallApplicationScanService: AppUninstalling {
 private actor PageSessionLifecycleApplicationScanService: AppUninstalling {
     private let initialSnapshot: ApplicationScanSnapshot
     private let refreshedSnapshot: ApplicationScanSnapshot
-    private var refreshContinuation: CheckedContinuation<Void, Never>?
-    private var refreshWaiters: [CheckedContinuation<Void, Never>] = []
     private var isRefreshed = false
     private(set) var scanCallCount = 0
     private(set) var refreshCallCount = 0
@@ -183,10 +181,6 @@ private actor PageSessionLifecycleApplicationScanService: AppUninstalling {
 
     func refreshApplications() async {
         refreshCallCount += 1
-        let waiters = refreshWaiters
-        refreshWaiters.removeAll()
-        waiters.forEach { $0.resume() }
-        await withCheckedContinuation { refreshContinuation = $0 }
         isRefreshed = true
     }
 
@@ -215,16 +209,6 @@ private actor PageSessionLifecycleApplicationScanService: AppUninstalling {
             failures: 1,
             bytesMovedToTrash: 0
         )
-    }
-
-    func waitUntilRefreshStarted() async {
-        guard refreshContinuation == nil else { return }
-        await withCheckedContinuation { refreshWaiters.append($0) }
-    }
-
-    func releaseRefresh() {
-        refreshContinuation?.resume()
-        refreshContinuation = nil
     }
 }
 
@@ -531,8 +515,8 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.phase == .ready)
     }
 
-    @Test("离开页面立即释放快照，快速重入等待 service 无效化后重建会话")
-    func endingPageSessionReleasesSnapshotAndReentryWaitsForInvalidation() async {
+    @Test("离开页面立即释放快照，再次进入不使存储失效并复用上次结果")
+    func endingPageSessionReleasesSnapshotWithoutRefreshingStores() async {
         let oldApp = makeApp("com.example.lifecycle-old")
         let freshApp = makeApp("com.example.lifecycle-fresh")
         let service = PageSessionLifecycleApplicationScanService(
@@ -551,18 +535,15 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.selectedApp == nil)
         #expect(viewModel.residuals == nil)
         #expect(viewModel.selectedResidualPaths.isEmpty)
-        await service.waitUntilRefreshStarted()
+        #expect(await service.refreshCallCount == 0)
 
         viewModel.loadApps()
-        #expect(await service.scanCallCount == 1)
-        #expect(viewModel.phase == .loadingApps)
-        await service.releaseRefresh()
         await waitForCompletion(recorder, count: 2)
 
-        #expect(await service.refreshCallCount == 1)
+        #expect(await service.refreshCallCount == 0)
         #expect(await service.scanCallCount == 2)
-        #expect(viewModel.apps.map(\.catalogKey) == [freshApp.catalogKey])
-        #expect(viewModel.applicationSnapshot?.catalog.byKey[freshApp.catalogKey] != nil)
+        #expect(viewModel.apps.map(\.catalogKey) == [oldApp.catalogKey])
+        #expect(viewModel.applicationSnapshot?.catalog.byKey[oldApp.catalogKey] != nil)
         #expect(viewModel.phase == .ready)
     }
 
