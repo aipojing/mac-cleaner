@@ -171,7 +171,8 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
                         evidenceTags: ["duplicate-file", "content-hash"],
                         fileIdentity: metadata.identity,
                         allocatedSize: metadata.allocatedSize,
-                        linkCount: metadata.linkCount
+                        linkCount: metadata.linkCount,
+                        lastActivityDate: Self.date(fromNanoseconds: metadata.modificationTimeNanoseconds)
                     ))
                 }
             }
@@ -270,17 +271,17 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         )
     }
 
-    /// 从 ScanResult 重建 DuplicateGroup 列表
+    /// 从 ScanResult 重建 DuplicateGroup 列表。修改时间只用扫描时带出的
+    /// `lastActivityDate`，不再读取文件系统；缺失时保持 nil。
     public func groups(from result: ScanResult) -> [DuplicateGroup] {
         var grouped: [String: [DuplicateFile]] = [:]
-        let fm = FileManager.default
 
         for item in result.items {
             let hash = item.subcategory ?? ""
-            let attrs = try? fm.attributesOfItem(atPath: item.path)
-            let modDate = attrs?[.modificationDate] as? Date ?? Date()
             let file = DuplicateFile(
-                path: item.path, size: item.size, modifiedDate: modDate,
+                path: item.path,
+                size: item.size,
+                modifiedDate: item.lastActivityDate,
                 fileIdentity: item.fileIdentity
             )
             grouped[hash, default: []].append(file)
@@ -375,6 +376,10 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
             }
             return SizeGrouping(groups: groups, datalessFileCount: datalessFileCount)
         }
+    }
+
+    private static func date(fromNanoseconds nanos: Int64) -> Date {
+        Date(timeIntervalSince1970: TimeInterval(nanos) / 1_000_000_000)
     }
 
     /// 未下载到本机的 iCloud 文件（`SF_DATALESS`）不参与大小分桶，因此也不会被读取。

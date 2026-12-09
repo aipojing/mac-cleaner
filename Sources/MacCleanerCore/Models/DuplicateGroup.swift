@@ -50,7 +50,7 @@ public struct DuplicateGroup: Identifiable, Sendable {
         let keepFile: DuplicateFile?
         switch strategy {
         case .keepNewest:
-            keepFile = files.max(by: { $0.modifiedDate < $1.modifiedDate })
+            keepFile = newestDatedFile()
         case .keepShortestPath:
             keepFile = files.min(by: { $0.path.count < $1.path.count })
         case .keepInDirectory:
@@ -65,7 +65,18 @@ public struct DuplicateGroup: Identifiable, Sendable {
         }
 
         guard let keep = keepFile else { return [] }
+        if strategy == .keepNewest {
+            return files.filter { $0.modifiedDate != nil && $0.id != keep.id }
+        }
         return files.filter { $0.id != keep.id }
+    }
+
+    /// 没有修改时间的文件不参与比较，也不作为保留对象。
+    private func newestDatedFile() -> DuplicateFile? {
+        files.compactMap { file -> (DuplicateFile, Date)? in
+            guard let date = file.modifiedDate else { return nil }
+            return (file, date)
+        }.max { $0.1 < $1.1 }?.0
     }
 
     /// 保留最新修改的文件，返回要删除的列表
@@ -88,14 +99,15 @@ public struct DuplicateFile: Identifiable, Sendable {
     public let id: UUID
     public let path: String
     public let size: Int64
-    public let modifiedDate: Date
+    /// nil 表示扫描时没有带出修改时间。这类文件仍在分组里，但不参与“保留最新”。
+    public let modifiedDate: Date?
     /// 扫描时记录的文件身份；nil 表示无法验证，删除 guard 会拒绝。
     public let fileIdentity: FileIdentity?
 
     public var name: String { (path as NSString).lastPathComponent }
     public var directory: String { (path as NSString).deletingLastPathComponent }
 
-    public init(path: String, size: Int64, modifiedDate: Date, fileIdentity: FileIdentity? = nil) {
+    public init(path: String, size: Int64, modifiedDate: Date?, fileIdentity: FileIdentity? = nil) {
         self.id = UUID()
         self.path = path
         self.size = size

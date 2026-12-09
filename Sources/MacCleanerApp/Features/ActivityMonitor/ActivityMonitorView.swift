@@ -5,6 +5,7 @@ struct ActivityMonitorView: View {
     @Bindable var viewModel: ActivityMonitorViewModel
     var onBack: () -> Void
     var onOpenSettings: () -> Void = {}
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(spacing: 0) {
@@ -12,8 +13,14 @@ struct ActivityMonitorView: View {
             Divider()
             contentArea
         }
-        .onAppear { viewModel.startMonitoring() }
+        .onAppear {
+            viewModel.setWindowVisible(scenePhase == .active)
+            viewModel.startMonitoring()
+        }
         .onDisappear { viewModel.stopMonitoring() }
+        .onChange(of: scenePhase) { _, phase in
+            viewModel.setWindowVisible(phase == .active)
+        }
         .confirmationDialog(
             "终止进程",
             isPresented: $viewModel.showKillConfirm,

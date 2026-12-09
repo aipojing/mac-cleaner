@@ -62,6 +62,7 @@ struct DiskVisualizationView: View {
         .onAppear {
             if viewModel.navigationStack.isEmpty { viewModel.loadRoot() }
         }
+        .onDisappear { viewModel.leave() }
     }
 
     private var topBar: some View {
