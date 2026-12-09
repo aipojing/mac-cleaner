@@ -41,6 +41,47 @@ actor CountingFileHasher: FileHashComputing {
     }
 }
 
+/// 可计数的内存存储。用锁而不是 actor，因为 `load()` 在缓存初始化里同步调用。
+final class CountingHashStore: HashCacheStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var writeCount = 0
+    private var data: Data?
+    private var delay: Duration = .zero
+
+    var writes: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return writeCount
+    }
+
+    func setDelay(_ delay: Duration) {
+        lock.lock()
+        self.delay = delay
+        lock.unlock()
+    }
+
+    func load() -> Data? {
+        lock.lock()
+        defer { lock.unlock() }
+        return data
+    }
+
+    func write(_ data: Data) async {
+        let wait: Duration = {
+            lock.lock()
+            defer { lock.unlock() }
+            writeCount += 1
+            return delay
+        }()
+        if wait > .zero {
+            try? await Task.sleep(for: wait)
+        }
+        lock.lock()
+        self.data = data
+        lock.unlock()
+    }
+}
+
 private func temporaryCacheURL() -> URL {
     URL(fileURLWithPath: NSTemporaryDirectory() + "hash-cache-\(UUID().uuidString).json")
 }
@@ -85,21 +126,45 @@ struct FileHashCacheTests {
         #expect(await hasher.fullHashCalls == 1)
     }
 
-    @Test("累计达到批量间隔的新条目自动落盘")
-    func batchesPersistsAfterInterval() async throws {
-        let url = temporaryCacheURL()
-        defer { try? FileManager.default.removeItem(at: url) }
-
+    @Test("连续 1000 次未命中最多落盘两次，flush 后新实例能读到")
+    func thousandMissesPersistAtMostTwice() async throws {
+        let storage = CountingHashStore()
         let hasher = CountingFileHasher(fullHash: "full")
-        let first = FileHashCache(fileURL: url, hasher: hasher, persistInterval: 3)
-        for i in 0..<3 {
+        let first = FileHashCache(hasher: hasher, storage: storage)
+        for index in 0..<1_000 {
             _ = try await first.fullHash(
-                for: .fixture(device: 1, inode: UInt64(100 + i), logicalSize: 64, mtime: 1)
+                for: .fixture(device: 1, inode: UInt64(index + 1), logicalSize: 64, mtime: 1)
             )
         }
+        #expect(storage.writes <= 2)
 
-        let second = FileHashCache(fileURL: url, hasher: hasher)
-        #expect(await second.count == 3)
+        await first.flush()
+        let second = FileHashCache(hasher: hasher, storage: storage)
+        #expect(await second.count == 1_000)
+        let hash = try await second.fullHash(for: .fixture(device: 1, inode: 1, logicalSize: 64, mtime: 1))
+        #expect(hash == "full")
+        #expect(await hasher.fullHashCalls == 1_000)
+    }
+
+    @Test("落盘进行中，另一次哈希查询不必等到写完")
+    func queryIsNotBlockedByPersist() async throws {
+        let storage = CountingHashStore()
+        storage.setDelay(.milliseconds(400))
+        let hasher = CountingFileHasher(fullHash: "full")
+        let cache = FileHashCache(hasher: hasher, storage: storage)
+        let metadata = FileMetadata.fixture(device: 3, inode: 4, logicalSize: 64, mtime: 9)
+        _ = try await cache.fullHash(for: metadata)
+
+        async let flushed: Void = cache.flush()
+        let started = ContinuousClock()
+        let waitStart = started.now
+        while storage.writes == 0 && started.now - waitStart < .seconds(2) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let queryStart = started.now
+        _ = try await cache.fullHash(for: metadata)
+        #expect(started.now - queryStart < .milliseconds(200))
+        await flushed
     }
 
     @Test("符号链接和目录不进入缓存")

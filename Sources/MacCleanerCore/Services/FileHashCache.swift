@@ -8,10 +8,28 @@ import Foundation
 /// 稳定身份的对象不进入缓存（每次直接计算）。最多 50,000 条，LRU 淘汰；
 /// 原子写入避免中途崩溃留下半个文件。
 ///
-/// 落盘策略：不再每次 miss 后全量写入（O(n²) IO）——每累计
-/// `persistInterval` 个新条目批量落盘一次，或由调用方在扫描阶段结束等
-/// 显式 flush 点调用 `flush()`。LRU 用双向链表维护，命中路径的 touch
-/// 与淘汰都是 O(1)。
+/// 落盘策略：不按条数写盘。调用方在扫描结束时 `flush()`，另外距上次
+/// 落盘超过 10 秒且有未保存条目时再写一次。编码和写盘在 actor 外执行，
+/// 进行中的写入不挡住其他哈希查询。LRU 用双向链表维护，命中与淘汰是 O(1)。
+protocol HashCacheStoring: Sendable {
+    func load() -> Data?
+    func write(_ data: Data) async
+}
+
+struct FileHashCacheFileStore: HashCacheStoring {
+    let url: URL
+
+    func load() -> Data? {
+        try? Data(contentsOf: url)
+    }
+
+    func write(_ data: Data) async {
+        let directory = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try? data.write(to: url, options: .atomic)
+    }
+}
+
 public actor FileHashCache {
     public struct Entry: Codable, Sendable {
         public let sha256: String
@@ -23,7 +41,7 @@ public actor FileHashCache {
         }
     }
 
-    private struct Store: Codable {
+    private struct Store: Codable, Sendable {
         var entries: [String: Entry]
         /// 访问顺序，最旧的在前面（LRU 淘汰从头删除）。
         var accessOrder: [String]
@@ -31,16 +49,17 @@ public actor FileHashCache {
 
     public static let schemaVersion = 1
     public static let defaultCapacity = 50_000
-    /// 默认每 64 个新条目批量落盘一次。
-    public static let defaultPersistInterval = 64
+    /// 有未保存条目时，距上次落盘超过这个间隔就再写一次。
+    public static let persistIdleInterval: TimeInterval = 10
 
-    private let fileURL: URL
+    private let storage: any HashCacheStoring
     private let hasher: any FileHashComputing
     private let capacity: Int
-    private let persistInterval: Int
     private var entries: [String: Entry]
-    /// 自上次落盘以来的新条目数。
+    /// 自上次成功取出快照以来的新条目数。
     private var unsavedInserts = 0
+    private var lastPersist = Date()
+    private var writeChain: Task<Void, Never>?
 
     // LRU 双向链表：head 最旧、tail 最新；nodes 提供 O(1) 定位。
     private final class Node {
@@ -53,17 +72,28 @@ public actor FileHashCache {
     private var head: Node?
     private var tail: Node?
 
-    public init(
+    public convenience init(
         fileURL: URL = FileHashCache.defaultFileURL(),
         hasher: any FileHashComputing = FileHasher(),
-        capacity: Int = FileHashCache.defaultCapacity,
-        persistInterval: Int = FileHashCache.defaultPersistInterval
+        capacity: Int = FileHashCache.defaultCapacity
     ) {
-        self.fileURL = fileURL
+        self.init(
+            hasher: hasher,
+            capacity: capacity,
+            storage: FileHashCacheFileStore(url: fileURL)
+        )
+    }
+
+    /// 测试注入存储。公开签名不暴露内部存储类型。
+    init(
+        hasher: any FileHashComputing = FileHasher(),
+        capacity: Int = FileHashCache.defaultCapacity,
+        storage: any HashCacheStoring
+    ) {
+        self.storage = storage
         self.hasher = hasher
         self.capacity = max(1, capacity)
-        self.persistInterval = max(1, persistInterval)
-        let store = Self.load(from: fileURL)
+        let store = Self.load(self.storage.load())
         self.entries = store.entries
         // init 是非隔离上下文，不能直接调用隔离的 appendToTail，内联建链
         for key in store.accessOrder {
@@ -106,17 +136,16 @@ public actor FileHashCache {
         touch(key)
         evictIfNeeded()
         unsavedInserts += 1
-        if unsavedInserts >= persistInterval {
-            flush()
+        if Date().timeIntervalSince(lastPersist) >= Self.persistIdleInterval {
+            enqueuePersist()
         }
         return hash
     }
 
     /// 显式落盘点：扫描阶段结束等时机调用，把累计的新条目写盘。
-    public func flush() {
-        guard unsavedInserts > 0 else { return }
-        unsavedInserts = 0
-        persist()
+    public func flush() async {
+        enqueuePersist()
+        await writeChain?.value
     }
 
     /// 当前缓存条数（测试与诊断用）。
@@ -172,16 +201,23 @@ public actor FileHashCache {
         return order
     }
 
-    private func persist() {
-        let store = Store(entries: entries, accessOrder: accessOrder())
-        guard let data = try? JSONEncoder().encode(store) else { return }
-        let dir = fileURL.deletingLastPathComponent()
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        try? data.write(to: fileURL, options: .atomic)
+    /// 取出当前快照并交给 actor 外的任务编码、写盘。写入串行，避免旧快照覆盖新快照。
+    private func enqueuePersist() {
+        guard unsavedInserts > 0 else { return }
+        let snapshot = Store(entries: entries, accessOrder: accessOrder())
+        unsavedInserts = 0
+        lastPersist = Date()
+        let previous = writeChain
+        let storage = self.storage
+        writeChain = Task.detached {
+            await previous?.value
+            guard let data = try? JSONEncoder().encode(snapshot) else { return }
+            await storage.write(data)
+        }
     }
 
-    private static func load(from url: URL) -> Store {
-        guard let data = try? Data(contentsOf: url),
+    private static func load(_ data: Data?) -> Store {
+        guard let data,
               let store = try? JSONDecoder().decode(Store.self, from: data)
         else {
             return Store(entries: [:], accessOrder: [])
