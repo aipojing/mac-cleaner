@@ -52,6 +52,16 @@ extension ActivityMonitorViewModel {
 @MainActor
 @Suite("Activity monitor AI view model")
 struct ActivityMonitorAIViewModelTests {
+    private func waitUntil(
+        _ condition: @MainActor () -> Bool,
+        attempts: Int = 100
+    ) async {
+        for _ in 0..<attempts {
+            if condition() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
     @Test("进程建议标签直接回答能否结束")
     func recommendationLabelsDescribeTerminationImpact() {
         #expect(AIAssessmentCard.recommendationLabel(.delete, context: .process) == "可以结束")
@@ -62,13 +72,33 @@ struct ActivityMonitorAIViewModelTests {
         #expect(AIAssessmentCard.recommendationLabel(.keep) == "AI 建议保留")
     }
 
-    @Test("三秒刷新只加载新 fingerprint 的缓存")
-    func refreshNeverAnalyzesAutomatically() async {
+    @Test("未分析状态每轮重读本地缓存，不联网")
+    func refreshRechecksUnresolvedStateWithoutAnalyzing() async {
         let ai = RecordingAIService()
         let viewModel = await ActivityMonitorViewModel.fixture(aiService: ai)
         await viewModel.refresh()
         #expect(await ai.analysisCallCount == 0)
-        #expect(await ai.stateLookupCount == 1)
+        #expect(await ai.stateLookupCount == 2)
+    }
+
+    @Test("重新开始监控后未配置会改读为未分析，且不调用 analyze")
+    func restartMonitoringRereadsUnresolvedState() async throws {
+        let process = RunningProcess.appFixture()
+        let subject = try AIAssessmentSubjectFactory().processSubject(for: process)
+        let ai = RecordingAIService(states: [subject.subjectID: .notConfigured])
+        let viewModel = ActivityMonitorViewModel(
+            fetcher: StubProcessListFetcher(processes: [process]),
+            aiService: ai
+        )
+
+        viewModel.startMonitoring()
+        await waitUntil { viewModel.assessmentState(for: process) == .notConfigured }
+        await ai.setState(.notAnalyzed, for: subject.subjectID)
+        viewModel.startMonitoring()
+        await waitUntil { viewModel.assessmentState(for: process) == .notAnalyzed }
+
+        #expect(await ai.analysisCallCount == 0)
+        viewModel.stopMonitoring()
     }
 
     @Test("AI 建议关闭不能绕过本地 guard")

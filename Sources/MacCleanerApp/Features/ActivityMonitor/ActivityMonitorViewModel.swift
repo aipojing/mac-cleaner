@@ -77,8 +77,8 @@ final class ActivityMonitorViewModel {
 
     // MARK: - AI 状态（按 fingerprint 索引，独立于进程列表刷新）
 
-    /// 按进程 fingerprint 索引的 AI 判断状态。刷新只读取
-    /// 首次出现的 fingerprint 的本地缓存，绝不自动联网。
+    /// 按进程 fingerprint 索引的 AI 判断状态。开始监控时清空并重读。
+    /// 未配置和未分析每轮重读本地缓存，绝不自动联网。
     private(set) var assessmentStates: [String: AIAssessmentState] = [:]
     /// pid → fingerprint 映射，供 UI 按进程查状态。
     private var fingerprints: [Int32: String] = [:]
@@ -202,6 +202,7 @@ final class ActivityMonitorViewModel {
 
     func startMonitoring() {
         refreshTask?.cancel()
+        clearAIMemory()
         phase = .loading
 
         refreshTask = Task {
@@ -217,7 +218,7 @@ final class ActivityMonitorViewModel {
                 return
             }
 
-            // 每 3 秒自动刷新；只读新 fingerprint 的本地缓存，不联网
+            // 每 3 秒自动刷新。未配置和未分析的指纹每轮重读本地缓存，不联网。
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
                 guard !Task.isCancelled else { break }
@@ -253,23 +254,23 @@ final class ActivityMonitorViewModel {
         }
     }
 
-    /// 刷新后对首次出现的 fingerprint 只调用 `state(for:)` 读缓存；
-    /// 同一 fingerprint 不重复读取；已退出进程的内存 UI 状态被移除。
+    /// 未配置、未分析或还没读过的 fingerprint 重读本地缓存。
+    /// 已有结论不重复读取。已退出进程的内存状态被移除。
     private func updateAIStates() async {
         var newFingerprints: [Int32: String] = [:]
         var newSubjects: [Int32: AIAssessmentSubject] = [:]
-        var unseen: [AIAssessmentSubject] = []
+        var pending: [AIAssessmentSubject] = []
 
         for process in processes {
             guard let subject = try? subjectFactory.processSubject(for: process) else { continue }
             newFingerprints[process.id] = subject.fingerprint
             newSubjects[process.id] = subject
-            if assessmentStates[subject.fingerprint] == nil {
-                unseen.append(subject)
+            if shouldReread(assessmentStates[subject.fingerprint]) {
+                pending.append(subject)
             }
         }
 
-        for subject in unseen {
+        for subject in pending {
             if let state = try? await aiService.state(for: subject) {
                 assessmentStates[subject.fingerprint] = state
             }
@@ -283,6 +284,21 @@ final class ActivityMonitorViewModel {
 
         // 进程或 AI 缓存状态变化后重算可见列表（纯本地）
         updateFilteredProcesses()
+    }
+
+    private func clearAIMemory() {
+        assessmentStates = [:]
+        fingerprints = [:]
+        subjects = [:]
+    }
+
+    private func shouldReread(_ state: AIAssessmentState?) -> Bool {
+        switch state {
+        case nil, .notConfigured, .notAnalyzed:
+            return true
+        default:
+            return false
+        }
     }
 
     /// 用户点击单项“AI 分析此进程”。

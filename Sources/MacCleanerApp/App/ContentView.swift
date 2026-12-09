@@ -113,7 +113,8 @@ struct ContentView: View {
             case .activityMonitor:
                 ActivityMonitorView(
                     viewModel: activityMonitorVM,
-                    onBack: returnFromTool
+                    onBack: returnFromTool,
+                    onOpenSettings: { screen = .aiSettings }
                 )
 
             case .aiSettings:

@@ -4,6 +4,7 @@ import MacCleanerCore
 struct ActivityMonitorView: View {
     @Bindable var viewModel: ActivityMonitorViewModel
     var onBack: () -> Void
+    var onOpenSettings: () -> Void = {}
 
     var body: some View {
         VStack(spacing: 0) {
@@ -301,9 +302,15 @@ struct ActivityMonitorView: View {
         VStack(alignment: .leading, spacing: 8) {
             switch state {
             case .notConfigured:
-                Label("未配置 API Key，请在设置中配置", systemImage: "key")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Label("未配置 API Key，请在设置中配置", systemImage: "key")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("去设置") { onOpenSettings() }
+                        .font(.callout)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.blue)
+                }
             case .loading:
                 HStack(spacing: 8) {
                     ProgressView()
