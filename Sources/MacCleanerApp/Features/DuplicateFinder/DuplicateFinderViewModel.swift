@@ -17,15 +17,24 @@ final class DuplicateFinderViewModel {
     /// groupID → 用户显式选择要保留的 fileID。扫描后为空：
     /// 组内默认不选中，没有任何删除计划，直到用户点选保留文件或应用策略。
     var keptFiles: [String: UUID] = [:]
-    var selectedStrategy: DuplicateRetentionStrategy = .keepNewest
+    /// nil 表示还没有应用策略，界面不高亮任何一项。
+    var selectedStrategy: DuplicateRetentionStrategy?
     var preferredDirectory: String = ""
+    var scanDirectory: String
+    var minimumFileSize: Int64
+    /// 当前扫描阶段。取消或结束后保留最后一次上报。
+    var scanStage = ""
     /// 选择“指定目录”时目录仍为空。界面据此弹出目录选择。
     var wantsDirectoryPicker = false
     /// 最近一次清理的失败摘要（成功或尚未清理时为 nil）
     var lastCleanError: String?
+    /// 最近一次清理实际处理的字节（废纸篓按预计大小，永久删除按实测）。
+    var lastCleanupBytes: Int64?
 
-    private let module: DuplicateFilesModule
+    private var module: DuplicateFilesModule
     private let exclusions: (any ExclusionManaging)?
+    private var activeScan: Task<ScanResult, Error>?
+    private let stageLabel = DuplicateScanStageLabel()
 
     init(
         module: DuplicateFilesModule = DuplicateFilesModule(),
@@ -33,6 +42,8 @@ final class DuplicateFinderViewModel {
     ) {
         self.module = module
         self.exclusions = exclusions
+        self.scanDirectory = module.scanRoot
+        self.minimumFileSize = module.minSize
     }
 
     var totalWastedSpace: Int64 {
@@ -62,33 +73,68 @@ final class DuplicateFinderViewModel {
     }
 
     func startScan() {
-        phase = .scanning
-        groups = []
-        keptFiles = [:]
-        lastCleanError = nil
-
+        beginScan()
         Task { await performScan() }
+    }
+
+    func cancelScan() {
+        activeScan?.cancel()
+    }
+
+    func clearSelection() {
+        keptFiles = [:]
+        selectedStrategy = nil
     }
 
     /// 测试入口：同步等待扫描完成
     func performScanForTesting() async {
-        phase = .scanning
-        groups = []
-        keptFiles = [:]
-        lastCleanError = nil
+        beginScan()
         await performScan()
     }
 
+    private func beginScan() {
+        phase = .scanning
+        groups = []
+        keptFiles = [:]
+        selectedStrategy = nil
+        lastCleanError = nil
+        lastCleanupBytes = nil
+        scanStage = DuplicateFilesModule.groupingStage
+        if module.scanRoot != scanDirectory || module.minSize != minimumFileSize {
+            module = DuplicateFilesModule(scanRoot: scanDirectory, minSize: minimumFileSize)
+        }
+    }
+
     private func performScan() async {
+        var scanning = module
+        let stages = stageLabel
+        scanning.stageReporter = { stages.set($0) }
+        module = scanning
+        let task = Task.detached(priority: .userInitiated) {
+            try await scanning.scan(context: ScanContext())
+        }
+        activeScan = task
+        let poll = Task { await pollStages() }
         do {
-            let result = try await Task.detached(priority: .userInitiated) {
-                try await self.module.scan(context: ScanContext())
-            }.value
+            let result = try await task.value
+            poll.cancel()
+            scanStage = stages.current()
             groups = module.groups(from: result)
-            // 不做任何默认保留选择：删除集合保持为空，等用户显式操作。
             phase = .done
+        } catch is CancellationError {
+            poll.cancel()
+            scanStage = stages.current()
+            phase = groups.isEmpty ? .idle : .done
         } catch {
+            poll.cancel()
             phase = .failed(error.localizedDescription)
+        }
+    }
+
+    private func pollStages() async {
+        while !Task.isCancelled {
+            scanStage = stageLabel.current()
+            try? await Task.sleep(for: .milliseconds(120))
         }
     }
 
@@ -166,9 +212,31 @@ final class DuplicateFinderViewModel {
                 }.joined(separator: "；")
                 lastCleanError = "\(report.failureCount) 项清理失败：\(reasons)"
             }
+            let handled = report.actualFreed + report.trashedSize
+            if report.successCount > 0 {
+                lastCleanupBytes = handled
+            }
             phase = .done
         } catch {
-            phase = .failed(error.localizedDescription)
+            lastCleanError = error.localizedDescription
+            phase = .done
         }
+    }
+}
+
+private final class DuplicateScanStageLabel: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = ""
+
+    func set(_ value: String) {
+        lock.lock()
+        self.value = value
+        lock.unlock()
+    }
+
+    func current() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
     }
 }

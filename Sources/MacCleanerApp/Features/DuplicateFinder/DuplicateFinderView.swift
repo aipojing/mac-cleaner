@@ -8,6 +8,7 @@ struct DuplicateFinderView: View {
     @State private var selectedGroupID: String?
     @State private var showConfirm = false
     @State private var showDirectoryPicker = false
+    @State private var showScanDirectoryPicker = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -43,10 +44,18 @@ struct DuplicateFinderView: View {
 
             if case .done = viewModel.phase, !viewModel.groups.isEmpty {
                 strategyPicker
+                Button("清除选择") { viewModel.clearSelection() }
+                    .disabled(viewModel.keptFiles.isEmpty && viewModel.selectedStrategy == nil)
 
                 Text("可回收 \(SizeFormatter.format(bytes: viewModel.deletableSize))")
                     .font(.callout)
                     .foregroundStyle(.secondary)
+
+                if let bytes = viewModel.lastCleanupBytes {
+                    Text("已处理 \(SizeFormatter.format(bytes: bytes))")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                }
 
                 Button("清理选中重复项") {
                     showConfirm = true
@@ -72,14 +81,20 @@ struct DuplicateFinderView: View {
         switch viewModel.phase {
         case .idle:
             idleView
-        case .scanning, .cleaning:
-            VStack {
+        case .scanning:
+            VStack(spacing: 12) {
                 Spacer()
-                ProgressView({ if case .scanning = viewModel.phase { return "正在扫描重复文件..." } else { return "正在清理..." } }())
-                Text("按文件大小 → 部分哈希 → 完整哈希三阶段筛选")
+                ProgressView(viewModel.scanStage.isEmpty ? "正在扫描重复文件..." : viewModel.scanStage)
+                Text("按文件大小 → 部分哈希 → 完整哈希")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .padding(.top, 8)
+                Button("取消") { viewModel.cancelScan() }
+                Spacer()
+            }
+        case .cleaning:
+            VStack {
+                Spacer()
+                ProgressView("正在清理...")
                 Spacer()
             }
         case .done:
@@ -113,17 +128,33 @@ struct DuplicateFinderView: View {
             Image(systemName: "doc.on.doc")
                 .font(.system(size: 56))
                 .foregroundStyle(.secondary)
-            Text("查找主目录下的重复文件")
+            Text("查找重复文件")
                 .font(.title3)
-            Text("通过文件内容哈希精确识别完全相同的文件")
-                .font(.subheadline)
+            Text(viewModel.scanDirectory)
+                .font(.caption)
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            HStack {
+                Button("选择目录") { showScanDirectoryPicker = true }
+                Stepper(
+                    "最小 \(SizeFormatter.format(bytes: viewModel.minimumFileSize))",
+                    value: $viewModel.minimumFileSize,
+                    in: 1...1_073_741_824,
+                    step: 1024
+                )
+            }
             Button("开始扫描") {
                 viewModel.startScan()
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
             Spacer()
+        }
+        .fileImporter(isPresented: $showScanDirectoryPicker, allowedContentTypes: [.folder]) { result in
+            if case let .success(url) = result {
+                viewModel.scanDirectory = url.path
+            }
         }
     }
 
@@ -264,11 +295,13 @@ struct DuplicateFinderView: View {
 
             Picker("", selection: Binding(
                 get: { viewModel.selectedStrategy },
-                set: { viewModel.applyStrategy($0) }
+                set: { strategy in
+                    if let strategy { viewModel.applyStrategy(strategy) }
+                }
             )) {
-                Text("最新文件").tag(DuplicateRetentionStrategy.keepNewest)
-                Text("最短路径").tag(DuplicateRetentionStrategy.keepShortestPath)
-                Text("指定目录").tag(DuplicateRetentionStrategy.keepInDirectory)
+                Text("最新文件").tag(Optional(DuplicateRetentionStrategy.keepNewest))
+                Text("最短路径").tag(Optional(DuplicateRetentionStrategy.keepShortestPath))
+                Text("指定目录").tag(Optional(DuplicateRetentionStrategy.keepInDirectory))
             }
             .pickerStyle(.segmented)
             .frame(width: 240)

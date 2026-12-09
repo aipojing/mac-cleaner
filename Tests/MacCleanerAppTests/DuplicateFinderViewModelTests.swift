@@ -105,4 +105,82 @@ struct DuplicateFinderViewModelTests {
         #expect(viewModel.keptFiles[unmatched.id] == nil)
         #expect(Set(viewModel.itemsToDelete.map(\.path)) == [sibling.path])
     }
+
+    @Test("默认不高亮保留策略，清除选择会丢掉已选项")
+    func strategyStartsUnsetAndCanBeCleared() {
+        let viewModel = DuplicateFinderViewModel()
+        #expect(viewModel.selectedStrategy == nil)
+        let file = DuplicateFile(path: "/tmp/a", size: 10, modifiedDate: Date(timeIntervalSince1970: 1))
+        let other = DuplicateFile(path: "/tmp/b", size: 10, modifiedDate: Date(timeIntervalSince1970: 2))
+        let group = DuplicateGroup(id: "g", fileSize: 10, files: [file, other])
+        viewModel.groups = [group]
+        viewModel.applyStrategy(.keepNewest)
+        #expect(viewModel.selectedStrategy == .keepNewest)
+        #expect(!viewModel.keptFiles.isEmpty)
+        viewModel.clearSelection()
+        #expect(viewModel.selectedStrategy == nil)
+        #expect(viewModel.keptFiles.isEmpty)
+        #expect(viewModel.itemsToDelete.isEmpty)
+    }
+
+    @Test("提高最小大小后扫描不到夹具里的小文件")
+    func minimumSizeFiltersTheScan() async throws {
+        let (root, module) = try makeFixture()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let viewModel = DuplicateFinderViewModel(module: module)
+        viewModel.minimumFileSize = 10_000_000
+        await viewModel.performScanForTesting()
+        #expect(viewModel.groups.isEmpty)
+        #expect(viewModel.scanStage == DuplicateFilesModule.confirmingStage)
+    }
+
+    @Test("清理抛错时留在结果页，不显示成扫描失败")
+    func cleanupErrorStaysOnResults() async throws {
+        let viewModel = DuplicateFinderViewModel(exclusions: BlockingDuplicateExclusions())
+        let file = DuplicateFile(path: "/tmp/a", size: 10, modifiedDate: Date(timeIntervalSince1970: 1))
+        let other = DuplicateFile(path: "/tmp/b", size: 10, modifiedDate: Date(timeIntervalSince1970: 2))
+        viewModel.groups = [
+            DuplicateGroup(id: "g", fileSize: 10, files: [file, other])
+        ]
+        viewModel.keptFiles["g"] = file.id
+        await viewModel.cleanForTesting()
+        if case .failed = viewModel.phase {
+            Issue.record("清理失败不应进入扫描失败状态")
+        }
+        guard case .done = viewModel.phase else { return }
+        #expect(viewModel.lastCleanError == "规则文件损坏")
+    }
+
+    @Test("清理成功后记录处理的字节")
+    func cleanupReportsHandledBytes() async throws {
+        let root = NSTemporaryDirectory().appending("dup-bytes-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let content = Data(repeating: 0xAB, count: 2048)
+        try content.write(to: URL(fileURLWithPath: (root as NSString).appendingPathComponent("a.bin")))
+        try content.write(to: URL(fileURLWithPath: (root as NSString).appendingPathComponent("b.bin")))
+        let module = DuplicateFilesModule(
+            scanRoot: root,
+            minSize: 1,
+            deleter: Deleter(policyCatalog: DiskVisualizationDeletionPolicy(scanRoot: root, home: "/Users/nobody"))
+        )
+        let viewModel = DuplicateFinderViewModel(module: module)
+        await viewModel.performScanForTesting()
+        let group = try #require(viewModel.groups.first)
+        viewModel.keptFiles[group.id] = group.files[0].id
+        await viewModel.cleanForTesting()
+        #expect((viewModel.lastCleanupBytes ?? 0) > 0)
+        guard case .done = viewModel.phase else {
+            Issue.record("清理结束后应回到结果")
+            return
+        }
+    }
+}
+
+private struct BlockingDuplicateExclusions: ExclusionManaging {
+    func applyExclusions(to items: [CleanableItem], module: ModuleIdentifier) async -> [CleanableItem] {
+        items
+    }
+
+    func cleanupBlockedMessage() async -> String? { "规则文件损坏" }
 }

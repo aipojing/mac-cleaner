@@ -45,8 +45,10 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
     /// 不超过这个大小时，抽样已经读完整个文件，结果就是全量哈希。
     static let sampleChunkSize: Int64 = 65_536
 
-    private let scanRoot: String
-    private let minSize: Int64
+    public let scanRoot: String
+    public let minSize: Int64
+    /// 扫描各阶段的展示名。界面用来显示进度。
+    public var stageReporter: (@Sendable (String) -> Void)?
     private let hasher: any DuplicateContentHashing
     private let skipDirectories: Set<String>
     private let identityProvider: any FileIdentityProviding
@@ -110,7 +112,12 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         self.deleter = deleter
         self.traversalExecutor = traversalExecutor
         self.fileSnapshots = fileSnapshots
+        self.stageReporter = nil
     }
+
+    public static let groupingStage = "按文件大小筛选"
+    public static let samplingStage = "计算部分哈希"
+    public static let confirmingStage = "计算完整哈希"
 
     var usesSharedTraversalExecutor: Bool {
         traversalExecutor === FileTraversalExecutor.shared
@@ -134,6 +141,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
 
     public func scan(context: ScanContext) async throws -> ScanResult {
         let start = Date()
+        stageReporter?(Self.groupingStage)
 
         // Phase 1: fts 枚举，按逻辑大小分桶（内容相同必然大小相同）。
         // 占用一个文件任务许可，枚举与元数据来自同一次 lstat。
@@ -147,9 +155,11 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         let buckets = Self.physicalObjectBuckets(from: grouping.groups)
 
         // Phase 3: 首/中/尾三段抽样（最多各 64 KiB），hash 并发受限
+        stageReporter?(Self.samplingStage)
         let sampledGroups = try await refineBySampledHash(buckets: buckets, context: context)
 
         // Phase 4: 只对 sampled hash 相同的桶计算 full hash（持久化缓存）
+        stageReporter?(Self.confirmingStage)
         let confirmedGroups = try await confirmByFullHash(sampledGroups: sampledGroups, context: context)
 
         // 取消时 hash 阶段传播 CancellationError；此处兜底
