@@ -8,8 +8,12 @@ protocol AIAnalysisServing: Sendable {
     func state(for subject: AIAssessmentSubject) async throws -> AIAssessmentState
     func states(for subjects: [AIAssessmentSubject]) async -> [String: AIAssessmentState]
     @discardableResult
-    func analyze(_ subjects: [AIAssessmentSubject], forceRefresh: Bool) async -> [String: AIAssessmentState]
-    func cancelCurrentAnalysis() async
+    func analyze(
+        _ subjects: [AIAssessmentSubject],
+        forceRefresh: Bool,
+        caller: String
+    ) async -> [String: AIAssessmentState]
+    func cancelCurrentAnalysis(caller: String) async
 }
 
 extension AIAnalysisCoordinator: AIAnalysisServing {}

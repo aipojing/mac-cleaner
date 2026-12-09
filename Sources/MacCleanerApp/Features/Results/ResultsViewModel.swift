@@ -329,7 +329,11 @@ final class ResultsViewModel {
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         await synchronizeSearchDocument(for: item, analysisGeneration: generationAtStart)
         guard generationAtStart == analysisGeneration else { return }
-        let states = await aiService.analyze([subject], forceRefresh: false)
+        let states = await aiService.analyze(
+            [subject],
+            forceRefresh: false,
+            caller: AIAnalysisCaller.results
+        )
         guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
@@ -347,7 +351,11 @@ final class ResultsViewModel {
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         await synchronizeSearchDocument(for: item, analysisGeneration: generationAtStart)
         guard generationAtStart == analysisGeneration else { return }
-        let states = await aiService.analyze([subject], forceRefresh: true)
+        let states = await aiService.analyze(
+            [subject],
+            forceRefresh: true,
+            caller: AIAnalysisCaller.results
+        )
         guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
@@ -384,7 +392,11 @@ final class ResultsViewModel {
         )
         guard generationAtStart == analysisGeneration else { return }
 
-        let states = await aiService.analyze(pairs.map(\.subject), forceRefresh: false)
+        let states = await aiService.analyze(
+            pairs.map(\.subject),
+            forceRefresh: false,
+            caller: AIAnalysisCaller.results
+        )
         guard generationAtStart == analysisGeneration else { return }
         for (item, subject) in pairs {
             if let state = states[subject.subjectID] {
@@ -412,7 +424,7 @@ final class ResultsViewModel {
                 assessmentStates[id] = previous.map { .cached($0) } ?? .notAnalyzed
             }
         }
-        await aiService.cancelCurrentAnalysis()
+        await aiService.cancelCurrentAnalysis(caller: AIAnalysisCaller.results)
         await synchronizeSearchDocuments(
             for: allItemsStorage.filter { loadingIDs.contains($0.id) }
         )

@@ -158,6 +158,34 @@ struct ActivityMonitorAIViewModelTests {
         #expect(viewModel.assessmentState(for: process)?.assessment == cached)
     }
 
+    @Test("取消后再次分析，第一次返回不改变界面")
+    func staleAnalysisDoesNotOverwriteRestartedState() async throws {
+        let process = RunningProcess.appFixture()
+        let service = GatedAnalysisService()
+        let viewModel = ActivityMonitorViewModel(
+            fetcher: StubProcessListFetcher(processes: [process]),
+            aiService: service
+        )
+        await viewModel.refresh()
+
+        let first = Task { await viewModel.analyze(process) }
+        await service.waitForPending(1)
+        await viewModel.cancelAIAnalysis()
+        #expect(viewModel.assessmentState(for: process) == .notAnalyzed)
+
+        let second = Task { await viewModel.analyze(process) }
+        await service.waitForPending(2)
+        let stale = try AIAssessment.fixture(summary: "第一次的结果")
+        await service.releaseNext(state: .fresh(stale))
+        await first.value
+        #expect(viewModel.assessmentState(for: process) == .loading(previous: nil))
+
+        let current = try AIAssessment.fixture(summary: "第二次的结果")
+        await service.releaseNext(state: .fresh(current))
+        await second.value
+        #expect(viewModel.assessmentState(for: process)?.assessment?.summary == "第二次的结果")
+    }
+
     @Test("终止成功清除错误并移除进程")
     func successfulTerminationRemovesProcess() async throws {
         let termination = RecordingTerminationService()
@@ -170,5 +198,53 @@ struct ActivityMonitorAIViewModelTests {
         #expect(await termination.signalCount == 1)
         #expect(viewModel.terminationError == nil)
         #expect(viewModel.processes.isEmpty)
+    }
+}
+
+private actor GatedAnalysisService: AIAnalysisServing {
+    private struct Pending {
+        let subjectIDs: [String]
+        let continuation: CheckedContinuation<[String: AIAssessmentState], Never>
+    }
+
+    private var pending: [Pending] = []
+    private var waiters: [(Int, CheckedContinuation<Void, Never>)] = []
+
+    func state(for subject: AIAssessmentSubject) async throws -> AIAssessmentState {
+        .notAnalyzed
+    }
+
+    func states(for subjects: [AIAssessmentSubject]) async -> [String: AIAssessmentState] {
+        Dictionary(uniqueKeysWithValues: subjects.map { ($0.subjectID, AIAssessmentState.notAnalyzed) })
+    }
+
+    func analyze(
+        _ subjects: [AIAssessmentSubject],
+        forceRefresh: Bool,
+        caller: String
+    ) async -> [String: AIAssessmentState] {
+        await withCheckedContinuation { continuation in
+            pending.append(Pending(subjectIDs: subjects.map(\.subjectID), continuation: continuation))
+            let ready = waiters.filter { pending.count >= $0.0 }
+            waiters.removeAll { pending.count >= $0.0 }
+            ready.forEach { $0.1.resume() }
+        }
+    }
+
+    func cancelCurrentAnalysis(caller: String) async {}
+
+    func waitForPending(_ count: Int) async {
+        if pending.count >= count { return }
+        await withCheckedContinuation { continuation in
+            waiters.append((count, continuation))
+        }
+    }
+
+    func releaseNext(state: AIAssessmentState) {
+        guard !pending.isEmpty else { return }
+        let next = pending.removeFirst()
+        next.continuation.resume(returning: Dictionary(
+            uniqueKeysWithValues: next.subjectIDs.map { ($0, state) }
+        ))
     }
 }

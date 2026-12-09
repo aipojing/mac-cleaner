@@ -83,6 +83,8 @@ final class ActivityMonitorViewModel {
     /// pid → fingerprint 映射，供 UI 按进程查状态。
     private var fingerprints: [Int32: String] = [:]
     private var subjects: [Int32: AIAssessmentSubject] = [:]
+    /// 每次分析与取消各递增。返回时编号已变则丢弃，避免旧请求覆盖界面。
+    private var analysisRequestID: UInt64 = 0
 
     // MARK: - Private
 
@@ -303,26 +305,28 @@ final class ActivityMonitorViewModel {
 
     /// 用户点击单项“AI 分析此进程”。
     func analyze(_ process: RunningProcess) async {
-        guard let subject = subjects[process.id] else { return }
-        assessmentStates[subject.fingerprint] = .loading(
-            previous: assessmentStates[subject.fingerprint]?.assessment
-        )
-        updateFilteredProcesses()
-        let states = await aiService.analyze([subject], forceRefresh: false)
-        if let state = states[subject.subjectID] {
-            assessmentStates[subject.fingerprint] = state
-        }
-        updateFilteredProcesses()
+        await runAnalysis(for: process, forceRefresh: false)
     }
 
     /// 用户点击“AI 重新检查”：强制联网，失败保留旧结果。
     func reanalyze(_ process: RunningProcess) async {
+        await runAnalysis(for: process, forceRefresh: true)
+    }
+
+    private func runAnalysis(for process: RunningProcess, forceRefresh: Bool) async {
         guard let subject = subjects[process.id] else { return }
+        analysisRequestID &+= 1
+        let requestID = analysisRequestID
         assessmentStates[subject.fingerprint] = .loading(
             previous: assessmentStates[subject.fingerprint]?.assessment
         )
         updateFilteredProcesses()
-        let states = await aiService.analyze([subject], forceRefresh: true)
+        let states = await aiService.analyze(
+            [subject],
+            forceRefresh: forceRefresh,
+            caller: AIAnalysisCaller.activityMonitor
+        )
+        guard requestID == analysisRequestID else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[subject.fingerprint] = state
         }
@@ -331,13 +335,14 @@ final class ActivityMonitorViewModel {
 
     /// 用户在详情面板取消单进程分析：恢复加载中的状态并取消请求。
     func cancelAIAnalysis() async {
+        analysisRequestID &+= 1
         for (fingerprint, state) in assessmentStates {
             if case let .loading(previous) = state {
                 assessmentStates[fingerprint] = previous.map { .cached($0) } ?? .notAnalyzed
             }
         }
         updateFilteredProcesses()
-        await aiService.cancelCurrentAnalysis()
+        await aiService.cancelCurrentAnalysis(caller: AIAnalysisCaller.activityMonitor)
     }
 
     // MARK: - 终止（始终经过本地 guard，AI 结果只作解释信息）

@@ -179,7 +179,8 @@ private actor InFlightAIUpsertService: AIAnalysisServing {
 
     func analyze(
         _ subjects: [AIAssessmentSubject],
-        forceRefresh: Bool
+        forceRefresh: Bool,
+        caller: String
     ) async -> [String: AIAssessmentState] {
         analysisCallCount += 1
         requestStarted = true
@@ -192,7 +193,7 @@ private actor InFlightAIUpsertService: AIAnalysisServing {
         return Dictionary(uniqueKeysWithValues: subjects.map { ($0.subjectID, .fresh(result)) })
     }
 
-    func cancelCurrentAnalysis() {
+    func cancelCurrentAnalysis(caller: String) {
         cancelCallCount += 1
     }
 
