@@ -73,4 +73,11 @@ public enum CleanupCLIPresentation {
         lines.append(contentsOf: facts.notes)
         return lines
     }
+
+    /// 每个失败条目一行：路径、原因分类和具体错误。
+    public static func failureLines(for facts: CleanupRunFacts) -> [String] {
+        facts.failedItems.map { item in
+            "\(item.path): \(item.reason.localizedDescription) — \(item.error)"
+        }
+    }
 }

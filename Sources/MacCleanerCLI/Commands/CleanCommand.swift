@@ -209,8 +209,9 @@ public struct CleanCommand: AsyncParsableCommand {
         try await cleanSelectedItems(allItems, modules: modules, dryRun: dryRun)
     }
 
-    /// 按 `ModuleIdentifier.allCases` 清理。整模块抛错时条目记为失败并继续，
-    /// 汇总打印之后若有模块级错误则以非零退出码结束。
+    /// 按 `ModuleIdentifier.allCases` 清理。整模块抛错时条目记为失败并继续。
+    /// 汇总后若有模块级错误或任一条目失败，逐条打印路径和原因并以非零退出码结束。
+    /// 用户中断仍返回 130。
     private func cleanSelectedItems(
         _ items: [CleanableItem],
         modules: [any CleanerModule],
@@ -247,17 +248,30 @@ public struct CleanCommand: AsyncParsableCommand {
             print(line)
         }
 
+        let failureLines = CleanupCLIPresentation.failureLines(
+            for: CleanupRunFacts(reports: outcome.reports, dryRun: dryRun)
+        )
+        if !failureLines.isEmpty {
+            print("\n\(ANSIStyle.red)以下条目失败:\(ANSIStyle.reset)")
+            for line in failureLines {
+                print("  \(ANSIStyle.red)✘\(ANSIStyle.reset) \(line)")
+            }
+        }
+
         if CleanupInterrupt.shared.isInterrupted {
             print("\n\(ANSIStyle.yellow)已中断，未开始的条目保持原样\(ANSIStyle.reset)")
             throw ExitCode(130)
         }
 
-        guard !outcome.moduleErrors.isEmpty else { return }
-        print("\n\(ANSIStyle.red)以下模块清理失败:\(ANSIStyle.reset)")
-        for failure in outcome.moduleErrors {
-            print("  \(ANSIStyle.red)✘\(ANSIStyle.reset) \(failure.module.displayName): \(failure.message)")
+        if !outcome.moduleErrors.isEmpty {
+            print("\n\(ANSIStyle.red)以下模块清理失败:\(ANSIStyle.reset)")
+            for failure in outcome.moduleErrors {
+                print("  \(ANSIStyle.red)✘\(ANSIStyle.reset) \(failure.module.displayName): \(failure.message)")
+            }
         }
-        throw ExitCode.failure
+        if ModuleCleanupBatch.hasFailures(outcome) {
+            throw ExitCode.failure
+        }
     }
 
     private static func installCleanupInterrupt() -> DispatchSourceSignal {

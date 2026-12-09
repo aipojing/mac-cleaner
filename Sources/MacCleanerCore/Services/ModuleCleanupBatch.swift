@@ -181,4 +181,9 @@ public enum ModuleCleanupBatch {
         })
         return lines
     }
+
+    /// 整模块抛错或任一条目失败都要让 `clean` 以非零退出。
+    public static func hasFailures(_ outcome: Outcome) -> Bool {
+        !outcome.moduleErrors.isEmpty || outcome.reports.contains { !$0.failedItems.isEmpty }
+    }
 }

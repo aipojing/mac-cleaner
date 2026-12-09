@@ -132,4 +132,33 @@ struct CLICleanCommandTests {
             "需要恢复: \(recoveryPath)",
         ])
     }
+
+    @Test("任一条目失败都列出路径和原因，并要求非零退出")
+    func itemFailureListsPathAndRequiresNonZeroExit() {
+        let report = CleanupReport(
+            module: .developerCaches,
+            failedItems: [
+                FailedItem(
+                    path: "/tmp/locked",
+                    error: "Operation not permitted",
+                    reason: .permissionDenied
+                ),
+            ]
+        )
+        let outcome = ModuleCleanupBatch.Outcome(reports: [report], moduleErrors: [])
+        let lines = CleanupCLIPresentation.failureLines(
+            for: CleanupRunFacts(reports: outcome.reports, dryRun: false)
+        )
+
+        #expect(ModuleCleanupBatch.hasFailures(outcome))
+        #expect(lines == [
+            "/tmp/locked: \(FailureReason.permissionDenied.localizedDescription) — Operation not permitted",
+        ])
+
+        let clean = ModuleCleanupBatch.Outcome(
+            reports: [CleanupReport(module: .developerCaches, dryRun: true)],
+            moduleErrors: []
+        )
+        #expect(!ModuleCleanupBatch.hasFailures(clean))
+    }
 }
