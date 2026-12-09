@@ -88,11 +88,19 @@ struct POSIXSecureDeletionFileSystem: SecureDeletionFileSystem {
     }
 
     func linkCount(fd: Int32) throws -> UInt64 {
+        UInt64(try status(fd: fd).st_nlink)
+    }
+
+    func allocatedBytes(fd: Int32) throws -> Int64 {
+        max(0, Int64(try status(fd: fd).st_blocks)) * 512
+    }
+
+    private func status(fd: Int32) throws -> Darwin.stat {
         var status = Darwin.stat()
         guard fstat(fd, &status) == 0 else {
             throw Self.error(operation: "fstat", path: "fd:\(fd)")
         }
-        return UInt64(status.st_nlink)
+        return status
     }
 
     func rename(

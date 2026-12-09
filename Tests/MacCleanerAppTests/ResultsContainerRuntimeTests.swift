@@ -71,6 +71,8 @@ struct ResultsContainerRuntimeTests {
         let summary = CleanupSummary(reports: [report], dryRun: false)
         #expect(summary.notes == report.notes)
         #expect(summary.actualFreed == 8)
+        #expect(!summary.freedIsEstimated)
+        #expect(summary.primarySizeLabel == CleanupAccountingCopy.measuredFreedLabel)
     }
 
     @Test("虚拟路径的容器条目不提供在访达中显示")

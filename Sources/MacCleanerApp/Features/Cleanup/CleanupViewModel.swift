@@ -14,6 +14,7 @@ struct CleanupSummary: Equatable {
     let hasPermissionIssues: Bool
     /// 模块报告的补充说明（例如容器虚拟机磁盘清理前后的宿主机占用）。
     let notes: [String]
+    let freedIsEstimated: Bool
 
     var discrepancy: Int64 { expectedSize - actualFreed - trashedSize }
     var hasDiscrepancy: Bool { !dryRun && discrepancy != 0 && !failedItems.isEmpty }
@@ -25,7 +26,10 @@ struct CleanupSummary: Equatable {
     }
 
     var completionTitle: String { dryRun ? "预览完成" : "清理完成" }
-    var primarySizeLabel: String { dryRun ? "预计可处理" : "实际释放" }
+    var primarySizeLabel: String {
+        CleanupAccountingCopy.primaryLabel(dryRun: dryRun, freedIsEstimated: freedIsEstimated)
+    }
+    var accountingNote: String { CleanupAccountingCopy.basisNote }
 
     init(reports: [CleanupReport], dryRun: Bool) {
         let facts = CleanupRunFacts(reports: reports, dryRun: dryRun)
@@ -38,6 +42,7 @@ struct CleanupSummary: Equatable {
         self.failedItems = facts.failedItems
         self.hasPermissionIssues = reports.contains { $0.hasPermissionFailures }
         self.notes = facts.notes
+        self.freedIsEstimated = facts.freedIsEstimated
     }
 
     static func == (lhs: CleanupSummary, rhs: CleanupSummary) -> Bool {
@@ -49,6 +54,7 @@ struct CleanupSummary: Equatable {
             && lhs.failureCount == rhs.failureCount
             && lhs.hasPermissionIssues == rhs.hasPermissionIssues
             && lhs.notes == rhs.notes
+            && lhs.freedIsEstimated == rhs.freedIsEstimated
     }
 }
 

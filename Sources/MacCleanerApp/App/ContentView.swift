@@ -146,7 +146,10 @@ struct ContentView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("将清理 \(pendingCleanItems.count) 个项目，预计回收 \(SizeFormatter.format(bytes: totalPendingSize))")
+            Text(CleanupAccountingCopy.confirmationMessage(
+                count: pendingCleanItems.count,
+                sizeText: SizeFormatter.format(bytes: totalPendingSize)
+            ))
         }
         .onAppear {
             onScanRequested = {

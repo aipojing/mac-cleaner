@@ -57,7 +57,8 @@ public struct ConfirmationPrompt {
         }
 
         lines.append("\(ANSIStyle.dim)\(String(repeating: "─", count: 50))\(ANSIStyle.reset)")
-        lines.append("  \(ANSIStyle.bold)总计\(ANSIStyle.reset): \(items.count) 项, 预计可释放 \(ANSIStyle.coloredSize(reclaimable))")
+        lines.append("  \(ANSIStyle.bold)总计\(ANSIStyle.reset): \(items.count) 项, \(CleanupAccountingCopy.reclaimEstimateLabel) \(ANSIStyle.coloredSize(reclaimable))")
+        lines.append("  \(ANSIStyle.dim)\(CleanupAccountingCopy.basisNote)\(ANSIStyle.reset)")
         if reclaimable < plainSum {
             lines.append("  \(ANSIStyle.dim)部分硬链接对象的实际释放取决于其他硬链接路径\(ANSIStyle.reset)")
         }

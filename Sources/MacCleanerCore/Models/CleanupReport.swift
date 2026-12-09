@@ -44,6 +44,11 @@ public struct CleanupReport: Sendable {
             .reduce(0) { $0 + $1.expectedSize }
     }
 
+    /// 成功条目里有无法在删除时测量、因而沿用扫描预估的永久删除。
+    public var freedIsEstimated: Bool {
+        deletedItems.contains(where: \.freedIsEstimated)
+    }
+
     /// 预计与实际的差异（正值=少于预期，负值=多于预期）
     /// 注意：移到废纸篓的文件未真正释放磁盘空间，不计入 actualFreed，
     /// 但也不应算作差异，故从 expectedSize 中扣除 trashedSize。
@@ -67,6 +72,8 @@ public struct CleanedItem: Sendable {
     public let verified: Bool
     /// 是否移到了废纸篓（磁盘空间未真正释放，需清空废纸篓）
     public let movedToTrash: Bool
+    /// 实际释放沿用了扫描预估，删除时没有测到已分配字节。
+    public let freedIsEstimated: Bool
 
     public static func previewed(path: String, expectedSize: Int64) -> Self {
         .init(
@@ -74,21 +81,38 @@ public struct CleanedItem: Sendable {
             expectedSize: expectedSize,
             actualFreed: 0,
             verified: false,
-            movedToTrash: false
+            movedToTrash: false,
+            freedIsEstimated: false
         )
     }
 
+    /// `measuredFreed` 是删除时累计的已分配字节。未提供且已验证时，
+    /// 沿用扫描预估并标为预估（模拟器、`go clean` 等没有文件可 stat 的条目）。
     public static func permanentlyRemoved(
         path: String,
         expectedSize: Int64,
-        verified: Bool
+        verified: Bool,
+        measuredFreed: Int64? = nil
     ) -> Self {
-        .init(
+        let actualFreed: Int64
+        let estimated: Bool
+        if !verified {
+            actualFreed = 0
+            estimated = false
+        } else if let measuredFreed {
+            actualFreed = measuredFreed
+            estimated = false
+        } else {
+            actualFreed = expectedSize
+            estimated = true
+        }
+        return .init(
             path: path,
             expectedSize: expectedSize,
-            actualFreed: verified ? expectedSize : 0,
+            actualFreed: actualFreed,
             verified: verified,
-            movedToTrash: false
+            movedToTrash: false,
+            freedIsEstimated: estimated
         )
     }
 
@@ -104,7 +128,8 @@ public struct CleanedItem: Sendable {
             expectedSize: expectedSize,
             actualFreed: reclaimedBytes ?? 0,
             verified: reclaimedBytes != nil,
-            movedToTrash: false
+            movedToTrash: false,
+            freedIsEstimated: false
         )
     }
 
@@ -118,7 +143,8 @@ public struct CleanedItem: Sendable {
             expectedSize: expectedSize,
             actualFreed: 0,
             verified: verified,
-            movedToTrash: true
+            movedToTrash: true,
+            freedIsEstimated: false
         )
     }
 
@@ -127,13 +153,15 @@ public struct CleanedItem: Sendable {
         expectedSize: Int64,
         actualFreed: Int64,
         verified: Bool,
-        movedToTrash: Bool
+        movedToTrash: Bool,
+        freedIsEstimated: Bool
     ) {
         self.path = path
         self.expectedSize = expectedSize
         self.actualFreed = actualFreed
         self.verified = verified
         self.movedToTrash = movedToTrash
+        self.freedIsEstimated = freedIsEstimated
     }
 }
 

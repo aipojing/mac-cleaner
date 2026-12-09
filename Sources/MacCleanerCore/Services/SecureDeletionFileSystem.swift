@@ -13,6 +13,8 @@ protocol SecureDeletionFileSystem: Sendable {
     func openDirectory(parentFD: Int32, name: String) throws -> Int32
     func openEntry(parentFD: Int32, name: String, kind: FileObjectKind) throws -> Int32
     func linkCount(fd: Int32) throws -> UInt64
+    /// 该描述符当前占用的已分配字节（`st_blocks * 512`）。负块数按 0。
+    func allocatedBytes(fd: Int32) throws -> Int64
     /// Atomically renames only when the destination does not exist.
     func rename(
         fromParentFD: Int32,

@@ -14,6 +14,9 @@ struct SecureDeletionExecutorTests {
                 contents: Data("cache".utf8)
             ))
             let snapshot = try snapshot(of: file)
+            var status = stat()
+            #expect(lstat(file.path, &status) == 0)
+            let allocated = max(0, Int64(status.st_blocks)) * 512
 
             let result = SecureDeletionExecutor().execute(
                 target: snapshot.target,
@@ -28,7 +31,9 @@ struct SecureDeletionExecutorTests {
             }
             #expect(item.path == file.path)
             #expect(item.expectedSize == 5)
-            #expect(item.actualFreed == 5)
+            // 实际释放是删除时的已分配块，不再等于 5 字节逻辑大小。
+            #expect(item.actualFreed == allocated)
+            #expect(!item.freedIsEstimated)
             #expect(item.verified)
             #expect(!FileManager.default.fileExists(atPath: file.path))
             #expect(stageNames(in: root).isEmpty)
@@ -1767,6 +1772,11 @@ private final class FailingSecureDeletionFileSystem: SecureDeletionFileSystem, @
         return 0
     }
 
+    func allocatedBytes(fd: Int32) throws -> Int64 {
+        Issue.record("unexpected allocation query")
+        return 0
+    }
+
     func rename(
         fromParentFD: Int32,
         fromName: String,
@@ -1845,6 +1855,10 @@ private final class StageOpenFailingFileSystem: SecureDeletionFileSystem, @unche
 
     func linkCount(fd: Int32) throws -> UInt64 {
         try base.linkCount(fd: fd)
+    }
+
+    func allocatedBytes(fd: Int32) throws -> Int64 {
+        try base.allocatedBytes(fd: fd)
     }
 
     func rename(
@@ -1950,6 +1964,10 @@ private final class TrashVerificationFailingFileSystem: SecureDeletionFileSystem
 
     func linkCount(fd: Int32) throws -> UInt64 {
         try base.linkCount(fd: fd)
+    }
+
+    func allocatedBytes(fd: Int32) throws -> Int64 {
+        try base.allocatedBytes(fd: fd)
     }
 
     func rename(
@@ -2100,6 +2118,10 @@ private final class TrackingSecureDeletionFileSystem: SecureDeletionFileSystem, 
 
     func linkCount(fd: Int32) throws -> UInt64 {
         try base.linkCount(fd: fd)
+    }
+
+    func allocatedBytes(fd: Int32) throws -> Int64 {
+        try base.allocatedBytes(fd: fd)
     }
 
     func rename(

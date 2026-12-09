@@ -36,6 +36,12 @@ struct DeleterTests {
         return filePath
     }
 
+    private func allocatedBytes(at path: String) -> Int64 {
+        var status = stat()
+        guard lstat(path, &status) == 0 else { return 0 }
+        return max(0, Int64(status.st_blocks)) * 512
+    }
+
     private func cleanupPath(_ path: String) {
         try? FileManager.default.removeItem(atPath: path)
     }
@@ -128,6 +134,7 @@ struct DeleterTests {
         let dir = createTempDir()
         defer { cleanupPath(dir) }
         let path = createTempFile(in: dir, size: 2048)
+        let allocated = allocatedBytes(at: path)
 
         let item = makeItem(path: path, size: 2048)
         let report = makeDeleter(allowedRoots: [dir]).delete(
@@ -136,8 +143,8 @@ struct DeleterTests {
         )
 
         #expect(report.expectedSize == 2048)
-        #expect(report.actualFreed == 2048)
-        #expect(report.discrepancy == 0)
+        #expect(report.actualFreed == allocated)
+        #expect(report.discrepancy == 2048 - allocated)
     }
 
     @Test("Failed items do not enter report expected size")
@@ -145,6 +152,7 @@ struct DeleterTests {
         let dir = createTempDir()
         defer { cleanupPath(dir) }
         let path = createTempFile(in: dir, size: 1024)
+        let allocated = allocatedBytes(at: path)
 
         let goodItem = makeItem(path: path, size: 1024)
         let badItem = makeItem(
@@ -158,8 +166,8 @@ struct DeleterTests {
         )
 
         #expect(report.expectedSize == 1024)
-        #expect(report.actualFreed == 1024)
-        #expect(report.discrepancy == 0)
+        #expect(report.actualFreed == allocated)
+        #expect(report.discrepancy == 1024 - allocated)
     }
 
     @Test("Progress callback is called for each item")

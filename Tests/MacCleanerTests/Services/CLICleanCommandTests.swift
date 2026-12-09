@@ -62,7 +62,8 @@ struct CLICleanCommandTests {
             deletedItems: [.permanentlyRemoved(
                 path: "/removed",
                 expectedSize: 100,
-                verified: true
+                verified: true,
+                measuredFreed: 100
             )]
         )
 
@@ -101,7 +102,12 @@ struct CLICleanCommandTests {
         let report = CleanupReport(
             module: .developerCaches,
             deletedItems: [
-                .permanentlyRemoved(path: "/removed", expectedSize: 100, verified: true),
+                .permanentlyRemoved(
+                    path: "/removed",
+                    expectedSize: 100,
+                    verified: true,
+                    measuredFreed: 100
+                ),
                 .movedToTrash(path: "/trash", expectedSize: 200, verified: true),
             ],
             failedItems: [

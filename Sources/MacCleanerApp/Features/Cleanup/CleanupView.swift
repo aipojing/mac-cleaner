@@ -91,9 +91,14 @@ struct CleanupView: View {
                     .font(.caption)
                 }
 
+                Text(summary.accountingNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
                 if summary.hasDiscrepancy {
                     HStack(spacing: 4) {
-                        Text("预计回收")
+                        Text(CleanupAccountingCopy.reclaimEstimateLabel)
                             .foregroundStyle(.secondary)
                         SizeLabel(bytes: summary.expectedSize)
                             .foregroundStyle(.secondary)

@@ -37,6 +37,11 @@ struct CleanupPartialFailureTests {
         }
         #expect(summary.successCount == 1)
         #expect(summary.actualFreed == 10)
+        #expect(summary.freedIsEstimated)
+        #expect(summary.primarySizeLabel == CleanupAccountingCopy.estimatedFreedLabel)
+        #expect(summary.accountingNote == CleanupAccountingCopy.basisNote)
+        #expect(CleanupAccountingCopy.confirmationMessage(count: 1, sizeText: "10 B")
+            .contains(summary.accountingNote))
         #expect(summary.failedItems.map(\.path) == ["/tmp/bad"])
         #expect(summary.failedItems.first?.error.contains("模拟失败") == true)
         #expect(await store.recordCount == 1)

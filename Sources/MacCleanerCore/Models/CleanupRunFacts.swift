@@ -9,6 +9,8 @@ public struct CleanupRunFacts: Sendable {
     public let failedItems: [FailedItem]
     /// 各模块报告的补充说明，按报告顺序合并。
     public let notes: [String]
+    /// 有条目无法在删除时测量，实际释放沿用了扫描预估。
+    public let freedIsEstimated: Bool
 
     public init(reports: [CleanupReport], dryRun: Bool) {
         self.dryRun = dryRun
@@ -19,6 +21,25 @@ public struct CleanupRunFacts: Sendable {
         self.failureCount = reports.reduce(0) { $0 + $1.failureCount }
         self.failedItems = reports.flatMap(\.failedItems)
         self.notes = reports.flatMap(\.notes)
+        self.freedIsEstimated = reports.contains(where: \.freedIsEstimated)
+    }
+}
+
+/// 确认页与报告页共用的口径说明。
+public enum CleanupAccountingCopy {
+    public static let previewLabel = "预计可处理"
+    public static let measuredFreedLabel = "实际释放"
+    public static let estimatedFreedLabel = "实际释放（预估）"
+    public static let reclaimEstimateLabel = "预计回收"
+    public static let basisNote = "按已分配空间计算；仍有其他硬链接的文件不计入。无法在删除时测量的条目标注为预估。"
+
+    public static func confirmationMessage(count: Int, sizeText: String) -> String {
+        "将清理 \(count) 个项目，\(reclaimEstimateLabel) \(sizeText)。\(basisNote)"
+    }
+
+    public static func primaryLabel(dryRun: Bool, freedIsEstimated: Bool) -> String {
+        if dryRun { return previewLabel }
+        return freedIsEstimated ? estimatedFreedLabel : measuredFreedLabel
     }
 }
 
@@ -30,10 +51,14 @@ public enum CleanupCLIPresentation {
     ) -> [String] {
         var lines: [String] = []
         if facts.dryRun {
-            lines.append("预计可处理: \(formatSize(facts.expectedSize))")
+            lines.append("\(CleanupAccountingCopy.previewLabel): \(formatSize(facts.expectedSize))")
         } else {
             if facts.actualFreed > 0 {
-                lines.append("实际释放: \(formatSize(facts.actualFreed))")
+                let label = CleanupAccountingCopy.primaryLabel(
+                    dryRun: false,
+                    freedIsEstimated: facts.freedIsEstimated
+                )
+                lines.append("\(label): \(formatSize(facts.actualFreed))")
             }
             if facts.trashedSize > 0 {
                 lines.append(
