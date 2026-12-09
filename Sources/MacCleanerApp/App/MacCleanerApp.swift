@@ -1,5 +1,17 @@
 import SwiftUI
 
+/// 应用级入口：创建菜单栏模型并立即开始磁盘监控与定时扫描。
+/// 弹窗的 `onAppear` 仍会调用 `start()`，该方法本身幂等。
+@MainActor
+struct ApplicationLaunch {
+    let menuBarViewModel: MenuBarViewModel
+
+    init(menuBarViewModel: MenuBarViewModel) {
+        self.menuBarViewModel = menuBarViewModel
+        menuBarViewModel.start()
+    }
+}
+
 @main
 struct MacCleanerApp: App {
     @State private var environment = AppEnvironment.production()
@@ -14,6 +26,7 @@ struct MacCleanerApp: App {
                 .background(MainWindowTagger())
                 .tint(themeManager.accentColor)
                 .environment(\.locale, languageManager.effectiveLocale)
+                .task { _ = ApplicationLaunch(menuBarViewModel: menuBarVM) }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 900, height: 600)

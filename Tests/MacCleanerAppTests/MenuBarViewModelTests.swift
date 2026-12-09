@@ -26,4 +26,41 @@ struct MenuBarViewModelTests {
         #expect(viewModel.monitorTask == firstMonitorTask, "重复 start 不得替换磁盘监视任务")
         #expect(viewModel.scheduledCheckTask == firstCheckTask, "重复 start 不得累积定时同步轮询")
     }
+
+    @Test("应用启动后即开始监控，不需要打开菜单栏弹窗")
+    func launchStartsMonitoringWithoutPopover() async {
+        let monitor = RecordingDiskSpaceMonitor()
+        let viewModel = MenuBarViewModel(monitoring: monitor)
+        _ = ApplicationLaunch(menuBarViewModel: viewModel)
+
+        let deadline = ContinuousClock.now + .seconds(2)
+        while monitor.startCount == 0, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        #expect(monitor.startCount == 1)
+        #expect(viewModel.monitorTask != nil)
+    }
+}
+
+private final class RecordingDiskSpaceMonitor: MenuBarDiskMonitoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var starts = 0
+
+    var startCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return starts
+    }
+
+    func start(interval: TimeInterval) async {
+        lock.lock()
+        starts += 1
+        lock.unlock()
+    }
+
+    var updates: AsyncStream<DiskSpaceInfo> {
+        get async { AsyncStream { $0.finish() } }
+    }
+
+    func refresh() async {}
 }

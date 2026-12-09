@@ -1,6 +1,29 @@
 import Foundation
 import MacCleanerCore
 
+/// 菜单栏磁盘监控的可注入边界。生产环境包一层 `DiskSpaceMonitor`。
+protocol MenuBarDiskMonitoring: Sendable {
+    func start(interval: TimeInterval) async
+    var updates: AsyncStream<DiskSpaceInfo> { get async }
+    func refresh() async
+}
+
+struct DiskSpaceMonitorAdapter: MenuBarDiskMonitoring {
+    let monitor: DiskSpaceMonitor
+
+    func start(interval: TimeInterval) async {
+        await monitor.start(interval: interval)
+    }
+
+    var updates: AsyncStream<DiskSpaceInfo> {
+        get async { await monitor.updates }
+    }
+
+    func refresh() async {
+        await monitor.refresh()
+    }
+}
+
 @Observable
 @MainActor
 final class MenuBarViewModel {
@@ -11,13 +34,17 @@ final class MenuBarViewModel {
     /// 定时扫描是否已启用
     var isScheduledScanEnabled = false
 
-    private let monitor: DiskSpaceMonitor
+    private let monitor: any MenuBarDiskMonitoring
     /// `private(set)` 仅供测试观察任务是否被重复创建。
     private(set) var monitorTask: Task<Void, Never>?
     private(set) var scheduledCheckTask: Task<Void, Never>?
 
     init(monitor: DiskSpaceMonitor = .shared) {
-        self.monitor = monitor
+        self.monitor = DiskSpaceMonitorAdapter(monitor: monitor)
+    }
+
+    init(monitoring: any MenuBarDiskMonitoring) {
+        self.monitor = monitoring
     }
 
     func start() {
