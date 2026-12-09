@@ -32,17 +32,29 @@ struct ScanSummaryView: View {
                         .font(.title3)
                         .foregroundStyle(.secondary)
 
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text("发现可清理")
+                    if presentation.isEmpty {
+                        Text(ScanSummaryPresentation.emptyMessage)
                             .font(.title2)
-                        Text(SizeFormatter.format(bytes: totalSize))
-                            .font(.system(size: 44, weight: .bold, design: .rounded))
-                            .foregroundStyle(Brand.accentGradient)
-                    }
+                            .fontWeight(.semibold)
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("发现可清理")
+                                .font(.title2)
+                            Text(SizeFormatter.format(bytes: totalSize))
+                                .font(.system(size: 44, weight: .bold, design: .rounded))
+                                .foregroundStyle(Brand.accentGradient)
+                        }
 
-                    Text("共 \(totalItemCount) 个候选项目")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        Text("共 \(totalItemCount) 个候选项目")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if presentation.failedModuleCount > 0 {
+                    failedModulesSection
+                        .padding(.horizontal, 40)
+                        .padding(.top, 8)
                 }
 
                 Spacer().frame(height: 24)
@@ -69,16 +81,18 @@ struct ScanSummaryView: View {
                     }
                     .controlSize(.large)
 
-                    Button {
-                        onViewDetails()
-                    } label: {
-                        Text("查看详情")
-                            .fontWeight(.semibold)
-                            .frame(width: 100)
+                    if presentation.showsDetails {
+                        Button {
+                            onViewDetails()
+                        } label: {
+                            Text("查看详情")
+                                .fontWeight(.semibold)
+                                .frame(width: 100)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Brand.accent)
+                        .controlSize(.large)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Brand.accent)
-                    .controlSize(.large)
                 }
 
                 Spacer().frame(height: 32)
@@ -102,9 +116,37 @@ struct ScanSummaryView: View {
         }
     }
 
+    private var presentation: ScanSummaryPresentation {
+        ScanSummaryPresentation(results: results)
+    }
+
+    private var failedModulesSection: some View {
+        DisclosureGroup("\(presentation.failedModuleCount) 个模块未能完成扫描") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(presentation.failedModules) { failure in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(failure.module.displayName)
+                            .font(.caption)
+                            .fontWeight(.medium)
+                        Text(failure.message)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+        }
+        .font(.callout)
+        .padding(12)
+        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
     private var categoryCardsGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: min(results.count, 3)), spacing: 12) {
-            ForEach(results, id: \.module) { result in
+        let populated = presentation.populatedResults
+        let columnCount = max(min(populated.count, 3), 1)
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: columnCount), spacing: 12) {
+            ForEach(populated, id: \.module) { result in
                 categoryCard(result: result)
             }
         }

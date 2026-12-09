@@ -10,6 +10,11 @@ struct ResultsView: View {
     @State private var scrollTarget: ModuleIdentifier?
     @State private var isSidebarCollapsed = false
 
+    /// 没有候选的模块不进入侧栏、筛选和分组。失败记录留在摘要页。
+    private var groupedResults: [ScanResult] {
+        ScanSummaryPresentation(results: viewModel.results).populatedResults
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             topBar
@@ -89,7 +94,7 @@ struct ResultsView: View {
 
     private var moduleFilterMenu: some View {
         Menu {
-            ForEach(viewModel.results, id: \.module) { result in
+            ForEach(groupedResults, id: \.module) { result in
                 Toggle(
                     result.module.displayName,
                     isOn: bindingForModule(result.module)
@@ -376,7 +381,7 @@ struct ResultsView: View {
 
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ForEach(viewModel.results, id: \.module) { result in
+            ForEach(groupedResults, id: \.module) { result in
                 sidebarItem(result: result)
             }
             Spacer()
@@ -435,7 +440,7 @@ struct ResultsView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    ForEach(viewModel.results, id: \.module) { result in
+                    ForEach(groupedResults, id: \.module) { result in
                         Section {
                             if !collapsedModules.contains(result.module) {
                                 ForEach(viewModel.orderedItems(for: result)) { item in

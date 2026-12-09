@@ -89,12 +89,14 @@ actor BlockingScanModule: CleanerModule {
     }
 }
 
-/// 立即失败的模块：coordinator 应跳过并继续其他模块。
+/// 立即失败的模块：coordinator 记录问题并继续其他模块。
 struct FailingModule: CleanerModule {
     let identifier: ModuleIdentifier = .docker
     let displayName = "Failing"
     let description = "fixture"
-    struct ScanFailure: Error {}
+    struct ScanFailure: LocalizedError {
+        var errorDescription: String? { "扫描夹具失败" }
+    }
 
     func isAvailable() -> Bool { true }
     func scan(context: ScanContext) async throws -> ScanResult { throw ScanFailure() }
@@ -143,14 +145,20 @@ struct ScanCoordinatorTests {
         #expect(await module.startedCount < 100)
     }
 
-    @Test("模块失败被跳过，结果保持输入顺序")
-    func skipsFailingModulesAndKeepsOrder() async throws {
+    @Test("模块失败写入问题记录，其余模块保持输入顺序")
+    func recordsFailingModuleAndKeepsOrder() async throws {
         let (modules, _) = ContextRecordingModule.fixture(count: 3)
-        // 在中间插入一个失败模块
+        // 在中间插入一个失败模块。夹具本身的第三个模块也是 docker，成功结果仍在。
         let all: [any CleanerModule] = [modules[0], FailingModule(), modules[1], modules[2]]
         let coordinator = ScanCoordinator(modules: all)
         let results = try await coordinator.scan()
-        #expect(results.map(\.module) == [.developerCaches, .xcode, .docker])
+        #expect(results.map(\.module) == [.developerCaches, .docker, .xcode, .docker])
+        #expect(results.map { $0.issues.map(\.reason) } == [[], [.moduleFailed], [], []])
+        #expect(results[1].issues.first?.message == "扫描夹具失败")
+        #expect(results[1].items.isEmpty)
+        #expect(results[0].items.isEmpty)
+        #expect(results[2].items.isEmpty)
+        #expect(results[3].items.isEmpty)
     }
 
     @Test("模块级并发不超过设置值")
