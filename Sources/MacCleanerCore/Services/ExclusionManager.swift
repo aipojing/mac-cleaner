@@ -29,7 +29,7 @@ public actor ExclusionManager: ExclusionManaging {
 
     private var config: ExclusionConfig
     private let storePath: String
-    private let unavailableMessage: String?
+    private var unavailableMessage: String?
 
     public init(storePath: String? = nil) {
         self.storePath = storePath ?? Self.defaultStorePath()
@@ -84,6 +84,21 @@ public actor ExclusionManager: ExclusionManaging {
             try persist()
         } catch {
             config.rules[index] = previous
+            throw error
+        }
+    }
+
+    /// 规则文件损坏时，写成空规则并恢复可写。已经挪走的备份文件保持不动。
+    public func resetToEmptyRules() throws {
+        let previousConfig = config
+        let previousMessage = unavailableMessage
+        config = .empty
+        unavailableMessage = nil
+        do {
+            try persist()
+        } catch {
+            config = previousConfig
+            unavailableMessage = previousMessage
             throw error
         }
     }

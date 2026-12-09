@@ -27,6 +27,7 @@
 		52AB5D557FDB90E992B64D8E /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ACFC513C3E67BC9E7224EC2C /* ContentView.swift */; };
 		52EA14F7261DCB7898F4B060 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0CC7994FA9C9F6C9D92C149 /* SettingsView.swift */; };
 		53A458E7CB1BED23E06A9975 /* ResultsModuleSelectionStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 43DB4AD7BBBC7003B3FB5AC4 /* ResultsModuleSelectionStateTests.swift */; };
+		56A19DD2045CA2A3475F51EC /* ExclusionRulesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7CE3E35644EEA4D6ABCEE79 /* ExclusionRulesTests.swift */; };
 		56FC335FAADCDFD5485533E7 /* AppUninstallerDefaultSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E079D48D4292E5C152A3D223 /* AppUninstallerDefaultSelectionTests.swift */; };
 		57D45A7831E5EC7F6C1E2A97 /* MenuBarPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C53A7379EA03C6E82FEDDC71 /* MenuBarPopoverView.swift */; };
 		59D04380D5519CF129B794E0 /* AISettingsViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8C557A3B1C4E2D1B23811F1 /* AISettingsViewModel.swift */; };
@@ -58,6 +59,7 @@
 		950F168F65BBADE3B59A98A9 /* AppUninstallerRaceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB5B6F304090B63FE25424F2 /* AppUninstallerRaceTests.swift */; };
 		954F5CB5DFA012CA5C24ABC8 /* AppEnvironment.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32832B6474E1B4C7D897A5F3 /* AppEnvironment.swift */; };
 		95C12F307D908A1F58113FF1 /* PermissionGuideView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8C991D6E73A6F077C0E4492F /* PermissionGuideView.swift */; };
+		98CF4042AFF5A40B0941AA3D /* ExclusionRulesViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F54BD27F35CEC6EECAB0C2D /* ExclusionRulesViewModel.swift */; };
 		9AC4CBE1269B82707DFE8A59 /* ScanViewModelPathPollingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9662ACC6E325D9AB7EBB1D2 /* ScanViewModelPathPollingTests.swift */; };
 		9CE9227DE18B19A9BE236F48 /* AppUninstallerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DCC39B863D3F04AED994BE2 /* AppUninstallerView.swift */; };
 		A2BDBEC37AFEB9C802AAAA38 /* DiskVisualizationNavigationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = EE92BB14672A63AFAC2AEF86 /* DiskVisualizationNavigationTests.swift */; };
@@ -73,7 +75,9 @@
 		C0F9CCAEC47A6A40C377D8A6 /* ResultsSelectionDerivedTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE1D17D572681297E75168C0 /* ResultsSelectionDerivedTests.swift */; };
 		C287F6E77CB39F6B69671FD0 /* AIAssessmentCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11EECDCE5270AA6C6CDF53D6 /* AIAssessmentCard.swift */; };
 		C3B4DFB4D49E20CC44E54B3D /* ScanSummaryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02DE977A06E1DFE990B2A876 /* ScanSummaryView.swift */; };
+		C56406747B79B33B85047416 /* ResultsViewModel+Exclusions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C97CCB8512FAF08A34348B4 /* ResultsViewModel+Exclusions.swift */; };
 		C75FEDB34D2B6F10A2F2F8AC /* LargeFileThreshold.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00BE26CEFB38BA45597D6820 /* LargeFileThreshold.swift */; };
+		C8FD52BF19E67639A3C3664A /* ExclusionRulesSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A3CEDD8319AE38B0A2F74368 /* ExclusionRulesSettingsView.swift */; };
 		CC9E8222653C35CBE23741C7 /* AIPrivacyConsentStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 387EB677156DD71A64C0A36B /* AIPrivacyConsentStore.swift */; };
 		CCBA924E2229E6DF70A44D4A /* AppUninstallerViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3D9D19A165DC5124D80AEBC /* AppUninstallerViewModel.swift */; };
 		D19A7D266A9BB8DF055E362C /* DuplicateFinderViewModelTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56F702D31DCE972E2F0C325F /* DuplicateFinderViewModelTests.swift */; };
@@ -120,6 +124,7 @@
 		0425C907D7C5AEEF78FBDF04 /* DuplicateFinderView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DuplicateFinderView.swift; sourceTree = "<group>"; };
 		07B60ABBAA56743252A48D8D /* ProjectRootsSettingsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectRootsSettingsViewModel.swift; sourceTree = "<group>"; };
 		09205986F2B94BC55260B2FF /* AISettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AISettingsView.swift; sourceTree = "<group>"; };
+		0C97CCB8512FAF08A34348B4 /* ResultsViewModel+Exclusions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "ResultsViewModel+Exclusions.swift"; sourceTree = "<group>"; };
 		11EECDCE5270AA6C6CDF53D6 /* AIAssessmentCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAssessmentCard.swift; sourceTree = "<group>"; };
 		18EBCC60C745AEE3336FBCFB /* AppUninstallerIconLoadingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUninstallerIconLoadingTests.swift; sourceTree = "<group>"; };
 		19968F6E83FD35200D2599C3 /* CleanupProgressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupProgressTests.swift; sourceTree = "<group>"; };
@@ -146,6 +151,7 @@
 		573E7009A036AB1AFFD213CA /* AppUninstallerViewModel+Icons.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppUninstallerViewModel+Icons.swift"; sourceTree = "<group>"; };
 		5E9FEA13FF4D04CCE366BFC4 /* AISettingsViewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AISettingsViewModelTests.swift; sourceTree = "<group>"; };
 		5F360234F741088E16D73950 /* MainWindowFinderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowFinderTests.swift; sourceTree = "<group>"; };
+		6F54BD27F35CEC6EECAB0C2D /* ExclusionRulesViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExclusionRulesViewModel.swift; sourceTree = "<group>"; };
 		7126ADF6B0DC6C5B30DD6C40 /* ResultsViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultsViewModel.swift; sourceTree = "<group>"; };
 		77F8EED51D08786F9C23B81B /* AppCommands.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppCommands.swift; sourceTree = "<group>"; };
 		7DCC39B863D3F04AED994BE2 /* AppUninstallerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppUninstallerView.swift; sourceTree = "<group>"; };
@@ -166,8 +172,10 @@
 		9FBA8EEF14858456B249D720 /* AppAITestDoubles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppAITestDoubles.swift; sourceTree = "<group>"; };
 		A046E273B746FD42A71A1E2A /* CleanupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupView.swift; sourceTree = "<group>"; };
 		A0CC7994FA9C9F6C9D92C149 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		A3CEDD8319AE38B0A2F74368 /* ExclusionRulesSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExclusionRulesSettingsView.swift; sourceTree = "<group>"; };
 		A52896A350655A275E591231 /* ResultsParentInclusionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultsParentInclusionTests.swift; sourceTree = "<group>"; };
 		A53A6EB86342FC2744BCC26B /* ScanViewModelLiveResultsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanViewModelLiveResultsTests.swift; sourceTree = "<group>"; };
+		A7CE3E35644EEA4D6ABCEE79 /* ExclusionRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExclusionRulesTests.swift; sourceTree = "<group>"; };
 		AB18E9D641824A4ACD7E93D8 /* ResultsSessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultsSessionTests.swift; sourceTree = "<group>"; };
 		AC18394D1E38D146610EF627 /* CleanupViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupViewModel.swift; sourceTree = "<group>"; };
 		ACFC513C3E67BC9E7224EC2C /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
@@ -315,6 +323,7 @@
 				CE420FFBFEE9D11D49EB9D70 /* ResultsSelectionDerived.swift */,
 				41B161703CF4EBA4D5DD8E20 /* ResultsView.swift */,
 				7126ADF6B0DC6C5B30DD6C40 /* ResultsViewModel.swift */,
+				0C97CCB8512FAF08A34348B4 /* ResultsViewModel+Exclusions.swift */,
 				8FEC0E912AD6AFCCBDF920D9 /* ResultsViewModel+ModuleSelection.swift */,
 			);
 			path = Results;
@@ -340,6 +349,7 @@
 				19968F6E83FD35200D2599C3 /* CleanupProgressTests.swift */,
 				EE92BB14672A63AFAC2AEF86 /* DiskVisualizationNavigationTests.swift */,
 				56F702D31DCE972E2F0C325F /* DuplicateFinderViewModelTests.swift */,
+				A7CE3E35644EEA4D6ABCEE79 /* ExclusionRulesTests.swift */,
 				FA9FED41A26B782C6643112D /* HomeToolCardTests.swift */,
 				5F360234F741088E16D73950 /* MainWindowFinderTests.swift */,
 				037286193BF66E98B5AD34BB /* MenuBarViewModelTests.swift */,
@@ -428,6 +438,8 @@
 				387EB677156DD71A64C0A36B /* AIPrivacyConsentStore.swift */,
 				09205986F2B94BC55260B2FF /* AISettingsView.swift */,
 				E8C557A3B1C4E2D1B23811F1 /* AISettingsViewModel.swift */,
+				A3CEDD8319AE38B0A2F74368 /* ExclusionRulesSettingsView.swift */,
+				6F54BD27F35CEC6EECAB0C2D /* ExclusionRulesViewModel.swift */,
 				E24975174C0F857A47FCD53A /* ProjectRootsSettingsView.swift */,
 				07B60ABBAA56743252A48D8D /* ProjectRootsSettingsViewModel.swift */,
 				3592EA475555DF4E2D0C9D9D /* SettingsNavigation.swift */,
@@ -609,6 +621,7 @@
 				8BBC0AC48B0A25F88A8864EE /* CleanupProgressTests.swift in Sources */,
 				A2BDBEC37AFEB9C802AAAA38 /* DiskVisualizationNavigationTests.swift in Sources */,
 				D19A7D266A9BB8DF055E362C /* DuplicateFinderViewModelTests.swift in Sources */,
+				56A19DD2045CA2A3475F51EC /* ExclusionRulesTests.swift in Sources */,
 				FFFE276838E5625B695CB227 /* HomeToolCardTests.swift in Sources */,
 				05C2D49AAD5FBE36910CC691 /* MainWindowFinderTests.swift in Sources */,
 				F31DD660F337665E4CDEB8B6 /* MenuBarViewModelTests.swift in Sources */,
@@ -657,6 +670,8 @@
 				EF23B14818014A9908864F70 /* DiskVisualizationViewModel.swift in Sources */,
 				DBC9813F27B831015370492F /* DuplicateFinderView.swift in Sources */,
 				B9795327C24D8190F274D489 /* DuplicateFinderViewModel.swift in Sources */,
+				C8FD52BF19E67639A3C3664A /* ExclusionRulesSettingsView.swift in Sources */,
+				98CF4042AFF5A40B0941AA3D /* ExclusionRulesViewModel.swift in Sources */,
 				23642BD35EE397E83EFB443A /* HomeToolCard.swift in Sources */,
 				126A3C90C27023A82A3BBFBF /* ItemRowView.swift in Sources */,
 				9099C13D7CE40389351A79AD /* LanguageManager.swift in Sources */,
@@ -674,6 +689,7 @@
 				877E67E86600EE30DB9CB1CD /* ProjectRootsSettingsViewModel.swift in Sources */,
 				A3FA9A26A056215AA5557B6A /* ResultsSelectionDerived.swift in Sources */,
 				7C7F2BF7CBC073E6FA032DB7 /* ResultsView.swift in Sources */,
+				C56406747B79B33B85047416 /* ResultsViewModel+Exclusions.swift in Sources */,
 				68DEAC63984C68735D7B1BBA /* ResultsViewModel+ModuleSelection.swift in Sources */,
 				608804E8C7C0EAC4C04430FD /* ResultsViewModel.swift in Sources */,
 				FD5EAF097FDF53C7A18E18AD /* ScanPermissionCoordinator.swift in Sources */,

@@ -27,6 +27,12 @@ struct SettingsView: View {
                 }
                 .tag(SettingsTab.projectRoots.rawValue)
 
+            ExclusionRulesSettingsView()
+                .tabItem {
+                    Label("排除规则", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .tag(SettingsTab.exclusions.rawValue)
+
             // VM 由 AppEnvironment 惰性持有，body 重算不会重建，
             // 正在输入的 API Key、连接状态、隐私弹窗状态得以保留。
             AISettingsView(viewModel: environment.aiSettingsViewModel)

@@ -4,6 +4,7 @@ enum SettingsTab: String {
     case appearance
     case language
     case projectRoots
+    case exclusions
     case ai
 }
 

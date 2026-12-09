@@ -70,7 +70,7 @@ struct ProductionResultSearchDebouncer: ResultSearchDebouncing {
 final class ResultsViewModel {
     static let analysisBatchSize = 10
 
-    private(set) var results: [ScanResult]
+    var results: [ScanResult]
     var selectedItemIDs: Set<UUID> {
         didSet { refreshSelectionDerived() }
     }
@@ -234,7 +234,7 @@ final class ResultsViewModel {
         replaceStoredItems(results.flatMap(\.items), selectingPaths: failedPaths)
     }
 
-    private func replaceStoredItems(
+    func replaceStoredItems(
         _ items: [CleanableItem],
         selectingPaths: Set<String>
     ) {

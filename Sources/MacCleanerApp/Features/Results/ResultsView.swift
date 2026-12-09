@@ -5,6 +5,7 @@ struct ResultsView: View {
     @Bindable var viewModel: ResultsViewModel
     let onClean: ([CleanableItem]) -> Void
     let onBack: () -> Void
+    var exclusions: ExclusionManager = .shared
 
     @State private var collapsedModules: Set<ModuleIdentifier> = []
     @State private var scrollTarget: ModuleIdentifier?
@@ -291,6 +292,7 @@ struct ResultsView: View {
                                 protectedZone: viewModel.protectedZone(for: item),
                                 isInformational: !viewModel.isSelectable(item)
                             )
+                            .contextMenu { ignoreMenu(for: item) }
                             .padding(.leading, SelectionCheckboxMetrics.resultsList.leadingInset)
                             .padding(.trailing, 20)
                             .padding(.vertical, 2)
@@ -300,6 +302,17 @@ struct ResultsView: View {
                     }
                 }
                 .background(Color(.textBackgroundColor))
+            }
+        }
+    }
+
+    private func ignoreMenu(for item: CleanableItem) -> some View {
+        Group {
+            Button("以后忽略此项") {
+                Task { try? await viewModel.ignoreItem(item, using: exclusions) }
+            }
+            Button("忽略此目录") {
+                Task { try? await viewModel.ignoreDirectory(of: item, using: exclusions) }
             }
         }
     }
@@ -481,6 +494,7 @@ struct ResultsView: View {
                                         protectedZone: viewModel.protectedZone(for: item),
                                         isInformational: !viewModel.isSelectable(item)
                                     )
+                                    .contextMenu { ignoreMenu(for: item) }
                                     .padding(.leading, SelectionCheckboxMetrics.resultsList.leadingInset)
                                     .padding(.trailing, 20)
                                     .padding(.vertical, 2)
