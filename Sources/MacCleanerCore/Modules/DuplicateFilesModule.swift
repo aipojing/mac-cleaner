@@ -1,4 +1,33 @@
+import Darwin
 import Foundation
+
+/// 测试用的一次 lstat 结果。生产扫描不构造它，fts 直接把 `stat` 交给记录函数。
+package struct DuplicateFileSnapshot: Sendable {
+    let path: String
+    let flags: UInt32
+    let device: UInt64
+    let inode: UInt64
+    let mode: mode_t
+    let logicalSize: Int64
+    let blocks: Int64
+    let linkCount: UInt64
+    let modificationTimeNanoseconds: Int64
+
+    func statValue() -> stat {
+        var fileStat = stat()
+        fileStat.st_flags = flags
+        fileStat.st_dev = dev_t(Int32(device))
+        fileStat.st_ino = ino_t(inode)
+        fileStat.st_mode = mode
+        fileStat.st_size = off_t(logicalSize)
+        fileStat.st_blocks = blkcnt_t(blocks)
+        fileStat.st_nlink = nlink_t(linkCount)
+        let seconds = modificationTimeNanoseconds / 1_000_000_000
+        let nanos = modificationTimeNanoseconds % 1_000_000_000
+        fileStat.st_mtimespec = timespec(tv_sec: time_t(seconds), tv_nsec: Int(nanos))
+        return fileStat
+    }
+}
 
 public struct DuplicateFilesModule: CleanerModule, Sendable {
     public let identifier = ModuleIdentifier.duplicateFiles
@@ -13,6 +42,9 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
     private let hashCache: FileHashCache?
     private let deleter: Deleter
     private let traversalExecutor: FileTraversalExecutor
+    /// 测试注入的枚举结果。生产扫描为 nil，走 fts。
+    /// 本机不能给普通临时文件设置 `SF_DATALESS`，测试用构造出的 stat 走同一条记录函数。
+    private let fileSnapshots: [DuplicateFileSnapshot]?
     /// 最近一次扫描的组记录，供 clean 做执行层不变量与漂移校验。
     private let scanRegistry = DuplicateScanRegistry()
 
@@ -42,7 +74,8 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
             identityProvider: identityProvider,
             hashCache: hashCache,
             deleter: deleter,
-            traversalExecutor: .shared
+            traversalExecutor: .shared,
+            fileSnapshots: nil
         )
     }
 
@@ -54,7 +87,8 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
         hashCache: FileHashCache? = nil,
         deleter: Deleter = Deleter(),
-        traversalExecutor: FileTraversalExecutor
+        traversalExecutor: FileTraversalExecutor,
+        fileSnapshots: [DuplicateFileSnapshot]? = nil
     ) {
         self.scanRoot = scanRoot
         self.minSize = minSize
@@ -64,6 +98,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         self.hashCache = hashCache
         self.deleter = deleter
         self.traversalExecutor = traversalExecutor
+        self.fileSnapshots = fileSnapshots
     }
 
     var usesSharedTraversalExecutor: Bool {
@@ -91,13 +126,14 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
 
         // Phase 1: fts 枚举，按逻辑大小分桶（内容相同必然大小相同）。
         // 占用一个文件任务许可，枚举与元数据来自同一次 lstat。
-        let sizeGroups = try await context.fileTaskLimiter.withPermit {
+        // SF_DATALESS 文件在这里被排除，不会进入后续抽样或全量哈希。
+        let grouping = try await context.fileTaskLimiter.withPermit {
             try await self.groupFilesBySize()
         }
 
         // Phase 2: 同大小桶内按 (device,inode) 合并物理对象；
         // 同 inode 硬链接不形成重复组（组必须包含 ≥2 个不同 inode）。
-        let buckets = Self.physicalObjectBuckets(from: sizeGroups)
+        let buckets = Self.physicalObjectBuckets(from: grouping.groups)
 
         // Phase 3: 首/中/尾三段抽样（最多各 64 KiB），hash 并发受限
         let sampledGroups = try await refineBySampledHash(buckets: buckets, context: context)
@@ -151,7 +187,8 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         return ScanResult(
             module: .duplicateFiles,
             items: items,
-            scanDuration: Date().timeIntervalSince(start)
+            scanDuration: Date().timeIntervalSince(start),
+            issues: Self.datalessIssues(count: grouping.datalessFileCount, root: scanRoot)
         )
     }
 
@@ -242,19 +279,78 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
 
     // MARK: - Phase 1: 大小分桶
 
-    private func groupFilesBySize() async throws -> [Int64: [FileMetadata]] {
-        try await traversalExecutor.run { cancellation in
+    private struct SizeGrouping: Sendable {
+        var groups: [Int64: [FileMetadata]] = [:]
+        var datalessFileCount: Int = 0
+    }
+
+    /// 未下载到本机的 iCloud 文件（`SF_DATALESS`）不参与大小分桶，因此也不会被读取。
+    static func participatesInComparison(_ fileStat: stat) -> Bool {
+        fileStat.st_flags & UInt32(SF_DATALESS) == 0
+    }
+
+    private static func record(
+        _ fileStat: stat,
+        path: String,
+        minSize: Int64,
+        into grouping: inout SizeGrouping
+    ) {
+        guard participatesInComparison(fileStat) else {
+            grouping.datalessFileCount += 1
+            return
+        }
+        let size = Int64(fileStat.st_size)
+        guard size >= minSize else { return }
+        grouping.groups[size, default: []].append(FileMetadata.fromStat(
+            path: path,
+            device: UInt64(fileStat.st_dev),
+            inode: UInt64(fileStat.st_ino),
+            mode: fileStat.st_mode,
+            logicalSize: size,
+            blocks: Int64(fileStat.st_blocks),
+            linkCount: UInt64(fileStat.st_nlink),
+            modificationTimeNanoseconds: Int64(fileStat.st_mtimespec.tv_sec) * 1_000_000_000
+                + Int64(fileStat.st_mtimespec.tv_nsec)
+        ))
+    }
+
+    private static func grouping(of snapshots: [DuplicateFileSnapshot], minSize: Int64) -> SizeGrouping {
+        var grouping = SizeGrouping()
+        for snapshot in snapshots {
+            record(snapshot.statValue(), path: snapshot.path, minSize: minSize, into: &grouping)
+        }
+        grouping.groups = grouping.groups.filter { $0.value.count >= 2 }
+        return grouping
+    }
+
+    private static func datalessIssues(count: Int, root: String) -> [ScanIssue] {
+        guard count > 0 else { return [] }
+        return [ScanIssue(
+            path: root,
+            reason: .dataless,
+            message: "\(count) 个未下载到本机的 iCloud 文件未参与比较"
+        )]
+    }
+
+    private func groupFilesBySize() async throws -> SizeGrouping {
+        if let fileSnapshots {
+            return Self.grouping(of: fileSnapshots, minSize: minSize)
+        }
+        let minimumSize = minSize
+        return try await traversalExecutor.run { cancellation in
             let cPath = scanRoot.withCString { strdup($0) }
-            guard let cPath else { return [:] }
+            guard let cPath else { return SizeGrouping() }
             defer { free(cPath) }
 
             let skipDirs = self.skipDirectories
 
             var paths: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
-            guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else { return [:] }
+            guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
+                return SizeGrouping()
+            }
             defer { fts_close(fts) }
 
-            var groups: [Int64: [FileMetadata]] = [:]
+            var grouping = SizeGrouping()
 
             while let entry = fts_read(fts) {
                 traversalExecutor.didReadTraversalEntry(cancellation)
@@ -270,27 +366,18 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
                 }
 
                 if entry.pointee.fts_info == FTS_F {
-                    let st = entry.pointee.fts_statp.pointee
-                    let size = Int64(st.st_size)
-                    guard size >= minSize else { continue }
                     let filePath = String(cString: entry.pointee.fts_path)
-                    let metadata = FileMetadata.fromStat(
+                    Self.record(
+                        entry.pointee.fts_statp.pointee,
                         path: filePath,
-                        device: UInt64(st.st_dev),
-                        inode: UInt64(st.st_ino),
-                        mode: st.st_mode,
-                        logicalSize: size,
-                        blocks: Int64(st.st_blocks),
-                        linkCount: UInt64(st.st_nlink),
-                        modificationTimeNanoseconds: Int64(st.st_mtimespec.tv_sec) * 1_000_000_000
-                            + Int64(st.st_mtimespec.tv_nsec)
+                        minSize: minimumSize,
+                        into: &grouping
                     )
-                    groups[size, default: []].append(metadata)
                 }
             }
 
-            // 只保留可能有重复的桶（>=2 个同大小文件）
-            return groups.filter { $0.value.count >= 2 }
+            grouping.groups = grouping.groups.filter { $0.value.count >= 2 }
+            return grouping
         }
     }
 

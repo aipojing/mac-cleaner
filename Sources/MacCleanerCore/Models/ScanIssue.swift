@@ -17,6 +17,8 @@ public struct ScanIssue: Sendable, Equatable, Codable {
         case runtimeUnavailable = "runtime-unavailable"
         /// 外部命令在时限内未完成（例如 docker daemon 卡住）
         case timedOut = "timed-out"
+        /// 文件尚未下载到本机（iCloud `SF_DATALESS`），已跳过内容读取
+        case dataless = "dataless"
     }
 
     public let path: String
