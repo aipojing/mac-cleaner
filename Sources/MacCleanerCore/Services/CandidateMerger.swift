@@ -25,26 +25,63 @@ public struct CandidateMerger: Sendable {
             groups[key]?.append(item)
         }
 
-        var merged = order.compactMap { key -> CleanableItem? in
-            guard let group = groups[key] else { return nil }
-            return mergeGroup(group, normalizedPath: key)
-        }
-
-        // 第二阶段：删除被目录候选完整覆盖的后代项。
-        // 例外（CandidateCoverage）：带 sub-artifact 标签、且覆盖它的
-        // 目录候选属于同一模块时保留该后代项（父子条目并存）。
-        let directories = merged.filter { Self.isDirectoryCandidate($0) }
-        if !directories.isEmpty {
-            merged.removeAll { item in
-                directories.contains { dir in
-                    dir.path != item.path
-                        && item.path.hasPrefix(dir.path + "/")
-                        && !CandidateCoverage.keepsDescendant(item, coveredBy: dir)
-                }
+        var merged: [CleanableItem] = []
+        merged.reserveCapacity(order.count)
+        for key in order {
+            guard let group = groups[key] else { continue }
+            if group.count == 1, group[0].path == key {
+                merged.append(group[0])
+            } else {
+                merged.append(mergeGroup(group, normalizedPath: key))
             }
         }
 
-        return merged
+        return Self.removingCoveredDirectories(from: merged)
+    }
+
+    /// 按路径排序后用祖先栈判断覆盖，避免对每个条目扫描全部目录候选。
+    /// 只排序下标，返回顺序与输入一致。
+    private static func removingCoveredDirectories(from items: [CleanableItem]) -> [CleanableItem] {
+        var drop = [Bool](repeating: false, count: items.count)
+        var ancestors: [Int] = []
+        var droppedAny = false
+        let order = items.indices.sorted { items[$0].path < items[$1].path }
+        for index in order {
+            let path = items[index].path
+            while let top = ancestors.last,
+                  path != items[top].path,
+                  !CandidateCoverage.isStrictDescendant(path, of: items[top].path) {
+                ancestors.removeLast()
+            }
+            if isCovered(items[index], by: ancestors, in: items) {
+                drop[index] = true
+                droppedAny = true
+            }
+            if isDirectoryCandidate(items[index]) {
+                ancestors.append(index)
+            }
+        }
+        guard droppedAny else { return items }
+        return items.indices.compactMap { drop[$0] ? nil : items[$0] }
+    }
+
+    /// 任一祖先目录覆盖该条目，且放行规则不成立时，条目应删除。
+    private static func isCovered(
+        _ item: CleanableItem,
+        by ancestors: [Int],
+        in items: [CleanableItem]
+    ) -> Bool {
+        guard let nearest = ancestors.last,
+              CandidateCoverage.isStrictDescendant(item.path, of: items[nearest].path) else {
+            return false
+        }
+        if !item.evidenceTags.contains(CandidateCoverage.subArtifactTag) {
+            return true
+        }
+        return ancestors.contains { index in
+            CandidateCoverage.isStrictDescendant(item.path, of: items[index].path)
+                && !CandidateCoverage.keepsDescendant(item, coveredBy: items[index])
+        }
     }
 
     /// 目录候选判定：身份明确为目录，或身份缺失（虚拟对象/读取失败）。
