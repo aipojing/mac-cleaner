@@ -1,5 +1,20 @@
 import MacCleanerCore
 
+enum ResultsKeyboardCommand: Equatable {
+    case focusSearch
+    case toggleCurrent
+    case selectVisible
+}
+
+enum ResultsKeyboardRouting {
+    static func command(key: Character, commandPressed: Bool) -> ResultsKeyboardCommand? {
+        if commandPressed, key == "f" || key == "F" { return .focusSearch }
+        if commandPressed, key == "a" || key == "A" { return .selectVisible }
+        if !commandPressed, key == " " { return .toggleCurrent }
+        return nil
+    }
+}
+
 extension ResultsViewModel {
     /// 搜索或筛选激活时，全选只改当前可见条目；否则仍作用于全部扫描结果。
     private var bulkSelectionScope: [CleanableItem] {
@@ -75,6 +90,17 @@ extension ResultsViewModel {
     /// 用户主动点击“全选可清理项”。只选择 Core 批量资格与本地可执行性
     /// 检查都通过的项，不依据 AI 结论或静态推荐。筛选激活时只加入可见项，
     /// 不清除当前看不见的已选条目。
+    /// 空格切换当前行。不可勾选的条目保持原状。
+    func toggleCurrentItem(_ item: CleanableItem?) {
+        guard let item else { return }
+        toggleItem(item)
+    }
+
+    /// Cmd+A 沿用当前可见范围的全选，不清除看不见的勾选。
+    func selectVisibleItems() {
+        selectAllEligible()
+    }
+
     func selectAllEligible() {
         let eligibleIDs = CleanupSelectionPolicy.selectAll(
             from: bulkSelectionScope,

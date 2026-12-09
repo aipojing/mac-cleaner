@@ -10,6 +10,8 @@ struct ResultsView: View {
     @State private var collapsedModules: Set<ModuleIdentifier> = []
     @State private var scrollTarget: ModuleIdentifier?
     @State private var isSidebarCollapsed = false
+    @State private var currentItemID: UUID?
+    @FocusState private var searchFieldFocused: Bool
 
     /// 没有候选的模块不进入侧栏、筛选和分组。失败记录留在摘要页。
     /// “只看已选”时再去掉没有勾选的模块。
@@ -40,6 +42,12 @@ struct ResultsView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: isSidebarCollapsed)
+        .background { keyboardShortcuts }
+        .onKeyPress(.space) {
+            guard !searchFieldFocused else { return .ignored }
+            toggleCurrentRow()
+            return .handled
+        }
         .task {
             // 只读本地 AI 缓存，不触发网络请求
             await viewModel.loadCachedAssessments()
@@ -55,6 +63,7 @@ struct ResultsView: View {
                     .foregroundStyle(.secondary)
                 TextField("搜索名称、路径、标签或 AI 结论…", text: $viewModel.searchText)
                     .textFieldStyle(.plain)
+                    .focused($searchFieldFocused)
                 if !viewModel.searchText.isEmpty {
                     Button {
                         viewModel.searchText = ""
@@ -296,6 +305,8 @@ struct ResultsView: View {
                             .padding(.leading, SelectionCheckboxMetrics.resultsList.leadingInset)
                             .padding(.trailing, 20)
                             .padding(.vertical, 2)
+                            .background(rowHighlight(item))
+                            .onTapGesture { currentItemID = item.id }
 
                             Divider().padding(.leading, SelectionCheckboxMetrics.resultsList.contentLeading)
                         }
@@ -303,6 +314,40 @@ struct ResultsView: View {
                 }
                 .background(Color(.textBackgroundColor))
             }
+        }
+    }
+
+    private var keyboardShortcuts: some View {
+        Group {
+            Button("") { searchFieldFocused = true }
+                .keyboardShortcut("f", modifiers: .command)
+                .labelsHidden()
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+            Button("") { viewModel.selectVisibleItems() }
+                .keyboardShortcut("a", modifiers: .command)
+                .labelsHidden()
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
+    }
+
+    private func rowHighlight(_ item: CleanableItem) -> Color {
+        item.id == currentItemID ? Color.accentColor.opacity(0.12) : Color.clear
+    }
+
+    private func toggleCurrentRow() {
+        let item = currentRows.first { $0.id == currentItemID } ?? currentRows.first
+        currentItemID = item?.id
+        viewModel.toggleCurrentItem(item)
+    }
+
+    private var currentRows: [CleanableItem] {
+        if viewModel.isSearchActive {
+            return viewModel.displayedItems(viewModel.visibleItems)
+        }
+        return groupedResults.flatMap { result in
+            viewModel.displayedItems(viewModel.orderedItems(for: result))
         }
     }
 
@@ -498,6 +543,8 @@ struct ResultsView: View {
                                     .padding(.leading, SelectionCheckboxMetrics.resultsList.leadingInset)
                                     .padding(.trailing, 20)
                                     .padding(.vertical, 2)
+                                    .background(rowHighlight(item))
+                                    .onTapGesture { currentItemID = item.id }
 
                                     Divider().padding(.leading, SelectionCheckboxMetrics.resultsList.contentLeading)
                                 }
