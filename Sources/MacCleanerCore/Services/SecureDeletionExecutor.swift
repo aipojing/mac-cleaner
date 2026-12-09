@@ -474,67 +474,6 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         return freed
     }
 
-    /// Moves every entry out of the directory controlled by the target into a
-    /// separate, held quarantine directory before deleting it. A process that
-    /// only retained the target directory fd can still add an old-name entry,
-    /// but cannot exchange the quarantined final name that is actually unlinked.
-    private func recursivelyDeleteChildren(
-        directoryFD: Int32,
-        quarantineFD: Int32
-    ) throws -> Int64 {
-        var freed: Int64 = 0
-        for childName in try fileSystem.childNames(directoryFD: directoryFD) {
-            let childIdentity = try fileSystem.identity(parentFD: directoryFD, name: childName)
-            let quarantineName = try isolate(
-                parentFD: directoryFD,
-                name: childName,
-                expectedIdentity: childIdentity,
-                quarantineFD: quarantineFD,
-                invokeChildHook: true
-            )
-            do {
-                freed += try deleteIsolated(
-                    quarantineFD: quarantineFD,
-                    quarantineName: quarantineName,
-                    originalName: childName,
-                    expectedIdentity: childIdentity,
-                    isRoot: false
-                )
-            } catch {
-                if var recovery = error as? RecoveryBundleRequired {
-                    recovery.entries.append(RecoveryEntry(
-                        name: quarantineName,
-                        identity: childIdentity
-                    ))
-                    throw recovery
-                }
-
-                let originalRestoreError: Error?
-                do {
-                    try restoreIsolatedEntry(
-                        quarantineFD: quarantineFD,
-                        quarantineName: quarantineName,
-                        parentFD: directoryFD,
-                        originalName: childName,
-                        expectedIdentity: childIdentity
-                    )
-                    originalRestoreError = nil
-                } catch let restoreError {
-                    originalRestoreError = restoreError
-                }
-
-                guard let restoreError = originalRestoreError else { throw error }
-                throw RecoveryBundleRequired(
-                    cause: error,
-                    restoreError: restoreError,
-                    entries: [RecoveryEntry(name: quarantineName, identity: childIdentity)],
-                    quarantine: nil
-                )
-            }
-        }
-        return freed
-    }
-
     private func isolate(
         parentFD: Int32,
         name: String,
@@ -626,10 +565,10 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
             guard try fileSystem.identity(directoryFD: directoryFD) == currentIdentity else {
                 throw SecureDeletionStateError.identityChanged
             }
-            let childFreed = try recursivelyDeleteChildren(
-                directoryFD: directoryFD,
-                quarantineFD: quarantineFD
-            )
+            let childFreed = try SecureDeletionSubtreeRemover(
+                fileSystem: fileSystem,
+                hooks: hooks
+            ).removeChildren(directoryFD: directoryFD)
             guard try fileSystem.identity(
                 parentFD: quarantineFD,
                 name: quarantineName
@@ -1038,7 +977,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
     }
 }
 
-private enum SecureDeletionStateError: Error {
+enum SecureDeletionStateError: Error {
     case identityChanged
     case trashDidNotRemoveItem
 }

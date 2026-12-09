@@ -21,6 +21,19 @@ struct POSIXSecureDeletionFileSystem: SecureDeletionFileSystem {
         return Self.identity(from: status)
     }
 
+    func entryFacts(parentFD: Int32, name: String) throws -> SecureDeletionEntryFacts {
+        let status = try stat(parentFD: parentFD, name: name)
+        let identity = Self.identity(from: status)
+        let allocated = identity.kind == .regularFile
+            ? max(0, Int64(status.st_blocks)) * 512
+            : 0
+        return SecureDeletionEntryFacts(
+            identity: identity,
+            linkCount: UInt64(status.st_nlink),
+            allocatedBytes: allocated
+        )
+    }
+
     func identity(directoryFD: Int32) throws -> FileIdentity {
         var status = Darwin.stat()
         guard fstat(directoryFD, &status) == 0 else {
@@ -172,6 +185,77 @@ struct POSIXSecureDeletionFileSystem: SecureDeletionFileSystem {
             throw Self.error(operation: "readdir", path: "fd:\(directoryFD)")
         }
         return names.sorted()
+    }
+
+    /// 根对象已经隔离之后的子树删除。不排序、不改名，直接 `fstatat` + `unlinkat`。
+    func removeTreeContents(directoryFD: Int32) throws -> Int64 {
+        let names = try listedNames(directoryFD: directoryFD)
+        var freed: Int64 = 0
+        for name in names {
+            freed += try removeListedEntry(directoryFD: directoryFD, name: name)
+        }
+        return freed
+    }
+
+    private func listedNames(directoryFD: Int32) throws -> [String] {
+        let duplicateFD = dup(directoryFD)
+        guard duplicateFD >= 0 else {
+            throw Self.error(operation: "dup", path: "fd:\(directoryFD)")
+        }
+        guard lseek(duplicateFD, 0, SEEK_SET) != -1 else {
+            let capturedError = errno
+            _ = Darwin.close(duplicateFD)
+            throw SecureDeletionFileSystemError(
+                operation: "lseek",
+                path: "fd:\(directoryFD)",
+                code: capturedError
+            )
+        }
+        guard let directory = fdopendir(duplicateFD) else {
+            let capturedError = errno
+            _ = Darwin.close(duplicateFD)
+            throw SecureDeletionFileSystemError(
+                operation: "fdopendir",
+                path: "fd:\(directoryFD)",
+                code: capturedError
+            )
+        }
+        defer { closedir(directory) }
+
+        var names: [String] = []
+        errno = 0
+        while let entry = readdir(directory) {
+            let name = withUnsafePointer(to: &entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name != "." && name != ".." {
+                names.append(name)
+            }
+            errno = 0
+        }
+        guard errno == 0 else {
+            throw Self.error(operation: "readdir", path: "fd:\(directoryFD)")
+        }
+        return names
+    }
+
+    private func removeListedEntry(directoryFD: Int32, name: String) throws -> Int64 {
+        let status = try stat(parentFD: directoryFD, name: name)
+        let entryKind = Self.kind(for: status.st_mode)
+        if entryKind == .directory {
+            let childFD = try openDirectory(parentFD: directoryFD, name: name)
+            defer { close(childFD) }
+            let nested = try removeTreeContents(directoryFD: childFD)
+            try unlink(parentFD: directoryFD, name: name, removeDirectory: true)
+            return nested + max(0, Int64(status.st_blocks)) * 512
+        }
+        let bytes = entryKind == .regularFile && status.st_nlink == 1
+            ? max(0, Int64(status.st_blocks)) * 512
+            : 0
+        try unlink(parentFD: directoryFD, name: name, removeDirectory: false)
+        return bytes
     }
 
     private func stat(parentFD: Int32, name: String) throws -> Darwin.stat {
