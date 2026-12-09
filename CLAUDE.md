@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-macOS 磁盘清理工具（中文 UI），提供 **SwiftUI 桌面应用** 和 **CLI** 两个入口。扫描开发者缓存、Xcode 产物、iOS 模拟器、AI 工具缓存、应用缓存、项目构建产物和大文件，按风险等级分类展示，用户选择后执行删除。
+macOS 磁盘清理工具（中文 UI），提供 **SwiftUI 桌面应用** 和 **CLI** 两个入口。扫描开发者缓存、Xcode 产物、iOS 模拟器、AI 工具缓存、应用缓存、项目构建产物和大文件，列出候选后由用户选择并执行删除。
 
 ## Build & Test Commands
 
@@ -17,7 +17,7 @@ swift run mac-cleaner clean --dry-run --all --yes  # Preview cleanup (excludes l
 swift run mac-cleaner scan --modules project-artifacts --project-root ~/code  # Project build artifacts
 swift run mac-cleaner clean --project-artifacts --stale-days 7 --incremental-only --dry-run
 swift test                       # Run all Swift Testing suites
-swift test --filter RiskLevelTests  # Run a single test suite
+swift test --filter CleaningProfileTests  # Run a single test suite
 swift test --enable-code-coverage   # Tests with coverage
 ```
 
@@ -37,7 +37,7 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 `CleanerModule` 协议是核心抽象 — 每个清理类别实现 `scan()` → `ScanResult` 和 `clean(items:dryRun:)` → `CleanupReport`。模块通过 `ModuleRegistry` 注册，用 `ModuleIdentifier` 枚举标识（raw value 如 `"dev-caches"`, `"simulators"` 用于 CLI）。
 
-**风险模型**: `RiskLevel` 三级分类 — `.safe`（可放心删）、`.moderate`（小心删除）、`.destructive`（不建议删除，需二次确认）。每个 `CleanableItem` 必须有 `detail`（删除后果说明），默认取自 `RiskLevel.consequenceHint`。
+**选择与说明**: 没有 `RiskLevel`，也没有按 `.destructive` 做二次确认。能否勾选、能否进入批量清理由 `CleanupSelectionPolicy` 决定。风险文字来自用户主动发起的 AI 分析（`AIRiskLevel`），不会因此自动勾选。
 
 **Services**: `DiskScanner`（文件系统遍历）、`Deleter`（删除，支持 trash/永久，删除后验证）、`ProcessRunner`（异步 shell 执行，任务取消时终止子进程并立即返回；`UnavailableShellExecutor` 供隔离运行把命令一律视为不可用；`TimeoutShellExecutor` 给只读扫描命令加时限，超时抛 `ShellCommandTimeoutError` 且不等待被包装的调用，prune/clean 类命令不加短时限）、`ExclusionManager`（排除规则持久化与过滤）、`PermissionDiagnostic`（FDA/目录权限探测）。
 
@@ -57,13 +57,13 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 **删除策略与 home**: 各模块的 `clean` 都用 `Deleter(policyCatalog: DeletionPolicyCatalog(home: home, …))` 按自身 home 生成策略（Android 同时传入注入的环境变量），`MAC_CLEANER_HOME` 隔离运行可以清理夹具条目。
 
-**清理方案**: `CleaningProfile` 定义模块组合 + 风险过滤策略，内置 4 个方案（开发环境瘦身/发版前清理/仅安全项/日志清理）。`ProfileManager` 持久化用户自定义方案。CLI 支持 `--profile` 参数。
+**清理方案**: `CleaningProfile` 只筛选模块，不按风险过滤条目。内置 3 个方案：开发环境瘦身、发版前清理、日志清理。`ProfileManager` 持久化用户自定义方案。CLI 支持 `--profile` 参数。
 
 **定时扫描**: `ScheduledScanService` 只做后台周期扫描。低空间判断在菜单栏每 5 分钟的磁盘监控里，同一次低空间只通知一次；设置页可改开关、周期、阈值和是否通知。菜单栏「查看」直接打开 24 小时内的后台结果，更旧则提示重扫。`MenuBarViewModel` 展示可用空间。应用启动时 `ApplicationLaunch` 调用 `start()`，菜单栏弹窗出现时再调用一次；`start()` 幂等。
 
 **项目构建产物**: `ProjectArtifactsModule`（`project-artifacts`）按 `ProjectArtifactRules`（目录名 + 同级清单/内部标记证据）识别 `target`、`node_modules`、`.venv` 等可重建目录；`ProjectArtifactDiscovery` 每个扫描根一次 fts，命中即 `FTS_SKIP`。扫描根由 `ProjectRootStore`（`project-roots.json`，默认主目录）提供，CLI `--project-root` 覆盖本次运行，非法根记入 `ScanResult.issues`。Rust `incremental` 以带 `sub-artifact` 标签的子条目与父 `target` 并存，覆盖规则集中在 `CandidateCoverage`（合并、统计、清理三处共用）。`CleanableItem.lastActivityDate` 供 `clean --stale-days` 筛选（`ProjectArtifactSelection`）。`--all` 与内置方案不包含本模块；删除为永久删除，删除前重新匹配规则，允许根等于生效扫描根。
 
-**用户规则包**: `RulesProvider` 加载 `~/.config/maccleaner/rules.d/*.json`，用户规则优先级最高。
+**用户规则包**: 源码里没有 `RulesProvider`，也不从 `~/.config/maccleaner/rules.d` 加载规则。用户能持久化的是上面的排除规则。
 
 **API Key**: 生产环境的 `AppEnvironment.production()` 使用 `KeychainAPIKeyStore`。`APIKeyLegacyMigration` 在启动时把偏好里的旧 Key 写入钥匙串并删除明文；写入失败则保留旧值，下次再试。钥匙串里已有 Key 时不覆盖，只删除明文副本。`UserDefaultsAPIKeyStore` 仍留给明确不使用钥匙串的调用方。
 
@@ -75,10 +75,10 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 SwiftUI macOS 14+ 应用，使用 `@Observable` ViewModels：
 - **ScanViewModel**: 状态机 idle → scanning → done/failed
-- **ResultsViewModel**: 管理选择状态，`.destructive` 项勾选时触发二次确认弹窗；`scanIssues(for:)` 供模块标题显示“N 处未能读取”。搜索或筛选激活时，全选、取消全选和模块全选只改当前可见条目，按钮文案为“全选当前结果（N）”
+- **ResultsViewModel**: 管理选择状态。没有按风险等级弹出的二次确认。`scanIssues(for:)` 供模块标题显示“N 处未能读取”。搜索或筛选激活时，全选、取消全选和模块全选只改当前可见条目，按钮文案为“全选当前结果（N）”。结果页支持 Command-F 聚焦搜索、空格切换当前行、Command-A 全选当前可见的可批量条目。
 - **CleanupViewModel**: 删除进度和结果。单个模块抛错或找不到模块时，该模块条目记为失败并继续，最后进入完成态并写一次历史；`.failed` 不用于中途失败。
 
-App 流程: FDA 权限检查 → 模块选择 → 扫描 → 结果展示（sidebar + detail）→ 确认 → 执行删除。
+App 流程: FDA 权限检查 → 首页固定扫描全部标准模块（没有模块勾选）→ 扫描 → 结果展示（sidebar + detail）→ 确认 → 执行删除。
 
 ## Key Conventions
 
