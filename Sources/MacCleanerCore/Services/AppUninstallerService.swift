@@ -77,6 +77,7 @@ public actor AppUninstallerService {
     private let configuredApplicationRoots: [String]
     private let identityProvider: any FileIdentityProviding
     private let executor: any SecureDeletionExecuting
+    private let runningApplications: any RunningApplicationQuerying
     private let finishWaiterHook: (@Sendable (UUID) async -> Void)?
     private let refreshStepHook: (@Sendable (RefreshStep, UUID) async -> Void)?
     private let lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)?
@@ -92,7 +93,8 @@ public actor AppUninstallerService {
         scanner: DiskScanner = DiskScanner(),
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
         homeDirectory: String = DiskScanner.homeDirectory,
-        executor: any SecureDeletionExecuting = SecureDeletionExecutor()
+        executor: any SecureDeletionExecuting = SecureDeletionExecutor(),
+        runningApplications: any RunningApplicationQuerying = IdleRunningApplicationQuery()
     ) {
         _ = scanner // 旧参数仅保留源码兼容；扫描已迁移到会话级 stores。
         let applicationRoots = ApplicationCatalogStore.defaultRoots(homeDirectory: homeDirectory)
@@ -114,6 +116,7 @@ public actor AppUninstallerService {
         self.configuredApplicationRoots = applicationRoots.map(identityProvider.resolvedPath)
         self.identityProvider = identityProvider
         self.executor = executor
+        self.runningApplications = runningApplications
         self.finishWaiterHook = nil
         self.refreshStepHook = nil
         self.lifecycleObserver = nil
@@ -130,7 +133,8 @@ public actor AppUninstallerService {
         finishWaiterHook: (@Sendable (UUID) async -> Void)? = nil,
         refreshStepHook: (@Sendable (RefreshStep, UUID) async -> Void)? = nil,
         lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)? = nil,
-        executor: any SecureDeletionExecuting = SecureDeletionExecutor()
+        executor: any SecureDeletionExecuting = SecureDeletionExecutor(),
+        runningApplications: any RunningApplicationQuerying = IdleRunningApplicationQuery()
     ) {
         self.catalogStore = catalogStore
         self.residualSnapshotStore = residualSnapshotStore
@@ -140,6 +144,7 @@ public actor AppUninstallerService {
         )
         self.identityProvider = identityProvider
         self.executor = executor
+        self.runningApplications = runningApplications
         self.finishWaiterHook = finishWaiterHook
         self.refreshStepHook = refreshStepHook
         self.lifecycleObserver = lifecycleObserver
@@ -467,6 +472,21 @@ public actor AppUninstallerService {
         residualItems: [ResidualItem],
         mode: UninstallMode = .application
     ) async -> UninstallReport {
+        if runningApplications.isRunning(bundlePath: app.path) {
+            return UninstallReport(
+                appName: app.name,
+                appRemoved: false,
+                residualsRemoved: 0,
+                appFailure: FailedItem(
+                    path: app.path,
+                    error: "应用正在运行，请先退出",
+                    reason: .fileInUse,
+                    expectedSize: app.bundleSize
+                ),
+                residualFailures: skippedResiduals(residualItems),
+                bytesMovedToTrash: 0
+            )
+        }
         let report = makeUninstallReport(app: app, residualItems: residualItems, mode: mode)
         if report.appRemoved || report.residualsRemoved > 0 {
             await refreshApplications()

@@ -754,6 +754,142 @@ struct AppUninstallerRaceTests {
         #expect(cache.savedResidualLabels == ["fresh-residual"])
     }
 
+    @Test("后台扫描完成后保留仍然存在且可勾选的残留")
+    func finishScanKeepsResidualsThatRemainSelectable() async {
+        let app = makeApp("com.example.keep-selection")
+        let kept = residualItem(path: "/tmp/keep-selection/kept.plist", inode: 11, size: 10)
+        let dropped = residualItem(path: "/tmp/keep-selection/dropped.plist", inode: 12, size: 20)
+        let cached = AppResidualFiles(groups: [
+            ResidualGroup(id: "cached", label: "cached", items: [kept, dropped]),
+        ])
+        let fresh = AppResidualFiles(groups: [
+            ResidualGroup(id: "fresh", label: "fresh", items: [kept]),
+        ])
+        let cache = InMemorySnapshotCache(initial: makeSnapshot(
+            apps: [app],
+            residualsByKey: [app.catalogKey: cached]
+        ))
+        let service = ControlledApplicationScanService()
+        let recorder = ScanStateRecorder()
+        let viewModel = AppUninstallerViewModel(
+            service: service,
+            iconProvider: ImmediateTestApplicationIconProvider(),
+            snapshotCache: cache
+        ) { event in
+            await recorder.record(event)
+        }
+
+        viewModel.loadApps()
+        await recorder.waitUntil { $0.contains(.diskCacheShown) }
+        viewModel.selectApp(app)
+        viewModel.toggleResidual(kept)
+        viewModel.toggleResidual(dropped)
+        #expect(viewModel.selectedResidualPaths == [kept.path, dropped.path])
+
+        await service.waitUntilRequestCount(1)
+        await service.finish(
+            makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: fresh]),
+            request: 1
+        )
+        await waitForCompletion(recorder)
+
+        #expect(viewModel.selectedResidualPaths == [kept.path])
+    }
+
+    @Test("卸载中离开页面后报告仍然送达")
+    func endSessionDuringUninstallKeepsReport() async throws {
+        let app = makeApp("com.example.leave-uninstall")
+        let residuals = makeResiduals(label: "leave")
+        let service = GatedUninstallApplicationScanService(
+            initial: makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: residuals]),
+            report: failedReport(for: app)
+        )
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+        viewModel.loadApps()
+        await waitForCompletion(recorder)
+        viewModel.selectApp(app)
+        let item = try #require(viewModel.residuals?.groups.first?.items.first)
+        viewModel.toggleResidual(item)
+
+        let uninstallTask = try #require(viewModel.uninstall())
+        await service.waitUntilUninstallStarted()
+        viewModel.endSession()
+        await service.releaseUninstall()
+        await uninstallTask.value
+
+        #expect(viewModel.report != nil)
+    }
+
+    @Test("父子同时勾选时已选大小等于父项，卸载不提交子项")
+    func selectedParentCoversChildSizeAndUninstall() async throws {
+        let app = makeApp("com.example.parent-child")
+        let parent = residualItem(path: "/tmp/parent-child/parent", inode: 21, size: 100)
+        let child = residualItem(path: "/tmp/parent-child/parent/child", inode: 22, size: 40)
+        let residuals = AppResidualFiles(groups: [
+            ResidualGroup(id: "files", label: "files", items: [parent, child]),
+        ])
+        let service = RecordingResidualUninstallService(
+            snapshot: makeSnapshot(apps: [app], residualsByKey: [app.catalogKey: residuals])
+        )
+        let recorder = ScanStateRecorder()
+        let viewModel = makeViewModel(service: service, recorder: recorder)
+        viewModel.loadApps()
+        await waitForCompletion(recorder)
+        viewModel.selectApp(app)
+        viewModel.toggleResidual(parent)
+        viewModel.toggleResidual(child)
+
+        #expect(viewModel.residuals?.groups.flatMap(\.items).count == 2)
+        #expect(viewModel.selectedResidualSize == 100)
+
+        let task = try #require(viewModel.uninstall())
+        await task.value
+        let submitted = await service.submittedPaths
+        #expect(submitted == [parent.path])
+        #expect(viewModel.report?.residualFailures.contains { $0.reason == .notFound } == false)
+    }
+
+    @Test("运行中的确认文案提供退出并卸载")
+    func runningConfirmationOffersQuit() {
+        let running = UninstallConfirmation.make(appName: "Example", isRunning: true)
+        #expect(running.title == "应用正在运行，请先退出")
+        #expect(running.confirmTitle == "退出并卸载")
+        #expect(running.offersQuit)
+
+        let idle = UninstallConfirmation.make(appName: "Example", isRunning: false)
+        #expect(idle.title == "确认卸载")
+        #expect(idle.confirmTitle == "卸载并清理残留")
+        #expect(!idle.offersQuit)
+    }
+
+    @Test("退出等待超时后不视为已退出")
+    func quitGateStopsWhenApplicationStaysRunning() async {
+        let clock = AdvancingClock()
+        let gate = RunningApplicationQuitGate(timeout: .seconds(5), poll: .seconds(1))
+        var requestedQuit = false
+        let quit = await gate.didQuit(
+            isRunning: { true },
+            requestQuit: { requestedQuit = true },
+            sleep: { _ in },
+            now: { clock.next() }
+        )
+        #expect(requestedQuit)
+        #expect(!quit)
+    }
+
+    private func residualItem(path: String, inode: UInt64, size: Int64) -> ResidualItem {
+        ResidualItem(
+            path: path,
+            name: (path as NSString).lastPathComponent,
+            size: size,
+            fileIdentity: FileIdentity(device: 1, inode: inode, kind: .directory),
+            ownership: .exclusive,
+            associatedApplicationKeys: [],
+            evidence: []
+        )
+    }
+
     private func makeViewModel(
         service: any AppUninstalling,
         recorder: ScanStateRecorder
@@ -778,6 +914,57 @@ struct AppUninstallerRaceTests {
             appRemoved: false,
             residualsRemoved: 0,
             failures: 1,
+            bytesMovedToTrash: 0
+        )
+    }
+}
+
+private final class AdvancingClock: @unchecked Sendable {
+    private let start = ContinuousClock.now
+    private var calls = 0
+
+    func next() -> ContinuousClock.Instant {
+        calls += 1
+        return calls == 1 ? start : start.advanced(by: .seconds(5))
+    }
+}
+
+private actor RecordingResidualUninstallService: AppUninstalling {
+    private let snapshot: ApplicationScanSnapshot
+    private(set) var submittedPaths: [String] = []
+
+    init(snapshot: ApplicationScanSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    func scanApplications(
+        onEvent: (@Sendable (ApplicationScanEvent) -> Void)?
+    ) async -> ApplicationScanSnapshot {
+        snapshot.catalog.applications.forEach { onEvent?(.discovered($0)) }
+        return snapshot
+    }
+
+    func refreshApplications() async {}
+
+    func findResiduals(for app: InstalledApp) async -> AppResidualFiles {
+        snapshot.residuals.residuals(for: app.catalogKey)
+    }
+
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
+        submittedPaths = residualItems.map(\.path)
+        let failures = residualItems.filter { $0.path.hasSuffix("/child") }.map {
+            FailedItem(path: $0.path, error: "文件不存在", reason: .notFound, expectedSize: $0.size)
+        }
+        return UninstallReport(
+            appName: app.name,
+            appRemoved: true,
+            residualsRemoved: residualItems.count - failures.count,
+            appFailure: nil,
+            residualFailures: failures,
             bytesMovedToTrash: 0
         )
     }

@@ -181,6 +181,7 @@ struct AppUninstallerView: View {
                 Image(systemName: "chevron.backward")
             }
             .buttonStyle(.plain)
+            .disabled(viewModel.isUninstalling)
 
             Image(systemName: "trash")
                 .foregroundStyle(.red)
@@ -523,6 +524,7 @@ struct AppUninstallerView: View {
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
             Button(role: .destructive) {
+                viewModel.refreshRunningState()
                 showConfirm = true
             } label: {
                 if viewModel.isUninstalling {
@@ -537,14 +539,36 @@ struct AppUninstallerView: View {
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .disabled(viewModel.isUninstalling)
-            .confirmationDialog("确认卸载", isPresented: $showConfirm) {
-                Button("卸载并清理残留", role: .destructive) {
+            .confirmationDialog(
+                UninstallConfirmation.make(
+                    appName: app.name,
+                    isRunning: viewModel.selectedAppIsRunning
+                ).title,
+                isPresented: $showConfirm
+            ) {
+                let confirmation = UninstallConfirmation.make(
+                    appName: app.name,
+                    isRunning: viewModel.selectedAppIsRunning
+                )
+                Button(confirmation.confirmTitle, role: .destructive) {
                     showConfirm = false
-                    viewModel.uninstall()
+                    if confirmation.offersQuit {
+                        viewModel.quitAndUninstall()
+                    } else {
+                        viewModel.uninstall()
+                    }
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将移除 \(app.name) 及选中的残留文件到废纸篓\n可从废纸篓恢复")
+                Text(UninstallConfirmation.make(
+                    appName: app.name,
+                    isRunning: viewModel.selectedAppIsRunning
+                ).message)
+            }
+            if let message = viewModel.uninstallBlockedMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
             }
         }
         .padding(16)
