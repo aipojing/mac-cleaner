@@ -24,7 +24,7 @@ enum AIToolDataFixture {
     }
 
     static func statusCommand(_ home: TemporaryHome, _ checkout: String) -> String {
-        "git --no-optional-locks -C \(home.path(checkout)) status --porcelain"
+        "git --no-optional-locks -C \(home.path(checkout)) status --porcelain --ignored"
     }
 
     static func stubbedGitShell(_ home: TemporaryHome) -> MockShellExecutor {
