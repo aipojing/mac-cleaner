@@ -64,7 +64,8 @@ final class AppEnvironment {
     }
 
     static func production() -> AppEnvironment {
-        let keyStore = UserDefaultsAPIKeyStore()
+        let keyStore = KeychainAPIKeyStore()
+        APIKeyLegacyMigration.migrate(into: keyStore)
         let configurationStore = UserDefaultsDeepSeekConfigurationStore()
         let cache = AIAssessmentCache()
         let client = DeepSeekAssessmentClient(

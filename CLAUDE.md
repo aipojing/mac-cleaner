@@ -65,6 +65,8 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 **用户规则包**: `RulesProvider` 加载 `~/.config/maccleaner/rules.d/*.json`，用户规则优先级最高。
 
+**API Key**: 生产环境的 `AppEnvironment.production()` 使用 `KeychainAPIKeyStore`。`APIKeyLegacyMigration` 在启动时把偏好里的旧 Key 写入钥匙串并删除明文；写入失败则保留旧值，下次再试。钥匙串里已有 Key 时不覆盖，只删除明文副本。`UserDefaultsAPIKeyStore` 仍留给明确不使用钥匙串的调用方。
+
 ### CLI Layer (`Sources/MacCleanerCLI/`)
 
 三个子命令（`scan`, `clean`, `list`；`MAC_CLEANER_HOME` 对 `scan`/`clean` 生效）+ 默认 `InteractiveCommand`（TUI 箭头键选择列表）。`clean --yes` 仍打印每条路径、大小和去向，只跳过确认提问；`--yes --dry-run` 的预览文本与不带 `--yes` 的试运行相同。多模块清理由 `ModuleCleanupBatch` 按 `ModuleIdentifier.allCases` 执行；单个模块抛错时该模块条目记为失败并继续，`clean` 在汇总后仍以非零退出码结束。TUI 组件：`ANSIStyle`、`SelectionList`、`TableRenderer`、`ProgressBar`、`ConfirmationPrompt`。
