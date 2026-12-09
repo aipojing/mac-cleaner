@@ -134,22 +134,18 @@ struct ContentView: View {
                 screen = .summary
             }
         }
-        .confirmationDialog(
-            "确认清理",
-            isPresented: $showCleanConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("开始清理（\(SizeFormatter.format(bytes: totalPendingSize))）", role: .destructive) {
-                cleanupVM.reset()
-                cleanupVM.clean(items: pendingCleanItems)
-                showCleanup = true
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text(CleanupAccountingCopy.confirmationMessage(
-                count: pendingCleanItems.count,
-                sizeText: SizeFormatter.format(bytes: totalPendingSize)
-            ))
+        .sheet(isPresented: $showCleanConfirm) {
+            CleanupConfirmationSheet(
+                items: pendingCleanItems,
+                allKnownItems: resultsVM?.allItems ?? pendingCleanItems,
+                onConfirm: {
+                    showCleanConfirm = false
+                    cleanupVM.reset()
+                    cleanupVM.clean(items: pendingCleanItems)
+                    showCleanup = true
+                },
+                onCancel: { showCleanConfirm = false }
+            )
         }
         .onAppear {
             onScanRequested = {
@@ -163,15 +159,6 @@ struct ContentView: View {
                 applyFinishedCleanup()
             }
         }
-    }
-
-    private var totalPendingSize: Int64 {
-        // 与结果页同一口径：按 (device, inode) 去重，
-        // 未集齐全部硬链接路径的对象不计入预计回收
-        PhysicalSizeCalculator.estimatedReclaimableBytes(
-            selected: pendingCleanItems,
-            allKnownItems: resultsVM?.allItems ?? pendingCleanItems
-        )
     }
 
     private func rescan() {
