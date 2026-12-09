@@ -6,6 +6,7 @@ struct ContentView: View {
     @Binding var onScanRequested: () -> Void
     @Binding var newScanDisabled: Bool
     let environment: AppEnvironment
+    var scheduledResults: ScheduledResultHandoff?
 
     @State private var screen: Screen = .scan
     @State private var scanVM = ScanViewModel()
@@ -36,6 +37,21 @@ struct ContentView: View {
             aiService: environment.aiService,
             subjectFactory: environment.subjectFactory
         ))
+        self.scheduledResults = nil
+    }
+
+    init(
+        onScanRequested: Binding<() -> Void>,
+        newScanDisabled: Binding<Bool>,
+        environment: AppEnvironment,
+        scheduledResults: ScheduledResultHandoff
+    ) {
+        self.init(
+            onScanRequested: onScanRequested,
+            newScanDisabled: newScanDisabled,
+            environment: environment
+        )
+        self.scheduledResults = scheduledResults
     }
 
     enum Screen: Equatable {
@@ -193,11 +209,39 @@ struct ContentView: View {
         } message: {
             Text("当前扫描或已勾选的结果会被丢弃。")
         }
+        .onChange(of: scheduledResults?.generation) { _, _ in
+            guard let results = scheduledResults?.results else { return }
+            adoptScheduledResults(results)
+        }
+        .alert("结果已超过 24 小时", isPresented: Binding(
+            get: { scheduledResults?.promptRescan ?? false },
+            set: { scheduledResults?.promptRescan = $0 }
+        )) {
+            Button("重新扫描") { requestScan(.standard) }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("后台扫描结果已过期，需要重新扫描后才能查看。")
+        }
         .sheet(isPresented: $showCleanup) {
             CleanupView(viewModel: cleanupVM) {
                 showCleanup = false
                 applyFinishedCleanup()
             }
+        }
+    }
+
+    /// 菜单栏「查看」交出 24 小时内的后台结果，不启动新的磁盘扫描。
+    private func adoptScheduledResults(_ results: [ScanResult]) {
+        scanVM.results = results
+        resultsVM = ResultsViewModel(
+            results: results,
+            aiService: environment.aiService,
+            subjectFactory: environment.subjectFactory
+        )
+        let wasScanning = scanVM.isScanning
+        screen = .results
+        if !wasScanning {
+            scanVM.phase = .done
         }
     }
 

@@ -5,6 +5,7 @@ enum SettingsTab: String {
     case language
     case projectRoots
     case exclusions
+    case scheduledScan
     case ai
 }
 

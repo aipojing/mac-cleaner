@@ -33,6 +33,12 @@ struct SettingsView: View {
                 }
                 .tag(SettingsTab.exclusions.rawValue)
 
+            ScheduledScanSettingsView()
+                .tabItem {
+                    Label("定时扫描", systemImage: "clock.arrow.circlepath")
+                }
+                .tag(SettingsTab.scheduledScan.rawValue)
+
             // VM 由 AppEnvironment 惰性持有，body 重算不会重建，
             // 正在输入的 API Key、连接状态、隐私弹窗状态得以保留。
             AISettingsView(viewModel: environment.aiSettingsViewModel)

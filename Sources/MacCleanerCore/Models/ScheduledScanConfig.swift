@@ -60,6 +60,22 @@ public struct ScheduledScanConfig: Codable, Sendable {
         )
     }
 
+    public func withSettings(
+        enabled: Bool,
+        intervalSeconds: Int,
+        lowSpaceThresholdPercent: Double,
+        notifyOnLowSpace: Bool
+    ) -> ScheduledScanConfig {
+        ScheduledScanConfig(
+            enabled: enabled,
+            intervalSeconds: intervalSeconds,
+            lowSpaceThresholdPercent: lowSpaceThresholdPercent,
+            notifyOnLowSpace: notifyOnLowSpace,
+            lastScanDate: lastScanDate,
+            lastScanCandidateBytes: lastScanCandidateBytes
+        )
+    }
+
     public func withEnabled(_ enabled: Bool) -> ScheduledScanConfig {
         ScheduledScanConfig(
             enabled: enabled,

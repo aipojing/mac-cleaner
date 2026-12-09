@@ -1,6 +1,6 @@
 import Foundation
 
-/// 定时扫描服务：后台周期扫描 + 低磁盘空间检测
+/// 定时扫描服务：后台周期扫描。低空间通知由菜单栏的磁盘监控负责。
 public actor ScheduledScanService {
     public static let shared = ScheduledScanService()
 
@@ -98,9 +98,6 @@ public actor ScheduledScanService {
             return
         }
         commitCompletedScan(results)
-        if config.notifyOnLowSpace {
-            await checkLowDiskSpace()
-        }
     }
 
     /// 测试入口：扫描指定模块、应用统一排除过滤并记录候选统计。
@@ -146,43 +143,6 @@ public actor ScheduledScanService {
         saveConfig()
     }
 
-    private func checkLowDiskSpace() async {
-        let monitor = DiskSpaceMonitor.shared
-        await monitor.refresh()
-        guard let info = await monitor.current else { return }
-
-        if info.freePercent < config.lowSpaceThresholdPercent {
-            await sendLowSpaceNotification(
-                freeSpace: info.formattedFree,
-                candidateBytes: lastScanCandidateBytes
-            )
-        }
-    }
-
-    private func sendLowSpaceNotification(freeSpace: String, candidateBytes: Int64) async {
-        #if canImport(UserNotifications)
-        let center = UNUserNotificationCenter.current()
-        let settings = await center.notificationSettings()
-
-        if settings.authorizationStatus != .authorized {
-            let granted = (try? await center.requestAuthorization(options: [.alert, .badge])) ?? false
-            guard granted else { return }
-        }
-
-        let content = UNMutableNotificationContent()
-        content.title = "磁盘空间不足"
-        content.body = "剩余 \(freeSpace)，发现候选占用空间 \(SizeFormatter.format(bytes: candidateBytes))"
-        content.sound = .default
-
-        let request = UNNotificationRequest(
-            identifier: "low-space-\(Date().timeIntervalSince1970)",
-            content: content,
-            trigger: nil
-        )
-        try? await center.add(request)
-        #endif
-    }
-
     // MARK: - 持久化
 
     private func saveConfig() {
@@ -208,7 +168,3 @@ public actor ScheduledScanService {
         return "\(home)/Library/Application Support/MacCleaner/scheduled-scan.json"
     }
 }
-
-#if canImport(UserNotifications)
-import UserNotifications
-#endif

@@ -20,18 +20,26 @@ struct MacCleanerApp: App {
     @State private var languageManager = LanguageManager.shared
     @State private var scanAction: () -> Void = {}
     @State private var newScanDisabled = false
+    @State private var scheduledResults = ScheduledResultHandoff()
 
     var body: some Scene {
         Window("DevClean", id: "main") {
             ContentView(
                 onScanRequested: $scanAction,
                 newScanDisabled: $newScanDisabled,
-                environment: environment
+                environment: environment,
+                scheduledResults: scheduledResults
             )
                 .background(MainWindowTagger())
                 .tint(themeManager.accentColor)
                 .environment(\.locale, languageManager.effectiveLocale)
-                .task { _ = ApplicationLaunch(menuBarViewModel: menuBarVM) }
+                .task {
+                    menuBarVM.onShowCachedResults = { results in
+                        scheduledResults.present(results)
+                    }
+                    menuBarVM.onPromptRescan = { scheduledResults.promptRescan = true }
+                    _ = ApplicationLaunch(menuBarViewModel: menuBarVM)
+                }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 900, height: 600)

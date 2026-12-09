@@ -59,7 +59,7 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 **清理方案**: `CleaningProfile` 定义模块组合 + 风险过滤策略，内置 4 个方案（开发环境瘦身/发版前清理/仅安全项/日志清理）。`ProfileManager` 持久化用户自定义方案。CLI 支持 `--profile` 参数。
 
-**定时扫描**: `ScheduledScanService` 后台周期扫描 + `UserNotifications` 低磁盘通知。`MenuBarViewModel` 展示可回收空间。应用启动时 `ApplicationLaunch` 调用 `start()`，菜单栏弹窗出现时再调用一次；`start()` 幂等。
+**定时扫描**: `ScheduledScanService` 只做后台周期扫描。低空间判断在菜单栏每 5 分钟的磁盘监控里，同一次低空间只通知一次；设置页可改开关、周期、阈值和是否通知。菜单栏「查看」直接打开 24 小时内的后台结果，更旧则提示重扫。`MenuBarViewModel` 展示可用空间。应用启动时 `ApplicationLaunch` 调用 `start()`，菜单栏弹窗出现时再调用一次；`start()` 幂等。
 
 **项目构建产物**: `ProjectArtifactsModule`（`project-artifacts`）按 `ProjectArtifactRules`（目录名 + 同级清单/内部标记证据）识别 `target`、`node_modules`、`.venv` 等可重建目录；`ProjectArtifactDiscovery` 每个扫描根一次 fts，命中即 `FTS_SKIP`。扫描根由 `ProjectRootStore`（`project-roots.json`，默认主目录）提供，CLI `--project-root` 覆盖本次运行，非法根记入 `ScanResult.issues`。Rust `incremental` 以带 `sub-artifact` 标签的子条目与父 `target` 并存，覆盖规则集中在 `CandidateCoverage`（合并、统计、清理三处共用）。`CleanableItem.lastActivityDate` 供 `clean --stale-days` 筛选（`ProjectArtifactSelection`）。`--all` 与内置方案不包含本模块；删除为永久删除，删除前重新匹配规则，允许根等于生效扫描根。
 
