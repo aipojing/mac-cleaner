@@ -128,8 +128,16 @@ final class CleanupViewModel {
     var state: State = .idle
     /// 最近一次完成的模块报告。结果页据此去掉已成功清理的条目。
     private(set) var completedReports: [CleanupReport] = []
+    /// 试运行时每个条目的处理说明。
+    private(set) var previewLines: [CleanupPreviewLine] = []
+    /// 已处理条目数对应的进度，供测试核对 0.25、0.5、0.75、1。
+    private(set) var progressSamples: [Double] = []
+    /// 同步观察已处理条目数。测试在第 3 条时调用 `stop()`。
+    var onProcessedCount: (@MainActor (Int) -> Void)?
     private let history: CleanupHistoryStore
     private let exclusions: any ExclusionManaging
+    private var cleanTask: Task<Void, Never>?
+    private var stopRequested = false
 
     init(
         history: CleanupHistoryStore = .shared,
@@ -141,12 +149,18 @@ final class CleanupViewModel {
 
     func clean(items: [CleanableItem], dryRun: Bool = false) {
         guard !items.isEmpty else { return }
-
+        cleanTask?.cancel()
         state = .cleaning(progress: 0, current: "")
         let modules = ModuleRegistry.allModules()
-        Task {
+        cleanTask = Task {
             await runClean(items: items, dryRun: dryRun, modules: modules)
         }
+    }
+
+    /// 停止在条目之间生效。当前条目由执行器收尾，尚未开始的条目标为未执行。
+    func stop() {
+        stopRequested = true
+        CleanupInterrupt.shared.interrupt()
     }
 
     /// 测试可等待的清理入口。规则文件不可用时进入 `.failed` 且不写历史。
@@ -156,6 +170,12 @@ final class CleanupViewModel {
         dryRun: Bool,
         modules: [any CleanerModule]
     ) async {
+        stopRequested = false
+        CleanupInterrupt.shared.reset()
+        progressSamples = []
+        previewLines = []
+        defer { CleanupInterrupt.shared.reset() }
+
         let prepared: ModuleCleanupBatch.CleanupPreparation
         do {
             prepared = try await ModuleCleanupBatch.prepare(items: items, exclusions: exclusions)
@@ -163,25 +183,126 @@ final class CleanupViewModel {
             state = .failed(error.localizedDescription)
             return
         }
-        let work = ModuleCleanupBatch.entries(items: prepared.items, modules: modules)
-        var reports = ModuleCleanupBatch.excludedReports(for: prepared.excluded, dryRun: dryRun)
-        reports.reserveCapacity(reports.count + work.count)
-        for (index, entry) in work.enumerated() {
-            state = .cleaning(
-                progress: Double(index + 1) / Double(work.count),
-                current: entry.displayName
-            )
-            let result = await entry.execute(dryRun: dryRun)
-            reports.append(result.report)
+        let reports = await cleanEntries(
+            items: items,
+            prepared: prepared,
+            dryRun: dryRun,
+            modules: modules
+        )
+        if dryRun {
+            previewLines = CleanupPreviewLine.make(items: items, reports: reports)
         }
-
         await history.record(reports: reports, dryRun: dryRun)
         completedReports = reports
         state = .done(summary: CleanupSummary(reports: reports, dryRun: dryRun))
     }
 
     func reset() {
+        cleanTask?.cancel()
+        cleanTask = nil
+        stopRequested = false
+        CleanupInterrupt.shared.reset()
         state = .idle
         completedReports = []
+        previewLines = []
+        progressSamples = []
+    }
+
+    private func cleanEntries(
+        items: [CleanableItem],
+        prepared: ModuleCleanupBatch.CleanupPreparation,
+        dryRun: Bool,
+        modules: [any CleanerModule]
+    ) async -> [CleanupReport] {
+        let work = ModuleCleanupBatch.entries(items: prepared.items, modules: modules)
+        var reports = ModuleCleanupBatch.excludedReports(for: prepared.excluded, dryRun: dryRun)
+        let total = max(prepared.items.count, 1)
+        let counter = CleanupProgressCounter()
+        let report: @Sendable (String, Int, Int) -> Void = { name, _, _ in
+            let processed = counter.next()
+            let fraction = Double(processed) / Double(total)
+            // 模块的 clean 会离开主线程。停止必须在回调返回前生效，
+            // 否则下一条目已经开始。主线程空闲时同步切回去。
+            let apply = {
+                MainActor.assumeIsolated {
+                    self.noteProgress(fraction, name: name, processed: processed)
+                }
+            }
+            if Thread.isMainThread {
+                apply()
+            } else {
+                DispatchQueue.main.sync(execute: apply)
+            }
+        }
+        await CleanupItemProgress.$current.withValue(report) {
+            for entry in work {
+                if stopRequested || CleanupInterrupt.shared.isInterrupted {
+                    reports.append(Self.notStarted(entry, dryRun: dryRun))
+                    continue
+                }
+                let result = await entry.execute(dryRun: dryRun)
+                reports.append(result.report)
+            }
+        }
+        return reports
+    }
+
+    private func noteProgress(_ fraction: Double, name: String, processed: Int) {
+        progressSamples.append(fraction)
+        state = .cleaning(progress: fraction, current: name)
+        onProcessedCount?(processed)
+    }
+
+    private static func notStarted(
+        _ entry: ModuleCleanupBatch.Entry,
+        dryRun: Bool
+    ) -> CleanupReport {
+        CleanupReport(
+            module: entry.identifier,
+            failedItems: entry.items.map {
+                FailedItem(
+                    path: $0.path,
+                    error: "清理已中断，此项未开始",
+                    reason: .unknown,
+                    expectedSize: $0.size
+                )
+            },
+            dryRun: dryRun
+        )
+    }
+}
+
+struct CleanupPreviewLine: Identifiable, Equatable {
+    let path: String
+    let message: String
+    var id: String { path }
+
+    static func make(items: [CleanableItem], reports: [CleanupReport]) -> [CleanupPreviewLine] {
+        let failures = Dictionary(reports.flatMap(\.failedItems).map { ($0.path, $0.error) }, uniquingKeysWith: { first, _ in first })
+        let handled = Set(reports.flatMap(\.deletedItems).map(\.path))
+        return items.map { item in
+            if let error = failures[item.path] {
+                return CleanupPreviewLine(path: item.path, message: "不会处理：\(error)")
+            }
+            if handled.contains(item.path) {
+                return CleanupPreviewLine(
+                    path: item.path,
+                    message: "将\(CleanupDispositionCatalog.disposition(of: item).title)"
+                )
+            }
+            return CleanupPreviewLine(path: item.path, message: "未执行")
+        }
+    }
+}
+
+private final class CleanupProgressCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    func next() -> Int {
+        lock.lock()
+        defer { lock.unlock() }
+        count += 1
+        return count
     }
 }

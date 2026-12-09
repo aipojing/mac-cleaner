@@ -6,6 +6,7 @@ struct CleanupConfirmationSheet: View {
     let items: [CleanableItem]
     let allKnownItems: [CleanableItem]
     let onConfirm: () -> Void
+    let onPreview: () -> Void
     let onCancel: () -> Void
 
     @State private var acknowledged = false
@@ -28,6 +29,7 @@ struct CleanupConfirmationSheet: View {
                 Button("取消", action: onCancel)
                     .keyboardShortcut(.cancelAction)
                 Spacer()
+                Button("预览") { onPreview() }
                 Button("开始清理") { onConfirm() }
                     .keyboardShortcut(.defaultAction)
                     .buttonStyle(.borderedProminent)

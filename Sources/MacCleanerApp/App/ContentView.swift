@@ -144,6 +144,12 @@ struct ContentView: View {
                     cleanupVM.clean(items: pendingCleanItems)
                     showCleanup = true
                 },
+                onPreview: {
+                    showCleanConfirm = false
+                    cleanupVM.reset()
+                    cleanupVM.clean(items: pendingCleanItems, dryRun: true)
+                    showCleanup = true
+                },
                 onCancel: { showCleanConfirm = false }
             )
         }

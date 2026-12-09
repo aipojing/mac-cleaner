@@ -45,6 +45,9 @@ struct CleanupView: View {
             Text("正在处理: \(current)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            Button("停止") { viewModel.stop() }
+                .buttonStyle(.bordered)
         }
     }
 
@@ -111,6 +114,10 @@ struct CleanupView: View {
                 }
             }
 
+            if summary.dryRun && !viewModel.previewLines.isEmpty {
+                previewList
+            }
+
             // 成功/失败统计
             if summary.failureCount > 0 {
                 VStack(spacing: 8) {
@@ -173,6 +180,24 @@ struct CleanupView: View {
             }
             .buttonStyle(.borderedProminent)
         }
+    }
+
+    private var previewList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(viewModel.previewLines) { line in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(shortenPath(line.path))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(line.message)
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.caption2)
+                }
+            }
+        }
+        .frame(maxHeight: 140)
     }
 
     private func failureReasonsSummary(summary: CleanupSummary) -> some View {

@@ -46,7 +46,11 @@ public struct Deleter: Sendable {
                 ))
                 continue
             }
-            onProgress?(item.displayName, index + 1, total)
+            if let onProgress {
+                onProgress(item.displayName, index + 1, total)
+            } else {
+                CleanupItemProgress.report(item.displayName, completed: index + 1, total: total)
+            }
 
             let target: DeletionGuard.ValidatedTarget
             switch validate(item, with: guardrail, delegatedSubtrees: policy.delegatedSubtrees) {
