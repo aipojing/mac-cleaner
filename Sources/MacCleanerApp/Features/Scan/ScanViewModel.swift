@@ -45,6 +45,11 @@ final class ScanViewModel {
     )
 
     var phase: Phase = .idle
+
+    var isScanning: Bool {
+        if case .scanning = phase { return true }
+        return false
+    }
     var selectedModuleIDs = standardModuleIDs
     var results: [ScanResult] = []
     var completedModules: [ModuleIdentifier] = []

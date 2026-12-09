@@ -4,6 +4,8 @@ import MacCleanerCore
 struct ScanView: View {
     @Bindable var viewModel: ScanViewModel
     var onNavigate: ((String) -> Void)?
+    var onRequestStandardScan: (() -> Void)?
+    var onRequestLargeFileScan: ((Int64) -> Void)?
     @AppStorage(LargeFileThreshold.storageKey) private var largeFileMinimumSizeMB = LargeFileThreshold.default.rawValue
     @State private var showsLargeFileThresholdPicker = false
 
@@ -54,7 +56,11 @@ struct ScanView: View {
             }
 
             Button {
-                viewModel.startStandardScan()
+                if let onRequestStandardScan {
+                    onRequestStandardScan()
+                } else {
+                    viewModel.startStandardScan()
+                }
             } label: {
                 Text("开始扫描")
                     .font(.title3)
@@ -291,7 +297,11 @@ struct ScanView: View {
                 Button {
                     largeFileMinimumSizeMB = threshold.rawValue
                     showsLargeFileThresholdPicker = false
-                    startLargeFileScan(with: threshold)
+                    if let onRequestLargeFileScan {
+                        onRequestLargeFileScan(threshold.minimumAllocatedSize)
+                    } else {
+                        startLargeFileScan(with: threshold)
+                    }
                 } label: {
                     HStack {
                         Text("扫描 \(threshold.displayName) 以上的文件")

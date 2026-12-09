@@ -278,6 +278,9 @@ final class ResultsViewModel {
         selectedItemIDs.count
     }
 
+    /// 为真时列表只显示当前已勾选的条目。
+    var showsSelectedOnly = false
+
     /// 全部候选的物理占用。结果列表变化时算一次。
     var totalSize: Int64 {
         itemTotals.totalSize

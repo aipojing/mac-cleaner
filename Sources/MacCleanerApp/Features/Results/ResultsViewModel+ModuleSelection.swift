@@ -95,6 +95,16 @@ extension ResultsViewModel {
         selectedItemIDs.subtract(bulkSelectionScope.map(\.id))
     }
 
+    /// 清空全部勾选，包括搜索筛掉的条目和手动勾选的受限条目。
+    func clearSelection() {
+        selectedItemIDs.removeAll()
+    }
+
+    func displayedItems(_ items: [CleanableItem]) -> [CleanableItem] {
+        guard showsSelectedOnly else { return items }
+        return items.filter { selectedItemIDs.contains($0.id) }
+    }
+
     func isSelected(_ item: CleanableItem) -> Bool {
         selectedItemIDs.contains(item.id)
     }

@@ -19,10 +19,15 @@ struct MacCleanerApp: App {
     @State private var themeManager = ThemeManager.shared
     @State private var languageManager = LanguageManager.shared
     @State private var scanAction: () -> Void = {}
+    @State private var newScanDisabled = false
 
     var body: some Scene {
         Window("DevClean", id: "main") {
-            ContentView(onScanRequested: $scanAction, environment: environment)
+            ContentView(
+                onScanRequested: $scanAction,
+                newScanDisabled: $newScanDisabled,
+                environment: environment
+            )
                 .background(MainWindowTagger())
                 .tint(themeManager.accentColor)
                 .environment(\.locale, languageManager.effectiveLocale)
@@ -31,7 +36,7 @@ struct MacCleanerApp: App {
         .windowResizability(.contentMinSize)
         .defaultSize(width: 900, height: 600)
         .commands {
-            AppCommands(scanAction: $scanAction)
+            AppCommands(scanAction: $scanAction, newScanDisabled: $newScanDisabled)
         }
 
         Settings {

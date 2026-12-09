@@ -3,6 +3,7 @@ import MacCleanerCore
 
 struct ContentView: View {
     @Binding var onScanRequested: () -> Void
+    @Binding var newScanDisabled: Bool
     let environment: AppEnvironment
 
     @State private var screen: Screen = .scan
@@ -11,6 +12,8 @@ struct ContentView: View {
     @State private var cleanupVM = CleanupViewModel()
     @State private var showCleanup = false
     @State private var showCleanConfirm = false
+    @State private var showScanConfirm = false
+    @State private var pendingScan: PendingScan?
     @State private var pendingCleanItems: [CleanableItem] = []
     @State private var appUninstallerVM = AppUninstallerViewModel(
         snapshotCache: ApplicationScanSnapshotCacheStore()
@@ -19,8 +22,13 @@ struct ContentView: View {
     @State private var diskVizVM = DiskVisualizationViewModel()
     @State private var activityMonitorVM: ActivityMonitorViewModel
 
-    init(onScanRequested: Binding<() -> Void>, environment: AppEnvironment) {
+    init(
+        onScanRequested: Binding<() -> Void>,
+        newScanDisabled: Binding<Bool>,
+        environment: AppEnvironment
+    ) {
         _onScanRequested = onScanRequested
+        _newScanDisabled = newScanDisabled
         self.environment = environment
         _activityMonitorVM = State(initialValue: ActivityMonitorViewModel(
             aiService: environment.aiService,
@@ -43,32 +51,36 @@ struct ContentView: View {
         Group {
             switch screen {
             case .scan:
-                ScanView(viewModel: scanVM, onNavigate: { key in
-                    switch key {
-                    case "appUninstaller": screen = .appUninstaller
-                    case "duplicateFinder": screen = .duplicateFinder
-                    case "diskVisualization": screen = .diskVisualization
-                    case "activityMonitor": screen = .activityMonitor
-                    case "aiSettings": screen = .aiSettings
-                    default: break
-                    }
-                })
+                ScanView(
+                    viewModel: scanVM,
+                    onNavigate: { key in
+                        switch key {
+                        case "appUninstaller": screen = .appUninstaller
+                        case "duplicateFinder": screen = .duplicateFinder
+                        case "diskVisualization": screen = .diskVisualization
+                        case "activityMonitor": screen = .activityMonitor
+                        case "aiSettings": screen = .aiSettings
+                        default: break
+                        }
+                    },
+                    onRequestStandardScan: { requestScan(.standard) },
+                    onRequestLargeFileScan: { requestScan(.largeFiles($0)) }
+                )
 
             case .summary:
                 ScanSummaryView(
                     results: scanVM.results,
                     onViewDetails: {
-                        resultsVM = ResultsViewModel(
-                            results: scanVM.results,
-                            aiService: environment.aiService,
-                            subjectFactory: environment.subjectFactory
-                        )
+                        resultsVM = ResultsDetailReuse.viewModel(existing: resultsVM) {
+                            ResultsViewModel(
+                                results: scanVM.results,
+                                aiService: environment.aiService,
+                                subjectFactory: environment.subjectFactory
+                            )
+                        }
                         screen = .results
                     },
-                    onRescan: {
-                        rescan()
-                        scanVM.startStandardScan()
-                    },
+                    onRescan: { requestScan(.standard) },
                     onNavigate: { key in
                         switch key {
                         case "appUninstaller": screen = .appUninstaller
@@ -154,10 +166,16 @@ struct ContentView: View {
             )
         }
         .onAppear {
-            onScanRequested = {
-                rescan()
-                scanVM.startStandardScan()
-            }
+            onScanRequested = { requestScan(.standard) }
+            refreshNewScanLock()
+        }
+        .onChange(of: showCleanup) { _, _ in refreshNewScanLock() }
+        .onChange(of: cleanupVM.state) { _, _ in refreshNewScanLock() }
+        .confirmationDialog("开始新的扫描？", isPresented: $showScanConfirm, titleVisibility: .visible) {
+            Button("开始扫描", role: .destructive) { performPendingScan() }
+            Button("取消", role: .cancel) { pendingScan = nil }
+        } message: {
+            Text("当前扫描或已勾选的结果会被丢弃。")
         }
         .sheet(isPresented: $showCleanup) {
             CleanupView(viewModel: cleanupVM) {
@@ -165,6 +183,42 @@ struct ContentView: View {
                 applyFinishedCleanup()
             }
         }
+    }
+
+    private func requestScan(_ kind: PendingScan) {
+        pendingScan = kind
+        switch ScanRequestGate.decision(
+            hasSelection: (resultsVM?.selectedCount ?? 0) > 0,
+            isScanning: scanVM.isScanning
+        ) {
+        case .start:
+            performPendingScan()
+        case .needsConfirmation:
+            showScanConfirm = true
+        }
+    }
+
+    private func performPendingScan() {
+        let kind = pendingScan ?? .standard
+        pendingScan = nil
+        showScanConfirm = false
+        rescan()
+        switch kind {
+        case .standard:
+            scanVM.startStandardScan()
+        case .largeFiles(let minimum):
+            scanVM.startLargeFileScan(minimumAllocatedSize: minimum)
+        }
+    }
+
+    private func refreshNewScanLock() {
+        let cleaning: Bool
+        if case .cleaning = cleanupVM.state {
+            cleaning = true
+        } else {
+            cleaning = false
+        }
+        newScanDisabled = showCleanup || cleaning
     }
 
     private func rescan() {
@@ -190,5 +244,35 @@ struct ContentView: View {
 
     static func screenWhenReturningFromTool(phase: ScanViewModel.Phase) -> Screen {
         phase == .done ? .summary : .scan
+    }
+}
+
+enum PendingScan: Equatable {
+    case standard
+    case largeFiles(Int64)
+}
+
+enum ScanRequestDecision: Equatable {
+    case start
+    case needsConfirmation
+}
+
+enum ScanRequestGate {
+    static func decision(hasSelection: Bool, isScanning: Bool) -> ScanRequestDecision {
+        if hasSelection || isScanning {
+            return .needsConfirmation
+        }
+        return .start
+    }
+}
+
+enum ResultsDetailReuse {
+    @MainActor
+    static func viewModel(
+        existing: ResultsViewModel?,
+        make: () -> ResultsViewModel
+    ) -> ResultsViewModel {
+        if let existing { return existing }
+        return make()
     }
 }

@@ -11,8 +11,13 @@ struct ResultsView: View {
     @State private var isSidebarCollapsed = false
 
     /// 没有候选的模块不进入侧栏、筛选和分组。失败记录留在摘要页。
+    /// “只看已选”时再去掉没有勾选的模块。
     private var groupedResults: [ScanResult] {
-        ScanSummaryPresentation(results: viewModel.results).populatedResults
+        let populated = ScanSummaryPresentation(results: viewModel.results).populatedResults
+        guard viewModel.showsSelectedOnly else { return populated }
+        return populated.filter { result in
+            result.items.contains { viewModel.isSelected($0) }
+        }
     }
 
     var body: some View {
@@ -265,7 +270,7 @@ struct ResultsView: View {
             } else {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        ForEach(viewModel.visibleItems) { item in
+                        ForEach(viewModel.displayedItems(viewModel.visibleItems)) { item in
                             ItemRowView(
                                 item: item,
                                 isSelected: viewModel.isSelected(item),
@@ -353,6 +358,18 @@ struct ResultsView: View {
                 .disabled(viewModel.unanalyzedCount == 0)
                 .help("每次最多分析 10 项；也可点击每一行的“AI 分析”单独检查")
             }
+
+            if viewModel.selectedCount > 0 {
+                Button("清空选择") {
+                    viewModel.clearSelection()
+                }
+                .controlSize(.small)
+            }
+
+            Button(viewModel.showsSelectedOnly ? "查看全部" : "只看已选") {
+                viewModel.showsSelectedOnly.toggle()
+            }
+            .controlSize(.small)
 
             Button(viewModel.selectAllButtonTitle) {
                 viewModel.selectAllEligible()
@@ -443,7 +460,7 @@ struct ResultsView: View {
                     ForEach(groupedResults, id: \.module) { result in
                         Section {
                             if !collapsedModules.contains(result.module) {
-                                ForEach(viewModel.orderedItems(for: result)) { item in
+                                ForEach(viewModel.displayedItems(viewModel.orderedItems(for: result))) { item in
                                     ItemRowView(
                                         item: item,
                                         isSelected: viewModel.isSelected(item),
