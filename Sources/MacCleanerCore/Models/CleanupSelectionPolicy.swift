@@ -45,6 +45,16 @@ public enum CleanupSelectionPolicy {
         !item.evidenceTags.contains(ContainerRuntimeItem.informationalTag)
     }
 
+    /// 执行前的本地可执行性。虚拟运行时条目没有文件身份，但仍可执行；
+    /// 有文件身份且不是符号链接的普通条目可执行；其余不可执行。
+    public static func isExecutable(_ item: CleanableItem) -> Bool {
+        if ContainerRuntimeItem.reference(of: item) != nil {
+            return true
+        }
+        guard let identity = item.fileIdentity else { return false }
+        return identity.kind != .symbolicLink
+    }
+
     /// 不具备批量资格、只能在图形界面逐项确认的条目说明（命令行跳过提示用）。
     public static func guiOnlyItemsDescription(for module: ModuleIdentifier) -> String {
         switch module {

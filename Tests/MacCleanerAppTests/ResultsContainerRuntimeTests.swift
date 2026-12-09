@@ -92,4 +92,60 @@ struct ResultsContainerRuntimeTests {
         viewModel.sortMode = .size
         #expect(viewModel.orderedItems(for: result).map(\.path) == ["/tmp/b", "/tmp/c", "/tmp/a"])
     }
+
+    @Test("构建缓存没有文件身份，仍会被全选本模块选中")
+    func moduleSelectAllIncludesBuildCache() {
+        let buildCache = CleanableItem(
+            path: ContainerRuntimeItem.path(context: "default", action: .buildCache),
+            displayName: "构建缓存",
+            size: 1_000,
+            category: .docker,
+            subcategory: ContainerRuntimeItem.subcategoryPrefix + ContainerPruneAction.buildCache.rawValue,
+            evidenceTags: ["container", "docker", "build-cache"]
+        )
+        let viewModel = makeViewModel([buildCache])
+
+        viewModel.toggleModule(.docker)
+
+        #expect(buildCache.fileIdentity == nil)
+        #expect(viewModel.isSelected(buildCache))
+    }
+
+    @Test("符号链接和无身份的普通文件不能勾选")
+    func toggleRefusesNonExecutableFiles() {
+        let link = CleanableItem(
+            path: "/tmp/results-link",
+            displayName: "link",
+            size: 10,
+            category: .developerCaches,
+            fileIdentity: FileIdentity(device: 1, inode: 19, kind: .symbolicLink)
+        )
+        let plain = CleanableItem(
+            path: "/tmp/results-plain",
+            displayName: "plain",
+            size: 10,
+            category: .developerCaches
+        )
+        let viewModel = ResultsViewModel(
+            results: [ScanResult(module: .developerCaches, items: [link, plain])],
+            aiService: RecordingAIService()
+        )
+
+        viewModel.toggleItem(link)
+        viewModel.toggleItem(plain)
+
+        #expect(!CleanupSelectionPolicy.isExecutable(link))
+        #expect(!CleanupSelectionPolicy.isExecutable(plain))
+        #expect(!viewModel.isSelected(link))
+        #expect(!viewModel.isSelected(plain))
+    }
+
+    @Test("不可执行说明与有没有 AI 结论无关")
+    func notExecutableExplanationIgnoresAssessment() {
+        let message = "本地安全校验未通过，无法执行"
+        #expect(ItemRowView.notExecutableExplanation(isLocallyExecutable: false, hasAssessment: false) == message)
+        #expect(ItemRowView.notExecutableExplanation(isLocallyExecutable: false, hasAssessment: true) == message)
+        #expect(ItemRowView.notExecutableExplanation(isLocallyExecutable: true, hasAssessment: true) == nil)
+        #expect(ItemRowView.notExecutableExplanation(isLocallyExecutable: true, hasAssessment: false) == nil)
+    }
 }

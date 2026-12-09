@@ -22,7 +22,7 @@ extension ResultsViewModel {
     }
 
     private func isBulkSelectable(_ item: CleanableItem) -> Bool {
-        Self.isLocallyExecutable(item)
+        CleanupSelectionPolicy.isExecutable(item)
             && CleanupSelectionPolicy.isBulkEligible(item)
             && protectedZone(for: item) == nil
     }
@@ -61,6 +61,8 @@ extension ResultsViewModel {
         guard protectedZone(for: item) == nil else { return }
         // 只作说明的条目（容器数据卷、未运行的运行时等）不可勾选
         guard isSelectable(item) else { return }
+        // 无身份的普通文件和符号链接执行时一定会被拒绝
+        guard CleanupSelectionPolicy.isExecutable(item) else { return }
         if selectedItemIDs.contains(item.id) {
             selectedItemIDs.remove(item.id)
         } else {

@@ -420,11 +420,9 @@ final class ResultsViewModel {
 
     // MARK: - 本地可执行性（仅用于展示，执行时 guard 仍是最终裁决）
 
-    /// 本地执行护栏的轻量预判：无扫描身份或符号链接目标
-    /// 在执行时一定会被 guard 拒绝。AI 结论无权改变此结果。
+    /// 本地可执行性的唯一来源在 Core。AI 结论无权改变此结果。
     static func isLocallyExecutable(_ item: CleanableItem) -> Bool {
-        guard let identity = item.fileIdentity else { return false }
-        return identity.kind != .symbolicLink
+        CleanupSelectionPolicy.isExecutable(item)
     }
 
     // MARK: - 搜索引擎接入
