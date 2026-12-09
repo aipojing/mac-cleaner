@@ -35,6 +35,18 @@ public protocol DeletionPolicyProviding: Sendable {
 /// 生产策略目录。允许根目录从注入的 home / developer directory 生成，
 /// 不读取任何 AI 输出。所有模块共享同一套受保护路径基线。
 public struct DeletionPolicyCatalog: DeletionPolicyProviding {
+    /// 所有模块共用的系统目录。磁盘可视化的删除策略也使用这份清单。
+    public static let baselineProtectedSubtrees = [
+        "/System",
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/sbin",
+        "/usr/share",
+        "/bin",
+        "/sbin",
+        "/private/var/db",
+    ]
+
     private let home: String
     private let protectedExactPaths: [String]
     private let protectedSubtrees: [String]
@@ -55,16 +67,7 @@ public struct DeletionPolicyCatalog: DeletionPolicyProviding {
         self.projectRoots = projectRoots ?? [home]
         self.androidEnvironment = androidEnvironment
         self.protectedExactPaths = ["/", home]
-        self.protectedSubtrees = [
-            "/System",
-            "/usr/bin",
-            "/usr/lib",
-            "/usr/sbin",
-            "/usr/share",
-            "/bin",
-            "/sbin",
-            "/private/var/db",
-        ]
+        self.protectedSubtrees = Self.baselineProtectedSubtrees
     }
 
     public func policy(for module: ModuleIdentifier) -> DeletionPolicy {

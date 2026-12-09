@@ -15,7 +15,8 @@ final class DiskVisualizationViewModel {
     var hoveredTile: TreemapTile?
 
     private let builder: any DiskTreeBuilding
-    private let rootPath: String
+    private let trasher: any DiskEntryTrashing
+    private(set) var rootPath: String
     private var buildTask: Task<Void, Never>?
     private var generation: UInt64 = 0
     /// 当前根遍历已经带出的可复用层数。下钻两层以内直接用节点上的大小。
@@ -23,9 +24,11 @@ final class DiskVisualizationViewModel {
 
     init(
         builder: any DiskTreeBuilding = DiskTreeBuilder(),
-        rootPath: String = DiskScanner.homeDirectory
+        rootPath: String = DiskScanner.homeDirectory,
+        trasher: any DiskEntryTrashing = DeleterDiskEntryTrasher()
     ) {
         self.builder = builder
+        self.trasher = trasher
         self.rootPath = rootPath
     }
 
@@ -38,8 +41,31 @@ final class DiskVisualizationViewModel {
     }
 
     func loadRoot() {
+        rescan()
+    }
+
+    /// 重新扫描当前根。生产环境的默认根仍是用户主目录，直到用户选择其他目录。
+    func rescan() {
         reusableLevels = 2
         replaceStack(with: rootPath)
+    }
+
+    func useScanRoot(_ path: String) {
+        rootPath = URL(fileURLWithPath: path).standardizedFileURL.path
+        rescan()
+    }
+
+    /// 经 `Deleter` 把节点移入废纸篓。成功后从树上减掉它和所有祖先的大小。
+    func moveToTrash(_ tile: TreemapTile) -> String? {
+        guard !tile.isAggregate, !tile.path.isEmpty else { return "合并项不能单独删除" }
+        if let error = trasher.moveToTrash(path: tile.path, allowedRoot: rootPath) {
+            return error
+        }
+        navigationStack = navigationStack.map { $0.removingDescendant(at: tile.path) }
+        if hoveredTile?.path == tile.path {
+            hoveredTile = nil
+        }
+        return nil
     }
 
     func drillInto(_ tile: TreemapTile) {
