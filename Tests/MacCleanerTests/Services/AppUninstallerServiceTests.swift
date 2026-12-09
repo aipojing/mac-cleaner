@@ -540,7 +540,7 @@ struct AppUninstallerServiceTests {
         #expect(report.residualFailures.allSatisfy {
             $0.reason == .appNotRemoved && $0.error == "应用本体未移除，已跳过"
         })
-        #expect(report.completionTitle == "应用未能移除，关联文件未改动")
+        #expect(report.completionTitle == "未能卸载")
         for url in fixture.residualURLs {
             #expect(FileManager.default.fileExists(atPath: url.path))
         }
@@ -568,7 +568,7 @@ struct AppUninstallerServiceTests {
         #expect(executor.invocations.isEmpty)
         #expect(report.residualFailures.map(\.path) == fixture.residuals.map(\.path))
         #expect(report.residualFailures.allSatisfy { $0.reason == .appNotRemoved })
-        #expect(report.completionTitle == "应用未能移除，关联文件未改动")
+        #expect(report.completionTitle == "未能卸载")
         for url in fixture.residualURLs {
             #expect(FileManager.default.fileExists(atPath: url.path))
         }
@@ -596,12 +596,12 @@ struct AppUninstallerServiceTests {
         #expect(report.residualsRemoved == 1)
         #expect(executor.invocations.count == 1)
         #expect(executor.invocations[0].target.identity == fixture.residuals[0].fileIdentity)
-        #expect(report.completionTitle == "卸载完成")
+        #expect(report.completionTitle == "已卸载")
         #expect(FileManager.default.fileExists(atPath: fixture.app.path))
     }
 
-    @Test("成功移除应用时报告标题仍是卸载完成")
-    func successfulRemovalKeepsCompletionTitle() {
+    @Test("成功移除应用时报告标题是已卸载")
+    func successfulRemovalUsesCompletedTitle() {
         let report = UninstallReport(
             appName: "Demo",
             appRemoved: true,
@@ -609,7 +609,38 @@ struct AppUninstallerServiceTests {
             failures: 0,
             bytesMovedToTrash: 10
         )
-        #expect(report.completionTitle == "卸载完成")
+        #expect(report.completionTitle == "已卸载")
+    }
+
+    @Test("三种卸载结果对应三种标题")
+    func completionTitlesDistinguishOutcomes() {
+        let failed = UninstallReport(
+            appName: "Demo",
+            appRemoved: false,
+            residualsRemoved: 0,
+            failures: 1,
+            bytesMovedToTrash: 0
+        )
+        let partial = UninstallReport(
+            appName: "Demo",
+            appRemoved: true,
+            residualsRemoved: 1,
+            appFailure: nil,
+            residualFailures: [
+                FailedItem(path: "/tmp/left", error: "仍在使用", reason: .fileInUse, expectedSize: 1),
+            ],
+            bytesMovedToTrash: 4
+        )
+        let completed = UninstallReport(
+            appName: "Demo",
+            appRemoved: true,
+            residualsRemoved: 1,
+            failures: 0,
+            bytesMovedToTrash: 4
+        )
+        #expect(failed.completionTitle == "未能卸载")
+        #expect(partial.completionTitle == "部分完成")
+        #expect(completed.completionTitle == "已卸载")
     }
 }
 

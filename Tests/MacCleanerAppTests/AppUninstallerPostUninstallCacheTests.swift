@@ -304,7 +304,7 @@ struct AppUninstallerPostUninstallCacheTests {
         viewModel.loadApps()
         await counter.wait(for: 1)
         viewModel.selectApp(target)
-        viewModel.toggleResidual(drop)
+        viewModel.toggleResidual(keep)
 
         try await #require(viewModel.uninstall()).value
         await service.waitUntilScanCount(2)
@@ -373,7 +373,6 @@ struct AppUninstallerPostUninstallCacheTests {
         #expect(viewModel.isShowingCachedResults)
 
         viewModel.selectApp(other)
-        viewModel.toggleResidual(otherItem)
         let second = try #require(viewModel.uninstall())
         await second.value
         await service.waitUntilScanCount(3)

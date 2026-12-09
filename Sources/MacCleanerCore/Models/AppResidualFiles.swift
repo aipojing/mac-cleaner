@@ -355,13 +355,17 @@ public struct UninstallReport: Sendable {
         self.bytesMovedToTrash = bytesMovedToTrash
     }
 
-    /// 报告页标题。应用本体未移除、关联文件也未改动时，不写成“卸载完成”。
+    /// 报告页标题。有成功项且没有失败是“已卸载”，两者都有是“部分完成”，没有任何成功项是“未能卸载”。
     public var completionTitle: String {
-        let residualsUntouched = residualsRemoved == 0
-            && residualFailures.allSatisfy { $0.reason == .appNotRemoved }
-        if !appRemoved && residualsUntouched && (appFailure != nil || !residualFailures.isEmpty) {
-            return "应用未能移除，关联文件未改动"
+        let removedSomething = appRemoved || residualsRemoved > 0
+        let failureCount = legacyFailureCount
+            ?? (appFailure == nil ? 0 : 1) + residualFailures.count
+        if !removedSomething {
+            return "未能卸载"
         }
-        return "卸载完成"
+        if failureCount > 0 {
+            return "部分完成"
+        }
+        return "已卸载"
     }
 }

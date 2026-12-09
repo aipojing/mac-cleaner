@@ -69,6 +69,10 @@ final class AppUninstallerViewModel {
     var selectedApp: InstalledApp?
     var residuals: AppResidualFiles?
     var selectedResidualPaths: Set<String> = []
+    /// 用户手动取消的残留路径。重新计算默认勾选时保持未选。
+    var manuallyClearedResidualPaths: Set<String> = []
+    /// 拖入无法识别的应用包时的提示。
+    var unrecognizedDropMessage: String?
     var searchText = ""
     var sortMode: AppListSortMode = .name
     var report: UninstallReport?
@@ -195,6 +199,8 @@ final class AppUninstallerViewModel {
         apps = []
         selectedApp = nil
         residuals = nil
+        manuallyClearedResidualPaths = []
+        unrecognizedDropMessage = nil
         selectedResidualPaths = []
         associationProgressCompleted = 0
         associationProgressTotal = 0
@@ -262,6 +268,7 @@ final class AppUninstallerViewModel {
             if let selected = self.selectedApp, self.residuals == nil,
                loaded.catalog.byKey[selected.catalogKey] != nil {
                 self.residuals = loaded.residuals.residuals(for: selected.catalogKey)
+                self.applyDefaultResidualSelection()
             }
             await self.scanStateObserver?(.diskCacheShown)
         }
@@ -316,8 +323,13 @@ final class AppUninstallerViewModel {
         let selected = displaySnapshot?.catalog.byKey[app.catalogKey]
             ?? apps.first(where: { $0.catalogKey == app.catalogKey })
             ?? app
+        let switching = selectedApp?.catalogKey != selected.catalogKey
+        let alreadyShowingResiduals = !switching && residuals != nil
+        if switching {
+            manuallyClearedResidualPaths = []
+        }
         selectedApp = selected
-        selectedResidualPaths = []
+        unrecognizedDropMessage = nil
         report = nil
         if let applicationSnapshot {
             residuals = applicationSnapshot.residuals.residuals(for: selected.catalogKey)
@@ -328,6 +340,9 @@ final class AppUninstallerViewModel {
                 : cachedSnapshot?.residuals.residuals(for: selected.catalogKey)
             phase = loadAppsTask == nil && refreshTask == nil ? .ready : .loadingApps
         }
+        if !alreadyShowingResiduals {
+            applyDefaultResidualSelection()
+        }
     }
 
     func selectAppForTesting(_ app: InstalledApp) async {
@@ -337,11 +352,15 @@ final class AppUninstallerViewModel {
     func selectAppFromURL(_ url: URL) {
         guard !isUninstalling else { return }
         let path = url.standardizedFileURL.path
-        guard (path as NSString).pathExtension.caseInsensitiveCompare("app") == .orderedSame,
-              let match = apps.first(where: {
-                  URL(fileURLWithPath: $0.path).standardizedFileURL.path == path
-              })
-        else { return }
+        guard (path as NSString).pathExtension.caseInsensitiveCompare("app") == .orderedSame else {
+            return
+        }
+        guard let match = apps.first(where: {
+            URL(fileURLWithPath: $0.path).standardizedFileURL.path == path
+        }) else {
+            unrecognizedDropMessage = Self.unrecognizedApplicationMessage
+            return
+        }
         selectApp(match)
     }
 
@@ -349,8 +368,10 @@ final class AppUninstallerViewModel {
         guard !isUninstalling, item.canSelectIndividually else { return }
         if selectedResidualPaths.contains(item.path) {
             selectedResidualPaths.remove(item.path)
+            rememberManualSelection(paths: [item.path], selected: false)
         } else {
             selectedResidualPaths.insert(item.path)
+            rememberManualSelection(paths: [item.path], selected: true)
         }
     }
 
@@ -479,8 +500,10 @@ final class AppUninstallerViewModel {
         guard !isUninstalling, !paths.isEmpty else { return }
         if paths.isSubset(of: selectedResidualPaths) {
             selectedResidualPaths.subtract(paths)
+            rememberManualSelection(paths: paths, selected: false)
         } else {
             selectedResidualPaths.formUnion(paths)
+            rememberManualSelection(paths: paths, selected: true)
         }
     }
 
@@ -499,7 +522,7 @@ final class AppUninstallerViewModel {
     }
 
     @discardableResult
-    func uninstall() -> Task<Void, Never>? {
+    func uninstall(mode: UninstallMode = .application) -> Task<Void, Never>? {
         guard uninstallTask == nil,
               let app = selectedApp,
               let residuals
@@ -515,7 +538,7 @@ final class AppUninstallerViewModel {
         let service = service
 
         let task = Task { [weak self] in
-            let result = await service.uninstall(app: app, residualItems: selected)
+            let result = await service.uninstall(app: app, residualItems: selected, mode: mode)
             guard let self,
                   self.sessionGeneration == generation,
                   self.uninstallRequestID == requestID
@@ -688,15 +711,11 @@ final class AppUninstallerViewModel {
             let previousSelection = selectedResidualPaths
             selectedApp = selected
             residuals = snapshot.residuals.residuals(for: selectedKey)
-            let selectable = Set(
-                (residuals?.groups.flatMap(\.items) ?? [])
-                    .filter(\.canSelectIndividually)
-                    .map(\.path)
-            )
-            selectedResidualPaths = previousSelection.intersection(selectable)
+            selectedResidualPaths = residualSelectionAfterScan(previous: previousSelection)
         } else if selectedKey != nil {
             selectedApp = nil
             residuals = nil
+            manuallyClearedResidualPaths = []
             selectedResidualPaths = []
         }
         await scanStateObserver?(.completed(snapshot.catalog.generation))
@@ -721,6 +740,8 @@ final class AppUninstallerViewModel {
         apps = []
         selectedApp = nil
         residuals = nil
+        manuallyClearedResidualPaths = []
+        unrecognizedDropMessage = nil
         selectedResidualPaths = []
         associationProgressCompleted = 0
         associationProgressTotal = 0

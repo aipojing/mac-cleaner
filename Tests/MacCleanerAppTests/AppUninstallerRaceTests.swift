@@ -247,7 +247,7 @@ struct AppUninstallerRaceTests {
         #expect(viewModel.phase == .ready)
         #expect(viewModel.selectedApp?.catalogKey == app.catalogKey)
         #expect(viewModel.residuals?.groups.first?.label == "early-residual")
-        #expect(viewModel.selectedResidualPaths.isEmpty)
+        #expect(viewModel.selectedResidualPaths == ["/tmp/early-residual.plist"])
     }
 
     @Test("discovered 不等待异步图标，旧会话图标被拒且切换渲染不触发新 I/O")
@@ -380,7 +380,7 @@ struct AppUninstallerRaceTests {
             viewModel.selectApp(apps[index])
             #expect(viewModel.phase == .ready)
             #expect(viewModel.residuals?.groups.first?.label == "residual-\(index)")
-            #expect(viewModel.selectedResidualPaths.isEmpty)
+            #expect(viewModel.selectedResidualPaths == ["/tmp/residual-\(index).plist"])
         }
 
         #expect(await service.scanCallCount == 1)
@@ -495,7 +495,6 @@ struct AppUninstallerRaceTests {
         await waitForCompletion(recorder)
         viewModel.selectApp(first)
         let item = try #require(viewModel.residuals?.groups.first?.items.first)
-        viewModel.toggleResidual(item)
 
         let uninstallTask = try #require(viewModel.uninstall())
         await service.waitUntilUninstallStarted()
@@ -588,7 +587,6 @@ struct AppUninstallerRaceTests {
         await waitForCompletion(recorder)
         viewModel.selectApp(app)
         let item = try #require(viewModel.residuals?.groups.first?.items.first)
-        viewModel.toggleResidual(item)
 
         let task = try #require(viewModel.uninstall())
         await task.value
@@ -763,8 +761,6 @@ struct AppUninstallerRaceTests {
         viewModel.loadApps()
         await recorder.waitUntil { $0.contains(.diskCacheShown) }
         viewModel.selectApp(app)
-        viewModel.toggleResidual(kept)
-        viewModel.toggleResidual(dropped)
         #expect(viewModel.selectedResidualPaths == [kept.path, dropped.path])
 
         await service.waitUntilRequestCount(1)
@@ -818,8 +814,6 @@ struct AppUninstallerRaceTests {
         viewModel.loadApps()
         await waitForCompletion(recorder)
         viewModel.selectApp(app)
-        viewModel.toggleResidual(parent)
-        viewModel.toggleResidual(child)
 
         #expect(viewModel.residuals?.groups.flatMap(\.items).count == 2)
         #expect(viewModel.selectedResidualSize == 100)

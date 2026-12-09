@@ -44,6 +44,7 @@ struct AppUninstallerView: View {
     let onBack: () -> Void
 
     @State private var showConfirm = false
+    @State private var pendingUninstallMode: UninstallMode = .application
 
     var body: some View {
         VStack(spacing: 0) {
@@ -248,15 +249,21 @@ struct AppUninstallerView: View {
                 .padding(.vertical, 24)
             }
 
-            // 列表
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(viewModel.filteredApps) { app in
-                        appRow(app)
-                        Divider().padding(.leading, 48)
-                    }
-                }
+            if let message = viewModel.unrecognizedDropMessage {
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
             }
+
+            List(viewModel.filteredApps, selection: appListSelection) { app in
+                appRow(app)
+                    .tag(app.id)
+            }
+            .listStyle(.inset)
+            .disabled(viewModel.isUninstalling)
             .onDrop(of: [UTType.fileURL], isTargeted: nil) { providers in
                 guard !viewModel.isUninstalling else { return false }
                 handleDrop(providers)
@@ -266,34 +273,36 @@ struct AppUninstallerView: View {
         .frame(width: 280)
     }
 
-    private func appRow(_ app: InstalledApp) -> some View {
-        let isSelected = viewModel.selectedApp?.id == app.id
-        return Button {
-            viewModel.selectApp(app)
-        } label: {
-            HStack(spacing: 10) {
-                Image(nsImage: viewModel.cachedIcon(for: app))
-                    .resizable()
-                    .frame(width: 32, height: 32)
-
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(app.name)
-                        .fontWeight(.medium)
-                        .lineLimit(1)
-                    Text(appListSizeText(for: app))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
+    private var appListSelection: Binding<InstalledApp.ID?> {
+        Binding(
+            get: { viewModel.selectedApp?.id },
+            set: { id in
+                guard let id,
+                      let app = viewModel.apps.first(where: { $0.id == id })
+                else { return }
+                viewModel.selectApp(app)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(isSelected ? Color.accentColor.opacity(0.1) : .clear)
-            .contentShape(Rectangle())
+        )
+    }
+
+    private func appRow(_ app: InstalledApp) -> some View {
+        HStack(spacing: 10) {
+            Image(nsImage: viewModel.cachedIcon(for: app))
+                .resizable()
+                .frame(width: 32, height: 32)
+
+            VStack(alignment: .leading, spacing: 1) {
+                Text(app.name)
+                    .fontWeight(.medium)
+                    .lineLimit(1)
+                Text(appListSizeText(for: app))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
         }
-        .buttonStyle(.plain)
-        .disabled(viewModel.isUninstalling)
+        .padding(.vertical, 2)
     }
 
     private func handleDrop(_ providers: [NSItemProvider]) {
@@ -519,11 +528,22 @@ struct AppUninstallerView: View {
     }
 
     private func uninstallBar(_ app: InstalledApp) -> some View {
-        HStack {
-            Text("残留文件 \(SizeFormatter.format(bytes: viewModel.selectedResidualSize))")
+        let summary = viewModel.uninstallSelectionSummary
+        let runningConfirmation = UninstallConfirmation.make(
+            appName: app.name,
+            isRunning: viewModel.selectedAppIsRunning
+        )
+        let bar = HStack {
+            Text(summary.footer)
                 .font(.callout).foregroundStyle(.secondary)
             Spacer()
+            Button("仅清理关联文件") {
+                pendingUninstallMode = .residualsOnly
+                showConfirm = true
+            }
+            .disabled(viewModel.isUninstalling || summary.residualCount == 0)
             Button(role: .destructive) {
+                pendingUninstallMode = .application
                 viewModel.refreshRunningState()
                 showConfirm = true
             } label: {
@@ -533,26 +553,21 @@ struct AppUninstallerView: View {
                         Text("正在卸载…")
                     }
                 } else {
-                    Text("卸载 \(app.name)")
+                    Text(summary.primaryButtonTitle)
                 }
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
             .disabled(viewModel.isUninstalling)
             .confirmationDialog(
-                UninstallConfirmation.make(
-                    appName: app.name,
-                    isRunning: viewModel.selectedAppIsRunning
-                ).title,
+                pendingUninstallMode == .residualsOnly ? "确认清理关联文件" : runningConfirmation.title,
                 isPresented: $showConfirm
             ) {
-                let confirmation = UninstallConfirmation.make(
-                    appName: app.name,
-                    isRunning: viewModel.selectedAppIsRunning
-                )
-                Button(confirmation.confirmTitle, role: .destructive) {
+                Button(confirmTitle(summary: summary, running: runningConfirmation), role: .destructive) {
                     showConfirm = false
-                    if confirmation.offersQuit {
+                    if pendingUninstallMode == .residualsOnly {
+                        viewModel.uninstall(mode: .residualsOnly)
+                    } else if runningConfirmation.offersQuit {
                         viewModel.quitAndUninstall()
                     } else {
                         viewModel.uninstall()
@@ -560,10 +575,7 @@ struct AppUninstallerView: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text(UninstallConfirmation.make(
-                    appName: app.name,
-                    isRunning: viewModel.selectedAppIsRunning
-                ).message)
+                Text(confirmMessage(summary: summary, running: runningConfirmation))
             }
             if let message = viewModel.uninstallBlockedMessage {
                 Text(message)
@@ -573,6 +585,25 @@ struct AppUninstallerView: View {
         }
         .padding(16)
         .background(.bar)
+        return bar
+    }
+
+    private func confirmTitle(
+        summary: UninstallSelectionSummary,
+        running: UninstallConfirmation
+    ) -> String {
+        if pendingUninstallMode == .residualsOnly { return "仅清理关联文件" }
+        if running.offersQuit { return running.confirmTitle }
+        return summary.residualCount == 0 ? "仅卸载应用" : "卸载并清理残留"
+    }
+
+    private func confirmMessage(
+        summary: UninstallSelectionSummary,
+        running: UninstallConfirmation
+    ) -> String {
+        if pendingUninstallMode == .residualsOnly { return summary.residualsOnlyMessage }
+        if running.offersQuit { return running.message }
+        return summary.confirmationMessage
     }
 
     private func shortPath(_ path: String) -> String {
