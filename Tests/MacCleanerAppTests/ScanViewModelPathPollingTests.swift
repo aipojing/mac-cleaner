@@ -66,10 +66,126 @@ struct ScanViewModelPathPollingTests {
         )
     }
 
+    @Test("过滤阶段取消后不写回结果")
+    func cancelDuringFilterDropsResults() async {
+        let gate = FilteringGate(blockOnlyFirst: false)
+        let viewModel = ScanViewModel(exclusions: gate, scanOverride: {
+            [Self.scanResult(path: "/scan-one")]
+        })
+        viewModel.selectedModuleIDs = []
+
+        viewModel.startScan()
+        await waitUntil { await gate.isBlocked() }
+        viewModel.cancel()
+        await gate.release()
+        await waitUntil { await gate.passes() >= 1 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        #expect(viewModel.phase == .idle)
+        #expect(viewModel.results.isEmpty)
+    }
+
+    @Test("过滤阶段开始的下一次扫描不会被旧结果覆盖")
+    func staleFilterDoesNotOverwriteNewerScan() async {
+        let gate = FilteringGate(blockOnlyFirst: true)
+        let paths = ScanPaths(["/first", "/second"])
+        let viewModel = ScanViewModel(exclusions: gate, scanOverride: {
+            [Self.scanResult(path: paths.next())]
+        })
+        viewModel.selectedModuleIDs = []
+
+        viewModel.startScan()
+        await waitUntil { await gate.isBlocked() }
+        viewModel.startScan()
+        await waitUntil {
+            viewModel.results.flatMap(\.items).map(\.path) == ["/second"]
+        }
+        await gate.release()
+        await waitUntil { await gate.passes() >= 1 }
+        try? await Task.sleep(nanoseconds: 100_000_000)
+
+        #expect(viewModel.results.flatMap(\.items).map(\.path) == ["/second"])
+        #expect(viewModel.phase == .done)
+    }
+
     private func waitForFailure(_ viewModel: ScanViewModel) async {
         for _ in 0..<200 {
             if case .failed = viewModel.phase { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
+    }
+
+    private func waitUntil(
+        _ condition: @MainActor () async -> Bool,
+        attempts: Int = 200
+    ) async {
+        for _ in 0..<attempts {
+            if await condition() { return }
+            try? await Task.sleep(nanoseconds: 10_000_000)
+        }
+    }
+
+    private static func scanResult(path: String) -> ScanResult {
+        ScanResult(
+            module: .applicationCaches,
+            items: [
+                CleanableItem(
+                    path: path,
+                    displayName: path,
+                    size: 10,
+                    category: .applicationCaches
+                )
+            ]
+        )
+    }
+}
+
+private final class ScanPaths: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paths: [String]
+
+    init(_ paths: [String]) {
+        self.paths = paths
+    }
+
+    func next() -> String {
+        lock.lock()
+        defer { lock.unlock() }
+        return paths.isEmpty ? "/extra" : paths.removeFirst()
+    }
+}
+
+private actor FilteringGate: ExclusionManaging {
+    private var pending: [CheckedContinuation<Void, Never>] = []
+    private var blockedOnce = false
+    private var passCount = 0
+    private let blockOnlyFirst: Bool
+
+    init(blockOnlyFirst: Bool) {
+        self.blockOnlyFirst = blockOnlyFirst
+    }
+
+    func applyExclusions(
+        to items: [CleanableItem],
+        module: ModuleIdentifier
+    ) async -> [CleanableItem] {
+        let shouldBlock = !blockOnlyFirst || !blockedOnce
+        if blockOnlyFirst {
+            blockedOnce = true
+        }
+        if shouldBlock {
+            await withCheckedContinuation { pending.append($0) }
+        }
+        passCount += 1
+        return items
+    }
+
+    func isBlocked() -> Bool { !pending.isEmpty }
+
+    func passes() -> Int { passCount }
+
+    func release() {
+        guard !pending.isEmpty else { return }
+        pending.removeFirst().resume()
     }
 }

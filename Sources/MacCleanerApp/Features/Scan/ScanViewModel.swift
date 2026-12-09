@@ -66,6 +66,18 @@ final class ScanViewModel {
     private var scanTask: Task<Void, Never>?
     /// 路径轮询任务；`private(set)` 仅供测试观察取消状态。
     private(set) var pathPollTask: Task<Void, Never>?
+    /// 每次 `startScan` 递增。回写前比对，避免旧扫描覆盖新扫描。
+    private var scanGeneration: UInt64 = 0
+    private let exclusions: any ExclusionManaging
+    private let scanOverride: (() async throws -> [ScanResult])?
+
+    init(
+        exclusions: any ExclusionManaging = ExclusionManager.shared,
+        scanOverride: (() async throws -> [ScanResult])? = nil
+    ) {
+        self.exclusions = exclusions
+        self.scanOverride = scanOverride
+    }
 
     var availableModules: [any CleanerModule] {
         ModuleRegistry.availableModules()
@@ -89,6 +101,8 @@ final class ScanViewModel {
     ) {
         scanTask?.cancel()
         stopPathPolling()
+        scanGeneration &+= 1
+        let generation = scanGeneration
         results = []
         clearLiveLargeFileResults()
 
@@ -120,6 +134,20 @@ final class ScanViewModel {
         pathPollTask = pollTask
 
         scanTask = Task {
+            if let scanOverride {
+                phase = .scanning(completed: 0, total: 1)
+                do {
+                    let scanned = try await scanOverride()
+                    await finishScan(scanned, generation: generation, pollTask: pollTask)
+                } catch {
+                    stopPathPolling(pollTask)
+                    guard !Task.isCancelled, scanGeneration == generation else { return }
+                    clearLiveLargeFileResults()
+                    phase = .failed(error.localizedDescription)
+                }
+                return
+            }
+
             let modules = ModuleRegistry.modules(
                 for: Array(moduleIDs),
                 largeFileMinimumAllocatedSize: largeFileMinimumAllocatedSize
@@ -141,7 +169,8 @@ final class ScanViewModel {
             if moduleIDs == [.largeFiles] {
                 updateHandler = { [weak self] update in
                     Task { @MainActor [weak self] in
-                        guard let self else { return }
+                        guard let self, self.scanGeneration == generation else { return }
+                        guard case .scanning = self.phase else { return }
                         self.applyLargeFileUpdate(update)
                     }
                 }
@@ -157,7 +186,7 @@ final class ScanViewModel {
                         logger.error("\(outcome.module.displayName) error: \(error.localizedDescription)")
                     }
                     Task { @MainActor [weak self] in
-                        guard let self, case .scanning = self.phase else { return }
+                        guard let self, self.scanGeneration == generation, case .scanning = self.phase else { return }
                         self.phase = .scanning(completed: outcome.completedCount, total: outcome.totalCount)
                         if let result = outcome.result {
                             // 实时追加到 results，让 UI 能立即显示已完成模块
@@ -178,55 +207,62 @@ final class ScanViewModel {
             } catch {
                 // 无论是否已取消，失败路径都必须停掉轮询，避免泄漏永久任务。
                 stopPathPolling(pollTask)
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, scanGeneration == generation else { return }
                 clearLiveLargeFileResults()
                 phase = .failed(error.localizedDescription)
                 return
             }
 
-            guard !Task.isCancelled else {
-                stopPathPolling(pollTask)
-                return
-            }
-
-            stopPathPolling(pollTask)
-            currentScanPath = ""
-            clearLiveLargeFileResults()
-
-            // 并行应用统一排除过滤器（与 CLI、定时扫描同一入口）
-            let filter = ScanResultFilter(exclusionManager: ExclusionManager.shared)
-            let filtered = await withTaskGroup(of: ScanResult.self) { group in
-                for result in scanned {
-                    group.addTask {
-                        let filteredResult = await filter.apply(to: result)
-                        let excluded = result.items.count - filteredResult.items.count
-                        if excluded > 0 {
-                            logger.notice("\(result.module.displayName): excluded \(excluded) items by rules")
-                        }
-                        return filteredResult
-                    }
-                }
-                var collected: [ScanResult] = []
-                for await result in group {
-                    collected.append(result)
-                }
-                return collected
-            }
-            results = filtered
-            // 总大小按物理占用统计：硬链接去重，不直接求和
-            totalDiscoveredSize = PhysicalSizeCalculator.uniqueAllocatedBytes(
-                in: results.flatMap(\.items)
-            )
-
-            // 排序保持稳定顺序
-            let order = ModuleIdentifier.allCases
-            results.sort { a, b in
-                (order.firstIndex(of: a.module) ?? 0) < (order.firstIndex(of: b.module) ?? 0)
-            }
-
-            phase = .done
-            logger.notice("scan complete: \(self.results.count) results")
+            await finishScan(scanned, generation: generation, pollTask: pollTask)
         }
+    }
+
+    /// 排除过滤结束后再核对代号和取消。不一致就丢弃，不改当前扫描的状态。
+    private func finishScan(
+        _ scanned: [ScanResult],
+        generation: UInt64,
+        pollTask: Task<Void, Never>
+    ) async {
+        guard !Task.isCancelled, scanGeneration == generation else {
+            stopPathPolling(pollTask)
+            return
+        }
+
+        stopPathPolling(pollTask)
+        currentScanPath = ""
+        clearLiveLargeFileResults()
+
+        let filter = ScanResultFilter(exclusionManager: exclusions)
+        let filtered = await withTaskGroup(of: ScanResult.self) { group in
+            for result in scanned {
+                group.addTask {
+                    let filteredResult = await filter.apply(to: result)
+                    let excluded = result.items.count - filteredResult.items.count
+                    if excluded > 0 {
+                        logger.notice("\(result.module.displayName): excluded \(excluded) items by rules")
+                    }
+                    return filteredResult
+                }
+            }
+            var collected: [ScanResult] = []
+            for await result in group {
+                collected.append(result)
+            }
+            return collected
+        }
+
+        guard !Task.isCancelled, scanGeneration == generation else { return }
+
+        results = filtered
+        totalDiscoveredSize = PhysicalSizeCalculator.uniqueAllocatedBytes(
+            in: results.flatMap(\.items)
+        )
+        let order = ModuleIdentifier.allCases
+        results.sort { a, b in
+            (order.firstIndex(of: a.module) ?? 0) < (order.firstIndex(of: b.module) ?? 0)
+        }
+        phase = .done
+        logger.notice("scan complete: \(self.results.count) results")
     }
 
     func cancel() {
