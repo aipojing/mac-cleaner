@@ -70,7 +70,7 @@ struct ProductionResultSearchDebouncer: ResultSearchDebouncing {
 final class ResultsViewModel {
     static let analysisBatchSize = 10
 
-    let results: [ScanResult]
+    private(set) var results: [ScanResult]
     var selectedItemIDs: Set<UUID>
     var selectedModuleID: ModuleIdentifier?
 
@@ -104,8 +104,8 @@ final class ResultsViewModel {
     private var isSuppressingSearchScheduling = false
     private var inFlightSearchTaskCount = 0
     private var searchSettleWaiters: [CheckedContinuation<Void, Never>] = []
-    private let allItemsStorage: [CleanableItem]
-    private let itemBySearchID: [String: CleanableItem]
+    private var allItemsStorage: [CleanableItem]
+    private var itemBySearchID: [String: CleanableItem]
     private let searchIndex: any ResultSearchIndexServing
     private let searchDebouncer: any ResultSearchDebouncing
     private let searchDocumentBuilder: any ResultSearchDocumentBuilding
@@ -199,6 +199,51 @@ final class ResultsViewModel {
 
     var allItems: [CleanableItem] {
         allItemsStorage
+    }
+
+    /// 清理结束后留在结果页：去掉已成功清理的路径，失败项继续保持勾选。
+    /// 一条都没成功时不改结果，也不改选择。
+    func applyCleanupReports(_ reports: [CleanupReport]) {
+        let removedPaths = Set(
+            reports.filter { !$0.dryRun }.flatMap { $0.deletedItems.map(\.path) }
+        )
+        guard !removedPaths.isEmpty else { return }
+
+        let failedPaths = Set(reports.flatMap { $0.failedItems.map(\.path) })
+        results = results.compactMap { result in
+            let items = result.items.filter { !removedPaths.contains($0.path) }
+            guard !items.isEmpty || !result.issues.isEmpty else { return nil }
+            return ScanResult(
+                module: result.module,
+                items: items,
+                scanDuration: result.scanDuration,
+                issues: result.issues
+            )
+        }
+        replaceStoredItems(results.flatMap(\.items), selectingPaths: failedPaths)
+    }
+
+    private func replaceStoredItems(
+        _ items: [CleanableItem],
+        selectingPaths: Set<String>
+    ) {
+        allItemsStorage = items
+        itemBySearchID = Dictionary(
+            items.map { ($0.id.uuidString, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        selectedItemIDs.formIntersection(items.map(\.id))
+        for item in items where selectingPaths.contains(item.path) {
+            selectedItemIDs.insert(item.id)
+        }
+        if selectedModuleID == nil || !results.contains(where: { $0.module == selectedModuleID }) {
+            selectedModuleID = results.first?.module
+        }
+        let remainingIDs = Set(items.map(\.id))
+        visibleItems = isSearchActive
+            ? visibleItems.filter { remainingIDs.contains($0.id) }
+            : items
+        startSearchIndexBuild()
     }
 
     var selectedItems: [CleanableItem] {

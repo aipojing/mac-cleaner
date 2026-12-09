@@ -108,3 +108,91 @@ struct ResultsModuleSelectionStateTests {
         #expect(viewModel.moduleSelectionState(for: .applicationCaches) == .none)
     }
 }
+
+@Suite("清理报告回写结果")
+@MainActor
+struct ResultsCleanupReportTests {
+    @Test("部分成功时移除成功项，失败项保持勾选，总大小更新")
+    func partialSuccessRemovesDeletedItems() {
+        let kept = CleanableItem.appFixture(
+            path: "/tmp/cleanup-report/kept",
+            size: 50,
+            category: .applicationCaches,
+            fileIdentity: FileIdentity(device: 1, inode: 81, kind: .directory)
+        )
+        let removedA = CleanableItem.appFixture(
+            path: "/tmp/cleanup-report/removed-a",
+            size: 100,
+            category: .applicationCaches,
+            fileIdentity: FileIdentity(device: 1, inode: 82, kind: .directory)
+        )
+        let removedB = CleanableItem.appFixture(
+            path: "/tmp/cleanup-report/removed-b",
+            size: 200,
+            category: .applicationCaches,
+            fileIdentity: FileIdentity(device: 1, inode: 83, kind: .directory)
+        )
+        let viewModel = ResultsViewModel(
+            results: [ScanResult(module: .applicationCaches, items: [removedA, removedB, kept])],
+            aiService: RecordingAIService()
+        )
+        viewModel.toggleItem(removedA)
+        viewModel.toggleItem(removedB)
+        viewModel.toggleItem(kept)
+
+        viewModel.applyCleanupReports([
+            CleanupReport(
+                module: .applicationCaches,
+                deletedItems: [
+                    .permanentlyRemoved(path: removedA.path, expectedSize: 100, verified: true),
+                    .permanentlyRemoved(path: removedB.path, expectedSize: 200, verified: true),
+                ],
+                failedItems: [
+                    FailedItem(path: kept.path, error: "busy", reason: .fileInUse, expectedSize: 50),
+                ]
+            ),
+        ])
+
+        #expect(viewModel.allItems.map(\.id) == [kept.id])
+        #expect(viewModel.selectedItemIDs == [kept.id])
+        #expect(viewModel.totalSize == 50)
+    }
+
+    @Test("报告全部失败时结果保持不变")
+    func allFailuresLeaveItemsUnchanged() {
+        let first = CleanableItem.appFixture(
+            path: "/tmp/cleanup-report/fail-a",
+            size: 10,
+            category: .applicationCaches,
+            fileIdentity: FileIdentity(device: 1, inode: 91, kind: .directory)
+        )
+        let second = CleanableItem.appFixture(
+            path: "/tmp/cleanup-report/fail-b",
+            size: 20,
+            category: .applicationCaches,
+            fileIdentity: FileIdentity(device: 1, inode: 92, kind: .directory)
+        )
+        let viewModel = ResultsViewModel(
+            results: [ScanResult(module: .applicationCaches, items: [first, second])],
+            aiService: RecordingAIService()
+        )
+        viewModel.toggleItem(first)
+        let ids = viewModel.allItems.map(\.id)
+        let selected = viewModel.selectedItemIDs
+        let size = viewModel.totalSize
+
+        viewModel.applyCleanupReports([
+            CleanupReport(
+                module: .applicationCaches,
+                failedItems: [
+                    FailedItem(path: first.path, error: "busy", reason: .fileInUse, expectedSize: 10),
+                    FailedItem(path: second.path, error: "busy", reason: .fileInUse, expectedSize: 20),
+                ]
+            ),
+        ])
+
+        #expect(viewModel.allItems.map(\.id) == ids)
+        #expect(viewModel.selectedItemIDs == selected)
+        #expect(viewModel.totalSize == size)
+    }
+}

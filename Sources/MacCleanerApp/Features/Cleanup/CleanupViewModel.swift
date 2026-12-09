@@ -120,6 +120,8 @@ final class CleanupViewModel {
     }
 
     var state: State = .idle
+    /// 最近一次完成的模块报告。结果页据此去掉已成功清理的条目。
+    private(set) var completedReports: [CleanupReport] = []
     private let history: CleanupHistoryStore
     private let exclusions: any ExclusionManaging
 
@@ -168,10 +170,12 @@ final class CleanupViewModel {
         }
 
         await history.record(reports: reports, dryRun: dryRun)
+        completedReports = reports
         state = .done(summary: CleanupSummary(reports: reports, dryRun: dryRun))
     }
 
     func reset() {
         state = .idle
+        completedReports = []
     }
 }

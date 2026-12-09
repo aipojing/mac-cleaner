@@ -65,7 +65,10 @@ struct ContentView: View {
                         )
                         screen = .results
                     },
-                    onRescan: { rescan() },
+                    onRescan: {
+                        rescan()
+                        scanVM.startStandardScan()
+                    },
                     onNavigate: { key in
                         switch key {
                         case "appUninstaller": screen = .appUninstaller
@@ -153,7 +156,7 @@ struct ContentView: View {
         .sheet(isPresented: $showCleanup) {
             CleanupView(viewModel: cleanupVM) {
                 showCleanup = false
-                rescan()
+                applyFinishedCleanup()
             }
         }
     }
@@ -171,6 +174,15 @@ struct ContentView: View {
         resultsVM = nil
         screen = .scan
         scanVM.reset()
+    }
+
+    /// 清理面板关闭后留在结果页。成功条目从结果中移除，失败则保持原列表。
+    private func applyFinishedCleanup() {
+        guard case .done = cleanupVM.state else { return }
+        resultsVM?.applyCleanupReports(cleanupVM.completedReports)
+        if let updated = resultsVM?.results {
+            scanVM.results = updated
+        }
     }
 
     /// 从其他功能页返回时，保留后台扫描的真实状态：扫描中继续展示进度；
