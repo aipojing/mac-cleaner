@@ -72,7 +72,7 @@ public actor FileHashCache {
     private var head: Node?
     private var tail: Node?
 
-    public convenience init(
+    public init(
         fileURL: URL = FileHashCache.defaultFileURL(),
         hasher: any FileHashComputing = FileHasher(),
         capacity: Int = FileHashCache.defaultCapacity

@@ -1,6 +1,14 @@
 import Darwin
 import Foundation
 
+/// 重复文件扫描的抽样与全量哈希。测试可注入计数实现。
+package protocol DuplicateContentHashing: Sendable {
+    func sampledHash(path: String, logicalSize: Int64, chunkSize: Int64) -> String?
+    func computeFullHash(at path: String) async throws -> String
+}
+
+extension FileHasher: DuplicateContentHashing {}
+
 /// 测试用的一次 lstat 结果。生产扫描不构造它，fts 直接把 `stat` 交给记录函数。
 package struct DuplicateFileSnapshot: Sendable {
     let path: String
@@ -34,9 +42,12 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
     public let displayName = "重复文件"
     public let description = "相同内容的重复文件"
 
+    /// 不超过这个大小时，抽样已经读完整个文件，结果就是全量哈希。
+    static let sampleChunkSize: Int64 = 65_536
+
     private let scanRoot: String
     private let minSize: Int64
-    private let hasher: FileHasher
+    private let hasher: any DuplicateContentHashing
     private let skipDirectories: Set<String>
     private let identityProvider: any FileIdentityProviding
     private let hashCache: FileHashCache?
@@ -82,7 +93,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
     package init(
         scanRoot: String = DiskScanner.homeDirectory,
         minSize: Int64 = 1024,
-        hasher: FileHasher = FileHasher(),
+        hasher: any DuplicateContentHashing = FileHasher(),
         skipDirectories: Set<String>? = nil,
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
         hashCache: FileHashCache? = nil,
@@ -228,7 +239,11 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
                 continue
             }
             if let record = fileRecords[item.path] {
-                let current = hasher.sampledHash(path: item.path, logicalSize: record.logicalSize)
+                let current = hasher.sampledHash(
+                    path: item.path,
+                    logicalSize: record.logicalSize,
+                    chunkSize: Self.sampleChunkSize
+                )
                 if current != record.sampledHash {
                     rejected.append(FailedItem(
                         path: item.path,
@@ -284,43 +299,95 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
         var datalessFileCount: Int = 0
     }
 
+    /// 某个大小的第一个文件只留紧凑字段。出现第二个同大小文件时才建成完整元数据。
+    private struct SizeAccumulator {
+        private struct CompactFile {
+            let path: String
+            let device: UInt64
+            let inode: UInt64
+            let mode: mode_t
+            let logicalSize: Int64
+            let blocks: Int64
+            let linkCount: UInt64
+            let modificationTimeNanoseconds: Int64
+
+            func metadata() -> FileMetadata {
+                FileMetadata.fromStat(
+                    path: path,
+                    device: device,
+                    inode: inode,
+                    mode: mode,
+                    logicalSize: logicalSize,
+                    blocks: blocks,
+                    linkCount: linkCount,
+                    modificationTimeNanoseconds: modificationTimeNanoseconds
+                )
+            }
+        }
+
+        private final class FileList {
+            var files: [FileMetadata]
+            init(_ files: [FileMetadata]) { self.files = files }
+        }
+
+        private enum Slot {
+            case only(CompactFile)
+            case several(FileList)
+        }
+
+        private var slots: [Int64: Slot] = [:]
+        var datalessFileCount = 0
+
+        mutating func record(_ fileStat: stat, path: String, minSize: Int64) {
+            guard DuplicateFilesModule.participatesInComparison(fileStat) else {
+                datalessFileCount += 1
+                return
+            }
+            let size = Int64(fileStat.st_size)
+            guard size >= minSize else { return }
+            let compact = CompactFile(
+                path: path,
+                device: UInt64(fileStat.st_dev),
+                inode: UInt64(fileStat.st_ino),
+                mode: fileStat.st_mode,
+                logicalSize: size,
+                blocks: Int64(fileStat.st_blocks),
+                linkCount: UInt64(fileStat.st_nlink),
+                modificationTimeNanoseconds: Int64(fileStat.st_mtimespec.tv_sec) * 1_000_000_000
+                    + Int64(fileStat.st_mtimespec.tv_nsec)
+            )
+            switch slots[size] {
+            case nil:
+                slots[size] = .only(compact)
+            case .only(let first):
+                slots[size] = .several(FileList([first.metadata(), compact.metadata()]))
+            case .several(let list):
+                list.files.append(compact.metadata())
+            }
+        }
+
+        func grouping() -> SizeGrouping {
+            var groups: [Int64: [FileMetadata]] = [:]
+            for (size, slot) in slots {
+                if case .several(let list) = slot, list.files.count >= 2 {
+                    groups[size] = list.files
+                }
+            }
+            return SizeGrouping(groups: groups, datalessFileCount: datalessFileCount)
+        }
+    }
+
     /// 未下载到本机的 iCloud 文件（`SF_DATALESS`）不参与大小分桶，因此也不会被读取。
     static func participatesInComparison(_ fileStat: stat) -> Bool {
         fileStat.st_flags & UInt32(SF_DATALESS) == 0
     }
 
-    private static func record(
-        _ fileStat: stat,
-        path: String,
-        minSize: Int64,
-        into grouping: inout SizeGrouping
-    ) {
-        guard participatesInComparison(fileStat) else {
-            grouping.datalessFileCount += 1
-            return
-        }
-        let size = Int64(fileStat.st_size)
-        guard size >= minSize else { return }
-        grouping.groups[size, default: []].append(FileMetadata.fromStat(
-            path: path,
-            device: UInt64(fileStat.st_dev),
-            inode: UInt64(fileStat.st_ino),
-            mode: fileStat.st_mode,
-            logicalSize: size,
-            blocks: Int64(fileStat.st_blocks),
-            linkCount: UInt64(fileStat.st_nlink),
-            modificationTimeNanoseconds: Int64(fileStat.st_mtimespec.tv_sec) * 1_000_000_000
-                + Int64(fileStat.st_mtimespec.tv_nsec)
-        ))
-    }
-
     private static func grouping(of snapshots: [DuplicateFileSnapshot], minSize: Int64) -> SizeGrouping {
-        var grouping = SizeGrouping()
+        var accumulator = SizeAccumulator()
         for snapshot in snapshots {
-            record(snapshot.statValue(), path: snapshot.path, minSize: minSize, into: &grouping)
+            accumulator.record(snapshot.statValue(), path: snapshot.path, minSize: minSize)
         }
-        grouping.groups = grouping.groups.filter { $0.value.count >= 2 }
-        return grouping
+        return accumulator.grouping()
     }
 
     private static func datalessIssues(count: Int, root: String) -> [ScanIssue] {
@@ -350,7 +417,7 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
             }
             defer { fts_close(fts) }
 
-            var grouping = SizeGrouping()
+            var accumulator = SizeAccumulator()
 
             while let entry = fts_read(fts) {
                 traversalExecutor.didReadTraversalEntry(cancellation)
@@ -371,17 +438,15 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
 
                 if entry.pointee.fts_info == FTS_F {
                     let filePath = String(cString: entry.pointee.fts_path)
-                    Self.record(
+                    accumulator.record(
                         entry.pointee.fts_statp.pointee,
                         path: filePath,
-                        minSize: minimumSize,
-                        into: &grouping
+                        minSize: minimumSize
                     )
                 }
             }
 
-            grouping.groups = grouping.groups.filter { $0.value.count >= 2 }
-            return grouping
+            return accumulator.grouping()
         }
     }
 
@@ -417,119 +482,278 @@ public struct DuplicateFilesModule: CleanerModule, Sendable {
 
     // MARK: - Phase 3: 三段抽样
 
+    private struct HashWork: Sendable {
+        let order: Int
+        let size: Int64
+        let object: PhysicalObject
+    }
+
     private func refineBySampledHash(
         buckets: [(size: Int64, objects: [PhysicalObject])],
         context: ScanContext
     ) async throws -> [(size: Int64, sampled: [(object: PhysicalObject, hash: String)])] {
+        let sampled = try await sampleAll(buckets: buckets, limiter: context.hashTaskLimiter)
+        try Task.checkCancellation()
+        return Self.groupSampled(sampled)
+    }
+
+    /// 一次许可里连续抽样的文件数。小文件的打开开销大于哈希本身，按文件申请许可会把时间花在调度上。
+    private static let sampleBatchSize = 128
+
+    /// 所有桶的对象进同一个任务组，完成后再按原顺序归组。
+    private func sampleAll(
+        buckets: [(size: Int64, objects: [PhysicalObject])],
+        limiter: AsyncLimiter
+    ) async throws -> [(order: Int, size: Int64, object: PhysicalObject, hash: String)] {
+        let jobs = Self.hashWork(from: buckets)
         let hasher = self.hasher
-        var result: [(size: Int64, sampled: [(object: PhysicalObject, hash: String)])] = []
-
-        for (size, objects) in buckets {
-            let sampled: [(object: PhysicalObject, hash: String)?] = try await withThrowingTaskGroup(
-                of: (Int, (object: PhysicalObject, hash: String)?).self
-            ) { group in
-                for (index, object) in objects.enumerated() {
-                    group.addTask {
-                        let hash: String?
-                        do {
-                            hash = try await context.hashTaskLimiter.withPermit {
-                                hasher.sampledHash(
-                                    path: object.metadata.path,
-                                    logicalSize: object.metadata.logicalSize
-                                )
-                            }
-                        } catch is CancellationError {
-                            // 取消必须传播，不能吞成 nil 当成读取失败
-                            throw CancellationError()
-                        } catch {
-                            hash = nil
-                        }
-                        guard let hash else { return (index, nil) }
-                        return (index, (object, hash))
-                    }
+        let chunkSize = Self.sampleChunkSize
+        let batches = Self.slices(of: jobs, size: Self.sampleBatchSize)
+        return try await withThrowingTaskGroup(
+            of: [(Int, Int64, PhysicalObject, String)].self
+        ) { group in
+            for batch in batches {
+                group.addTask {
+                    try await Self.sampleBatch(batch, hasher: hasher, limiter: limiter, chunkSize: chunkSize)
                 }
-                var collected: [(Int, (object: PhysicalObject, hash: String)?)] = []
-                for try await pair in group {
-                    collected.append(pair)
-                }
-                return collected.sorted { $0.0 < $1.0 }.map(\.1)
             }
-
-            // 按 sampled hash 再分桶，只保留 ≥2 个对象的
-            var byHash: [String: [(object: PhysicalObject, hash: String)]] = [:]
-            var hashOrder: [String] = []
-            for case let object? in sampled {
-                if byHash[object.hash] == nil { hashOrder.append(object.hash) }
-                byHash[object.hash, default: []].append(object)
+            var collected: [(Int, Int64, PhysicalObject, String)] = []
+            for try await found in group {
+                collected.append(contentsOf: found)
             }
-            for hash in hashOrder {
-                if let group = byHash[hash], group.count >= 2 {
-                    result.append((size, group))
-                }
+            collected.sort { $0.0 < $1.0 }
+            return collected.map { (order: $0.0, size: $0.1, object: $0.2, hash: $0.3) }
+        }
+    }
+
+    private static func hashWork(
+        from buckets: [(size: Int64, objects: [PhysicalObject])]
+    ) -> [HashWork] {
+        var jobs: [HashWork] = []
+        var order = 0
+        for bucket in buckets {
+            for object in bucket.objects {
+                jobs.append(HashWork(order: order, size: bucket.size, object: object))
+                order += 1
             }
         }
+        return jobs
+    }
 
-        try Task.checkCancellation()
+    private static func slices<T>(of items: [T], size: Int) -> [[T]] {
+        guard !items.isEmpty else { return [] }
+        let step = max(1, size)
+        var result: [[T]] = []
+        var start = items.startIndex
+        while start < items.endIndex {
+            let end = items.index(start, offsetBy: step, limitedBy: items.endIndex) ?? items.endIndex
+            result.append(Array(items[start..<end]))
+            start = end
+        }
         return result
     }
 
+    private static func sampleBatch(
+        _ jobs: [HashWork],
+        hasher: any DuplicateContentHashing,
+        limiter: AsyncLimiter,
+        chunkSize: Int64
+    ) async throws -> [(Int, Int64, PhysicalObject, String)] {
+        try await limiter.withPermit {
+            var found: [(Int, Int64, PhysicalObject, String)] = []
+            found.reserveCapacity(jobs.count)
+            for job in jobs {
+                try Task.checkCancellation()
+                guard let hash = hasher.sampledHash(
+                    path: job.object.metadata.path,
+                    logicalSize: job.object.metadata.logicalSize,
+                    chunkSize: chunkSize
+                ) else { continue }
+                found.append((job.order, job.size, job.object, hash))
+            }
+            return found
+        }
+    }
+
+    private static func groupSampled(
+        _ sampled: [(order: Int, size: Int64, object: PhysicalObject, hash: String)]
+    ) -> [(size: Int64, sampled: [(object: PhysicalObject, hash: String)])] {
+        var result: [(size: Int64, sampled: [(object: PhysicalObject, hash: String)])] = []
+        var index = 0
+        while index < sampled.count {
+            let size = sampled[index].size
+            var batch: [(object: PhysicalObject, hash: String)] = []
+            while index < sampled.count, sampled[index].size == size {
+                batch.append((sampled[index].object, sampled[index].hash))
+                index += 1
+            }
+            result.append(contentsOf: sampledGroups(size: size, batch: batch))
+        }
+        return result
+    }
+
+    private static func sampledGroups(
+        size: Int64,
+        batch: [(object: PhysicalObject, hash: String)]
+    ) -> [(size: Int64, sampled: [(object: PhysicalObject, hash: String)])] {
+        var byHash: [String: [(object: PhysicalObject, hash: String)]] = [:]
+        var hashOrder: [String] = []
+        for entry in batch {
+            if byHash[entry.hash] == nil { hashOrder.append(entry.hash) }
+            byHash[entry.hash, default: []].append(entry)
+        }
+        return hashOrder.compactMap { hash in
+            guard let group = byHash[hash], group.count >= 2 else { return nil }
+            return (size, group)
+        }
+    }
+
     // MARK: - Phase 4: full hash 确认（持久化缓存）
+
+    private struct ConfirmedPiece: Sendable {
+        let order: Int
+        let object: PhysicalObject
+        let sampledHash: String
+        let fullHash: String
+    }
 
     private func confirmByFullHash(
         sampledGroups: [(size: Int64, sampled: [(object: PhysicalObject, hash: String)])],
         context: ScanContext
     ) async throws -> [ConfirmedGroup] {
-        let cache = hashCache ?? FileHashCache()
-        var groups: [ConfirmedGroup] = []
+        let outcome = try await confirmPieces(
+            sampledGroups: sampledGroups,
+            limiter: context.hashTaskLimiter
+        )
+        let groups = Self.confirmedGroups(from: outcome.pieces, spans: Self.spans(of: sampledGroups))
+        try Task.checkCancellation()
+        if let cache = outcome.cache {
+            await cache.flush()
+        }
+        return groups
+    }
 
-        for (_, sampled) in sampledGroups {
-            let confirmed: [(object: PhysicalObject, sampledHash: String, fullHash: String)?] = try await withThrowingTaskGroup(
-                of: (Int, (object: PhysicalObject, sampledHash: String, fullHash: String)?).self
-            ) { group in
-                for (index, entry) in sampled.enumerated() {
-                    group.addTask {
-                        do {
-                            let fullHash = try await context.hashTaskLimiter.withPermit {
-                                try await cache.fullHash(for: entry.object.metadata)
-                            }
-                            return (index, (entry.object, entry.hash, fullHash))
-                        } catch is CancellationError {
-                            throw CancellationError()
-                        } catch {
-                            // 单个文件读取失败跳过该对象，不影响整组
-                            return (index, nil)
-                        }
-                    }
+    /// 小文件的抽样结果就是全量结果，不再读一次，也不写入持久缓存。
+    private func confirmPieces(
+        sampledGroups: [(size: Int64, sampled: [(object: PhysicalObject, hash: String)])],
+        limiter: AsyncLimiter
+    ) async throws -> (pieces: [ConfirmedPiece], cache: FileHashCache?) {
+        var direct: [ConfirmedPiece] = []
+        var pending: [(order: Int, object: PhysicalObject, sampledHash: String)] = []
+        var order = 0
+        for group in sampledGroups {
+            for entry in group.sampled {
+                if entry.object.metadata.logicalSize <= Self.sampleChunkSize {
+                    direct.append(ConfirmedPiece(
+                        order: order,
+                        object: entry.object,
+                        sampledHash: entry.hash,
+                        fullHash: entry.hash
+                    ))
+                } else {
+                    pending.append((order, entry.object, entry.hash))
                 }
-                var collected: [(Int, (object: PhysicalObject, sampledHash: String, fullHash: String)?)] = []
-                for try await pair in group {
-                    collected.append(pair)
-                }
-                return collected.sorted { $0.0 < $1.0 }.map(\.1)
-            }
-
-            // 按 full hash 分组，≥2 个不同物理对象才形成重复组
-            var byHash: [String: [(object: PhysicalObject, sampledHash: String)]] = [:]
-            var hashOrder: [String] = []
-            for case let entry? in confirmed {
-                if byHash[entry.fullHash] == nil { hashOrder.append(entry.fullHash) }
-                byHash[entry.fullHash, default: []].append((entry.object, entry.sampledHash))
-            }
-
-            for hash in hashOrder {
-                guard let objects = byHash[hash], objects.count >= 2 else { continue }
-                // 组内必须含 ≥2 个不同 inode（同 inode 硬链接不构成重复组）
-                let distinctInodes = Set(objects.map {
-                    "\($0.object.metadata.identity.device):\($0.object.metadata.identity.inode)"
-                })
-                guard distinctInodes.count >= 2 else { continue }
-                groups.append(ConfirmedGroup(id: hash, objects: objects))
+                order += 1
             }
         }
+        guard !pending.isEmpty else {
+            return (direct.sorted { $0.order < $1.order }, hashCache)
+        }
+        let cache = hashCache ?? FileHashCache()
+        let hashed = try await fullHashes(pending, cache: cache, limiter: limiter)
+        return ((direct + hashed).sorted { $0.order < $1.order }, cache)
+    }
 
-        try Task.checkCancellation()
-        // 显式落盘点：本阶段累计的新 hash 一次性批量写盘
-        await cache.flush()
+    private func fullHashes(
+        _ pending: [(order: Int, object: PhysicalObject, sampledHash: String)],
+        cache: FileHashCache,
+        limiter: AsyncLimiter
+    ) async throws -> [ConfirmedPiece] {
+        try await withThrowingTaskGroup(of: ConfirmedPiece?.self) { group in
+            for entry in pending {
+                group.addTask {
+                    try await Self.fullHash(of: entry, cache: cache, limiter: limiter)
+                }
+            }
+            var collected: [ConfirmedPiece] = []
+            for try await piece in group {
+                if let piece { collected.append(piece) }
+            }
+            return collected
+        }
+    }
+
+    private static func fullHash(
+        of entry: (order: Int, object: PhysicalObject, sampledHash: String),
+        cache: FileHashCache,
+        limiter: AsyncLimiter
+    ) async throws -> ConfirmedPiece? {
+        do {
+            let fullHash = try await limiter.withPermit {
+                try await cache.fullHash(for: entry.object.metadata)
+            }
+            return ConfirmedPiece(
+                order: entry.order,
+                object: entry.object,
+                sampledHash: entry.sampledHash,
+                fullHash: fullHash
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
+    }
+
+    private static func spans(
+        of sampledGroups: [(size: Int64, sampled: [(object: PhysicalObject, hash: String)])]
+    ) -> [(start: Int, end: Int)] {
+        var spans: [(start: Int, end: Int)] = []
+        var cursor = 0
+        for group in sampledGroups {
+            let start = cursor
+            cursor += group.sampled.count
+            spans.append((start, cursor))
+        }
+        return spans
+    }
+
+    private static func confirmedGroups(
+        from pieces: [ConfirmedPiece],
+        spans: [(start: Int, end: Int)]
+    ) -> [ConfirmedGroup] {
+        var groups: [ConfirmedGroup] = []
+        var cursor = 0
+        for span in spans {
+            var batch: [(object: PhysicalObject, sampledHash: String, fullHash: String)] = []
+            while cursor < pieces.count, pieces[cursor].order < span.end {
+                let piece = pieces[cursor]
+                if piece.order >= span.start {
+                    batch.append((piece.object, piece.sampledHash, piece.fullHash))
+                }
+                cursor += 1
+            }
+            groups.append(contentsOf: Self.groups(in: batch))
+        }
         return groups
+    }
+
+    private static func groups(
+        in batch: [(object: PhysicalObject, sampledHash: String, fullHash: String)]
+    ) -> [ConfirmedGroup] {
+        var byHash: [String: [(object: PhysicalObject, sampledHash: String)]] = [:]
+        var hashOrder: [String] = []
+        for entry in batch {
+            if byHash[entry.fullHash] == nil { hashOrder.append(entry.fullHash) }
+            byHash[entry.fullHash, default: []].append((entry.object, entry.sampledHash))
+        }
+        return hashOrder.compactMap { hash in
+            guard let objects = byHash[hash], objects.count >= 2 else { return nil }
+            let distinctInodes = Set(objects.map {
+                "\($0.object.metadata.identity.device):\($0.object.metadata.identity.inode)"
+            })
+            guard distinctInodes.count >= 2 else { return nil }
+            return ConfirmedGroup(id: hash, objects: objects)
+        }
     }
 }

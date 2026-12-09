@@ -218,7 +218,8 @@ struct DuplicateFilesScanTests {
 
     @Test("缓存未变化时第二次扫描不重复 full hash")
     func secondScanUsesHashCache() async throws {
-        let dir = try makeFixture(files: [("a.bin", 4_096), ("b.bin", 4_096)])
+        // 大于抽样块才会走全量哈希和持久缓存。小文件由抽样结果直接确认。
+        let dir = try makeFixture(files: [("a.bin", 70_000), ("b.bin", 70_000)])
         defer { try? FileManager.default.removeItem(atPath: dir) }
 
         let cacheURL = URL(fileURLWithPath: NSTemporaryDirectory() + "dup-cache-\(UUID().uuidString).json")
