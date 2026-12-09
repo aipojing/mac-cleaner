@@ -71,4 +71,38 @@ struct DuplicateFinderViewModelTests {
         #expect(viewModel.groups.first?.files.contains { $0.path == victim.path } == true,
                 "失败项应保留在列表中")
     }
+
+    @Test("指定目录为空时不生成删除计划，并请求选择目录")
+    func emptyPreferredDirectoryLeavesKeptFilesEmpty() async throws {
+        let (root, module) = try makeFixture()
+        defer { try? FileManager.default.removeItem(atPath: root) }
+        let viewModel = DuplicateFinderViewModel(module: module)
+        await viewModel.performScanForTesting()
+
+        viewModel.preferredDirectory = ""
+        viewModel.applyStrategy(.keepInDirectory)
+
+        #expect(viewModel.keptFiles.isEmpty)
+        #expect(viewModel.itemsToDelete.isEmpty)
+        #expect(viewModel.wantsDirectoryPicker)
+    }
+
+    @Test("指定目录按路径边界保留；目录外的组没有待删项")
+    func directoryStrategySkipsGroupsOutsideTheDirectory() {
+        let inside = DuplicateFile(path: "/a/Doc/x", size: 10, modifiedDate: Date(timeIntervalSince1970: 1))
+        let sibling = DuplicateFile(path: "/a/Documents-old/x", size: 10, modifiedDate: Date(timeIntervalSince1970: 2))
+        let elsewhereA = DuplicateFile(path: "/tmp/a", size: 10, modifiedDate: Date(timeIntervalSince1970: 1))
+        let elsewhereB = DuplicateFile(path: "/tmp/b", size: 10, modifiedDate: Date(timeIntervalSince1970: 2))
+        let matched = DuplicateGroup(id: "matched", fileSize: 10, files: [sibling, inside])
+        let unmatched = DuplicateGroup(id: "unmatched", fileSize: 10, files: [elsewhereA, elsewhereB])
+        let viewModel = DuplicateFinderViewModel()
+        viewModel.groups = [matched, unmatched]
+        viewModel.preferredDirectory = "/a/Doc"
+
+        viewModel.applyStrategy(.keepInDirectory)
+
+        #expect(viewModel.keptFiles[matched.id] == inside.id)
+        #expect(viewModel.keptFiles[unmatched.id] == nil)
+        #expect(Set(viewModel.itemsToDelete.map(\.path)) == [sibling.path])
+    }
 }

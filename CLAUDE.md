@@ -45,7 +45,7 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 **排除规则**: `ExclusionRule` 支持路径 glob、最近 N 天、最小大小、永久保留四种类型，持久化到 `~/Library/Application Support/MacCleaner/exclusions.json`。
 
-**重复文件**: `DuplicateFilesModule` 按逻辑大小分桶后再做抽样和全量哈希。遍历时跳过 `st_flags` 含 `SF_DATALESS` 的文件，不读取内容；跳过数量写入一条 `ScanIssue`（“N 个未下载到本机的 iCloud 文件未参与比较”）。
+**重复文件**: `DuplicateFilesModule` 按逻辑大小分桶后再做抽样和全量哈希。遍历时跳过 `st_flags` 含 `SF_DATALESS` 的文件，不读取内容；跳过数量写入一条 `ScanIssue`（“N 个未下载到本机的 iCloud 文件未参与比较”）。指定目录策略只匹配目录本身或其子路径（`path == dir || path.hasPrefix(dir + "/")`）。目录为空时不生成删除计划并弹出目录选择；某一组里没有文件位于该目录时，该组没有待删项。
 
 **大文件安全边界**: `LargeFileScannerModule` 与 `DiskScanner.largeFiles(under:)` 遍历时用 `ProjectArtifactRules` 跳过构建产物目录。`LargeFileClassifier` 输出 `vm-disk`/`database`/`model-weights`/`tool-state` 四类标签（任意位置 `hub/models--`/`hub/datasets--` 下 `blobs/` 内的文件与“模型扩展名 + `.partial`/`.incomplete`/`.part`”为 `model-weights`；`system-images/` 之下或 `.avd/` 内的 `*.img` 为 `vm-disk`），`CleanupSelectionPolicy.isBulkEligible` 对其返回 false。`LargeFileProtection` 定义受保护子树（`~/.colima`、`~/.lima`、`~/.orbstack`、`~/.cache/huggingface/hub`），`DeletionPolicyCatalog` 只对 `largeFiles` 加入，`Deleter` 拒绝时的失败信息指向负责模块；App 对这些条目禁用勾选。大文件扫描记录修改时间与逻辑大小，`CandidateMerger` 保留该指纹；指纹缺失或扫描后内容变化时 `Deleter` 拒绝删除。
 

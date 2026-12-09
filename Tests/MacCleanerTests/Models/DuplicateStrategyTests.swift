@@ -60,15 +60,22 @@ struct DuplicateStrategyTests {
         #expect(!removedPaths.contains("/Users/test/Downloads/backup/photo.jpg"))
     }
 
-    @Test("keepInDirectory falls back to keepNewest when no match")
-    func keepInDirectoryFallback() {
-        let group = Self.makeGroup()
-        let toRemove = group.keepInDirectory("/nonexistent/path")
+    @Test("目录 /a/Doc 只保留该目录下的文件，不匹配更长的兄弟前缀")
+    func keepInDirectoryRespectsPathBoundary() {
+        let files = [
+            DuplicateFile(path: "/a/Documents-old/x", size: 10, modifiedDate: Date(timeIntervalSince1970: 2)),
+            DuplicateFile(path: "/a/Doc/x", size: 10, modifiedDate: Date(timeIntervalSince1970: 1)),
+        ]
+        let group = DuplicateGroup(id: "boundary", fileSize: 10, files: files)
+        let removedPaths = Set(group.keepInDirectory("/a/Doc").map(\.path))
+        #expect(removedPaths == ["/a/Documents-old/x"])
+    }
 
-        #expect(toRemove.count == 2)
-        // Should fall back to keepNewest behavior
-        let removedPaths = Set(toRemove.map(\.path))
-        #expect(!removedPaths.contains("/Users/test/Desktop/a/b/c/photo.jpg"))
+    @Test("指定目录下没有文件时不生成删除列表")
+    func keepInDirectoryWithoutMatchRemovesNothing() {
+        let group = Self.makeGroup()
+        #expect(group.keepInDirectory("/nonexistent/path").isEmpty)
+        #expect(group.keepInDirectory("").isEmpty)
     }
 
     @Test("Single file group returns empty removal list")

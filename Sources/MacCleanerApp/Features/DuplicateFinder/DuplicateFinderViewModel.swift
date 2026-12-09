@@ -19,6 +19,8 @@ final class DuplicateFinderViewModel {
     var keptFiles: [String: UUID] = [:]
     var selectedStrategy: DuplicateRetentionStrategy = .keepNewest
     var preferredDirectory: String = ""
+    /// 选择“指定目录”时目录仍为空。界面据此弹出目录选择。
+    var wantsDirectoryPicker = false
     /// 最近一次清理的失败摘要（成功或尚未清理时为 nil）
     var lastCleanError: String?
 
@@ -85,18 +87,28 @@ final class DuplicateFinderViewModel {
         }
     }
 
-    /// 对所有组应用保留策略，更新 keptFiles
+    /// 对所有组应用保留策略，更新 keptFiles。
+    /// 指定目录为空时清空删除计划并请求选择目录。
+    /// 某一组里没有文件位于该目录时，该组不写入 keptFiles，因此没有待删项。
     func applyStrategy(_ strategy: DuplicateRetentionStrategy) {
         selectedStrategy = strategy
-        for group in groups {
-            let toRemove = group.filesToRemove(
-                strategy: strategy,
-                preferredDirectory: strategy == .keepInDirectory ? preferredDirectory : nil
-            )
-            let removeIDs = Set(toRemove.map(\.id))
-            let keepFile = group.files.first { !removeIDs.contains($0.id) }
-            keptFiles[group.id] = keepFile?.id ?? group.files.first?.id
+        if strategy == .keepInDirectory, preferredDirectory.isEmpty {
+            keptFiles = [:]
+            wantsDirectoryPicker = true
+            return
         }
+        wantsDirectoryPicker = false
+        var selection: [String: UUID] = [:]
+        for group in groups {
+            let directory = strategy == .keepInDirectory ? preferredDirectory : nil
+            let toRemove = group.filesToRemove(strategy: strategy, preferredDirectory: directory)
+            guard !toRemove.isEmpty else { continue }
+            let removeIDs = Set(toRemove.map(\.id))
+            if let keepFile = group.files.first(where: { !removeIDs.contains($0.id) }) {
+                selection[group.id] = keepFile.id
+            }
+        }
+        keptFiles = selection
     }
 
     func clean() {

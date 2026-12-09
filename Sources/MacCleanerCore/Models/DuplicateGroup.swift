@@ -42,7 +42,8 @@ public struct DuplicateGroup: Identifiable, Sendable {
 
     // MARK: - 保留策略
 
-    /// 应用策略后返回应删除的文件列表（保留 1 份，其余标为删除）
+    /// 应用策略后返回应删除的文件列表。
+    /// 指定目录为空，或组内没有文件位于该目录时，返回空列表，不回退到其他策略。
     public func filesToRemove(strategy: DuplicateRetentionStrategy, preferredDirectory: String? = nil) -> [DuplicateFile] {
         guard files.count >= 2 else { return [] }
 
@@ -53,13 +54,14 @@ public struct DuplicateGroup: Identifiable, Sendable {
         case .keepShortestPath:
             keepFile = files.min(by: { $0.path.count < $1.path.count })
         case .keepInDirectory:
-            guard let dir = preferredDirectory else {
-                // 无指定目录时回退到 keepNewest
-                keepFile = files.max(by: { $0.modifiedDate < $1.modifiedDate })
+            let directory = preferredDirectory ?? ""
+            guard !directory.isEmpty else {
+                keepFile = nil
                 break
             }
-            keepFile = files.first { $0.path.hasPrefix(dir) }
-                ?? files.max(by: { $0.modifiedDate < $1.modifiedDate })
+            keepFile = files.first { file in
+                file.path == directory || file.path.hasPrefix(directory + "/")
+            }
         }
 
         guard let keep = keepFile else { return [] }

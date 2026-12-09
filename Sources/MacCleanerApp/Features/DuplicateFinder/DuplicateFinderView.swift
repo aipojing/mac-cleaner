@@ -278,6 +278,11 @@ struct DuplicateFinderView: View {
                     .controlSize(.small)
             }
         }
+        .onChange(of: viewModel.wantsDirectoryPicker) { _, wants in
+            guard wants else { return }
+            showDirectoryPicker = true
+            viewModel.wantsDirectoryPicker = false
+        }
         .fileImporter(
             isPresented: $showDirectoryPicker,
             allowedContentTypes: [.folder]
