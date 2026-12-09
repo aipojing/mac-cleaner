@@ -9,6 +9,21 @@ enum SettingsTab: String {
     case ai
 }
 
+struct SettingsWindowSize: Equatable {
+    var width: Double
+    var height: Double
+
+    /// AI 页内容按 900 宽设计，其余标签保持原来的设置窗口。
+    static func size(for tab: SettingsTab) -> SettingsWindowSize {
+        switch tab {
+        case .ai:
+            return SettingsWindowSize(width: 900, height: 680)
+        case .appearance, .language, .projectRoots, .exclusions, .scheduledScan:
+            return SettingsWindowSize(width: 420, height: 420)
+        }
+    }
+}
+
 enum SettingsNavigation {
     static let selectedTabStorageKey = "settingsSelectedTab"
 

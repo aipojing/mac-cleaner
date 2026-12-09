@@ -47,7 +47,11 @@ struct SettingsView: View {
             }
             .tag(SettingsTab.ai.rawValue)
         }
-        .frame(width: 420, height: 420)
+        .frame(width: windowSize.width, height: windowSize.height)
+    }
+
+    private var windowSize: SettingsWindowSize {
+        SettingsWindowSize.size(for: SettingsTab(rawValue: selectedTab) ?? .appearance)
     }
 
     // MARK: - 外观
