@@ -405,7 +405,7 @@ struct ResultsView: View {
                         .font(.callout)
                         .fontWeight(.medium)
                         .foregroundStyle(.primary)
-                    Text("\(result.items.count) 项  \(SizeFormatter.format(bytes: result.totalSize))")
+                    Text("\(result.items.count) 项  \(SizeFormatter.format(bytes: viewModel.moduleTotalSize(for: result.module)))")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -509,7 +509,7 @@ struct ResultsView: View {
             Text(result.module.displayName)
                 .font(.headline)
 
-            Text("共 \(SizeFormatter.format(bytes: result.totalSize))")
+            Text("共 \(SizeFormatter.format(bytes: viewModel.moduleTotalSize(for: result.module)))")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
 

@@ -43,15 +43,17 @@ extension ResultsViewModel {
     func toggleModule(_ moduleID: ModuleIdentifier) {
         let eligibleItems = bulkEligibleItems(for: moduleID)
         guard !eligibleItems.isEmpty else { return }
+        var ids = selectedItemIDs
         if allBulkEligibleSelected(for: moduleID) {
             for item in eligibleItems {
-                selectedItemIDs.remove(item.id)
+                ids.remove(item.id)
             }
         } else {
             for item in eligibleItems {
-                selectedItemIDs.insert(item.id)
+                ids.insert(item.id)
             }
         }
+        selectedItemIDs = ids
     }
 
     func toggleItem(_ item: CleanableItem) {
