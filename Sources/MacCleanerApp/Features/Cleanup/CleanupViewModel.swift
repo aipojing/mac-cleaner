@@ -121,9 +121,14 @@ final class CleanupViewModel {
 
     var state: State = .idle
     private let history: CleanupHistoryStore
+    private let exclusions: any ExclusionManaging
 
-    init(history: CleanupHistoryStore = .shared) {
+    init(
+        history: CleanupHistoryStore = .shared,
+        exclusions: any ExclusionManaging = ExclusionManager.shared
+    ) {
         self.history = history
+        self.exclusions = exclusions
     }
 
     func clean(items: [CleanableItem], dryRun: Bool = false) {
@@ -136,16 +141,23 @@ final class CleanupViewModel {
         }
     }
 
-    /// 测试可等待的清理入口。模块抛错或缺失时记为该模块的失败项并继续，
-    /// 结束后进入完成态并写一次历史。`.failed` 不用于中途失败。
+    /// 测试可等待的清理入口。规则文件不可用时进入 `.failed` 且不写历史。
+    /// 模块抛错或缺失时记为该模块的失败项并继续，结束后进入完成态并写一次历史。
     func runClean(
         items: [CleanableItem],
         dryRun: Bool,
         modules: [any CleanerModule]
     ) async {
-        let work = ModuleCleanupBatch.entries(items: items, modules: modules)
-        var reports: [CleanupReport] = []
-        reports.reserveCapacity(work.count)
+        let prepared: ModuleCleanupBatch.CleanupPreparation
+        do {
+            prepared = try await ModuleCleanupBatch.prepare(items: items, exclusions: exclusions)
+        } catch {
+            state = .failed(error.localizedDescription)
+            return
+        }
+        let work = ModuleCleanupBatch.entries(items: prepared.items, modules: modules)
+        var reports = ModuleCleanupBatch.excludedReports(for: prepared.excluded, dryRun: dryRun)
+        reports.reserveCapacity(reports.count + work.count)
         for (index, entry) in work.enumerated() {
             state = .cleaning(
                 progress: Double(index + 1) / Double(work.count),

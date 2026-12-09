@@ -100,14 +100,61 @@ public enum ModuleCleanupBatch {
         }
     }
 
+    public struct CleanupPreparation: Sendable {
+        public let items: [CleanableItem]
+        public let excluded: [CleanableItem]
+    }
+
+    /// 规则文件不可用时抛出，不删除任何条目。命中规则的条目从待清理列表剔除。
+    public static func prepare(
+        items: [CleanableItem],
+        exclusions: any ExclusionManaging
+    ) async throws -> CleanupPreparation {
+        if let message = await exclusions.cleanupBlockedMessage() {
+            throw ExclusionStoreError(message: message)
+        }
+        let excluded = await exclusions.excludedFromCleanup(items)
+        let excludedIDs = Set(excluded.map(\.id))
+        return CleanupPreparation(
+            items: items.filter { !excludedIDs.contains($0.id) },
+            excluded: excluded
+        )
+    }
+
+    public static func excludedReports(for items: [CleanableItem], dryRun: Bool) -> [CleanupReport] {
+        let grouped = Dictionary(grouping: items, by: \.category)
+        return ModuleIdentifier.allCases.compactMap { identifier in
+            guard let batch = grouped[identifier], !batch.isEmpty else { return nil }
+            return CleanupReport(
+                module: identifier,
+                failedItems: batch.map {
+                    FailedItem(
+                        path: $0.path,
+                        error: "命中排除规则",
+                        reason: .unknown,
+                        expectedSize: $0.size
+                    )
+                },
+                dryRun: dryRun
+            )
+        }
+    }
+
     public static func run(
         items: [CleanableItem],
         modules: [any CleanerModule],
         dryRun: Bool,
+        exclusions: (any ExclusionManaging)? = nil,
         notify: (@Sendable (ModuleCleanupNotice) async -> Void)? = nil
-    ) async -> Outcome {
-        let work = entries(items: items, modules: modules)
+    ) async throws -> Outcome {
+        var pending = items
         var reports: [CleanupReport] = []
+        if let exclusions {
+            let prepared = try await prepare(items: items, exclusions: exclusions)
+            pending = prepared.items
+            reports.append(contentsOf: excludedReports(for: prepared.excluded, dryRun: dryRun))
+        }
+        let work = entries(items: pending, modules: modules)
         var errors: [ModuleError] = []
         for (index, entry) in work.enumerated() {
             await notify?(.willClean(index: index, count: work.count, displayName: entry.displayName))

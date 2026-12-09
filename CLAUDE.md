@@ -43,7 +43,7 @@ MacCleanerCore (library)    ← 纯 Foundation，无 UI 框架依赖
 
 **删除验证**: `CleanupReport` 跟踪 `expectedSize`/`actualFreed` 差异，`FailedItem` 按 `FailureReason`（permissionDenied/fileInUse/notFound/diskFull/unknown）分类。`Deleter` 删除前检查文件存在性，删除后 stat 确认。
 
-**排除规则**: `ExclusionRule` 支持路径 glob、最近 N 天、最小大小、永久保留四种类型，持久化到 `~/Library/Application Support/MacCleaner/exclusions.json`。
+**排除规则**: `ExclusionRule` 支持路径 glob、最近 N 天、最小大小、永久保留四种类型，持久化到 `~/Library/Application Support/MacCleaner/exclusions.json`。解码失败时原文件改名为 `exclusions.json.corrupt-<时间戳>`，管理器进入不可用状态：扫描照常，App 与 CLI 的清理入口拒绝执行并提示备份位置。`permanentKeep` 和精确路径规则同时排除被保护路径的祖先目录。模块范围按条目的 `sourceModules` 判断。清理前再复核一次，命中的条目记为失败（“命中排除规则”）且不删除。定时扫描只扫描、不删除。
 
 **重复文件**: `DuplicateFilesModule` 按逻辑大小分桶后再做抽样和全量哈希。遍历时跳过 `st_flags` 含 `SF_DATALESS` 的文件，不读取内容；跳过数量写入一条 `ScanIssue`（“N 个未下载到本机的 iCloud 文件未参与比较”）。指定目录策略只匹配目录本身或其子路径（`path == dir || path.hasPrefix(dir + "/")`）。目录为空时不生成删除计划并弹出目录选择；某一组里没有文件位于该目录时，该组没有待删项。
 

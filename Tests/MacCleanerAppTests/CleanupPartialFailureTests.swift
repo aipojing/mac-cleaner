@@ -25,7 +25,10 @@ struct CleanupPartialFailureTests {
             CleanableItem(path: "/tmp/ok", displayName: "ok", size: 10, category: .developerCaches),
         ]
 
-        let viewModel = CleanupViewModel(history: store)
+        let viewModel = CleanupViewModel(
+            history: store,
+            exclusions: ExclusionManager(storePath: directory.appendingPathComponent("exclusions.json").path)
+        )
         await viewModel.runClean(items: items, dryRun: false, modules: modules)
 
         guard case .done(let summary) = viewModel.state else {

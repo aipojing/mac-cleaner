@@ -216,10 +216,11 @@ public struct CleanCommand: AsyncParsableCommand {
         dryRun: Bool
     ) async throws {
         print("\n\(ANSIStyle.bold)🧹 开始清理...\(ANSIStyle.reset)\n")
-        let outcome = await ModuleCleanupBatch.run(
+        let outcome = try await ModuleCleanupBatch.run(
             items: items,
             modules: modules,
             dryRun: dryRun,
+            exclusions: ExclusionManager.shared,
             notify: { notice in
                 Self.printCleanProgress(notice)
             }

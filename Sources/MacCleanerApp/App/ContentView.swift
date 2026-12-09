@@ -15,7 +15,7 @@ struct ContentView: View {
     @State private var appUninstallerVM = AppUninstallerViewModel(
         snapshotCache: ApplicationScanSnapshotCacheStore()
     )
-    @State private var duplicateFinderVM = DuplicateFinderViewModel()
+    @State private var duplicateFinderVM = DuplicateFinderViewModel(exclusions: ExclusionManager.shared)
     @State private var diskVizVM = DiskVisualizationViewModel()
     @State private var activityMonitorVM: ActivityMonitorViewModel
 

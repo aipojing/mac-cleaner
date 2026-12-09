@@ -5,7 +5,7 @@ import Testing
 @Suite("多模块清理批次")
 struct ModuleCleanupBatchTests {
     @Test("前一个模块成功、后一个抛错时保留两边的结果，并按 allCases 顺序执行")
-    func continuesAfterModuleThrows() async {
+    func continuesAfterModuleThrows() async throws {
         let order = CleanupCallOrder()
         let modules: [any CleanerModule] = [
             ScriptedCleanModule(identifier: .xcode, displayName: "Xcode", order: order, error: "模拟失败"),
@@ -16,7 +16,7 @@ struct ModuleCleanupBatchTests {
             CleanableItem(path: "/tmp/ok", displayName: "ok", size: 10, category: .developerCaches),
         ]
 
-        let outcome = await ModuleCleanupBatch.run(items: items, modules: modules, dryRun: false)
+        let outcome = try await ModuleCleanupBatch.run(items: items, modules: modules, dryRun: false)
 
         #expect(await order.ids == [.developerCaches, .xcode])
         let succeeded = outcome.reports.first { $0.module == .developerCaches }
@@ -34,12 +34,12 @@ struct ModuleCleanupBatchTests {
     }
 
     @Test("找不到模块时把该模块的条目记为失败")
-    func missingModuleIsReported() async {
+    func missingModuleIsReported() async throws {
         let items = [
             CleanableItem(path: "/tmp/gone", displayName: "gone", size: 4, category: .docker),
         ]
 
-        let outcome = await ModuleCleanupBatch.run(items: items, modules: [], dryRun: false)
+        let outcome = try await ModuleCleanupBatch.run(items: items, modules: [], dryRun: false)
 
         #expect(outcome.reports.count == 1)
         #expect(outcome.reports[0].failureCount == 1)

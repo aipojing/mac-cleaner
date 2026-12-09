@@ -25,9 +25,14 @@ final class DuplicateFinderViewModel {
     var lastCleanError: String?
 
     private let module: DuplicateFilesModule
+    private let exclusions: (any ExclusionManaging)?
 
-    init(module: DuplicateFilesModule = DuplicateFilesModule()) {
+    init(
+        module: DuplicateFilesModule = DuplicateFilesModule(),
+        exclusions: (any ExclusionManaging)? = nil
+    ) {
         self.module = module
+        self.exclusions = exclusions
     }
 
     var totalWastedSpace: Int64 {
@@ -131,7 +136,19 @@ final class DuplicateFinderViewModel {
 
     private func performClean(items: [CleanableItem]) async {
         do {
-            let report = try await module.clean(items: items, dryRun: false)
+            var targets = items
+            if let exclusions {
+                let prepared = try await ModuleCleanupBatch.prepare(items: items, exclusions: exclusions)
+                targets = prepared.items
+                if !prepared.excluded.isEmpty {
+                    lastCleanError = "命中排除规则"
+                }
+            }
+            guard !targets.isEmpty else {
+                phase = .done
+                return
+            }
+            let report = try await module.clean(items: targets, dryRun: false)
 
             // 从列表中移除已删除的文件，保留失败项供用户查看
             let deletedPaths = Set(report.deletedItems.map(\.path))

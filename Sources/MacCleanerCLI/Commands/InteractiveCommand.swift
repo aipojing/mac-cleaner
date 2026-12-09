@@ -101,10 +101,11 @@ public struct InteractiveCommand {
 
         // Step 7: Execute。单个模块抛错时记为失败并继续，最后仍输出汇总。
         print("\n\(ANSIStyle.bold)🧹 开始清理...\(ANSIStyle.reset)\n")
-        let outcome = await ModuleCleanupBatch.run(
+        let outcome = try await ModuleCleanupBatch.run(
             items: selectedItems,
             modules: selectedModules,
             dryRun: false,
+            exclusions: ExclusionManager.shared,
             notify: { notice in
                 Self.printInteractiveCleanup(notice)
             }
