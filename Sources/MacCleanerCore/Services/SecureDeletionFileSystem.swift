@@ -8,6 +8,8 @@ protocol SecureDeletionFileSystem: Sendable {
     func identity(directoryFD: Int32) throws -> FileIdentity
     func fingerprint(parentFD: Int32, name: String) throws -> DeletionContentFingerprint
     func createDirectory(parentFD: Int32, name: String, mode: mode_t) throws
+    /// 在已绑定的目录 fd 下排他创建普通文件并写完内容。不跟随链接。
+    func createRegularFile(parentFD: Int32, name: String, contents: Data) throws
     func openDirectory(parentFD: Int32, name: String) throws -> Int32
     func openEntry(parentFD: Int32, name: String, kind: FileObjectKind) throws -> Int32
     func linkCount(fd: Int32) throws -> UInt64

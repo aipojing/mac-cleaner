@@ -37,6 +37,15 @@ public struct Deleter: Sendable {
         )
 
         for (index, item) in items.enumerated() {
+            if CleanupInterrupt.shared.isInterrupted {
+                failed.append(FailedItem(
+                    path: item.path,
+                    error: "清理已中断，此项未开始",
+                    reason: .unknown,
+                    expectedSize: item.size
+                ))
+                continue
+            }
             onProgress?(item.displayName, index + 1, total)
 
             let target: DeletionGuard.ValidatedTarget

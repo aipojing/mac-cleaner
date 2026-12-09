@@ -77,6 +77,7 @@ public struct SystemLogsModule: CleanerModule {
         let dirs = scanner.subdirectories(at: logsPath)
         for dir in dirs {
             let name = (dir as NSString).lastPathComponent
+            if name.hasPrefix(InterruptedCleanupManifest.stagePrefix) { continue }
             if excludedFromUserLogs.contains(name) { continue }
 
             let size = try await context.directoryMeasurement(at: dir).allocatedBytes

@@ -44,6 +44,30 @@ struct POSIXSecureDeletionFileSystem: SecureDeletionFileSystem {
         }
     }
 
+    func createRegularFile(parentFD: Int32, name: String, contents: Data) throws {
+        let fd = openat(
+            parentFD,
+            name,
+            O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY | O_CLOEXEC,
+            mode_t(0o600)
+        )
+        guard fd >= 0 else {
+            throw Self.error(operation: "openat", path: name)
+        }
+        defer { close(fd) }
+        try contents.withUnsafeBytes { raw in
+            guard let baseAddress = raw.baseAddress else { return }
+            var offset = 0
+            while offset < raw.count {
+                let wrote = Darwin.write(fd, baseAddress.advanced(by: offset), raw.count - offset)
+                guard wrote > 0 else {
+                    throw Self.error(operation: "write", path: name)
+                }
+                offset += wrote
+            }
+        }
+    }
+
     func openDirectory(parentFD: Int32, name: String) throws -> Int32 {
         let fd = openat(parentFD, name, directoryOpenFlags)
         guard fd >= 0 else {

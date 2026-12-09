@@ -161,6 +161,33 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         )
 
         do {
+            let manifest = InterruptedCleanupManifest(
+                originalPath: target.canonicalPath,
+                createdAt: Date(),
+                pid: Int32(ProcessInfo.processInfo.processIdentifier)
+            )
+            try fileSystem.createRegularFile(
+                parentFD: stageFD,
+                name: InterruptedCleanupManifest.fileName,
+                contents: try manifest.encoded()
+            )
+        } catch {
+            var diagnostics = Self.describe(error)
+            appendStageCleanupDiagnostic(
+                parentFD: parentFD,
+                stage: createdStage,
+                stageFD: stageFD,
+                diagnostics: &diagnostics
+            )
+            return failed(
+                target: target,
+                expectedSize: expectedSize,
+                message: diagnostics,
+                reason: reason(for: error, default: .stagingFailed)
+            )
+        }
+
+        do {
             try fileSystem.rename(
                 fromParentFD: parentFD,
                 fromName: target.finalComponent,
@@ -880,6 +907,20 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         }
     }
 
+    private func removeManifest(stageFD: Int32) {
+        do {
+            try fileSystem.unlink(
+                parentFD: stageFD,
+                name: InterruptedCleanupManifest.fileName,
+                removeDirectory: false
+            )
+        } catch let error as SecureDeletionFileSystemError where error.code == ENOENT {
+            return
+        } catch {
+            return
+        }
+    }
+
     private func appendStageCleanupDiagnostic(
         parentFD: Int32,
         stage: CreatedDirectory,
@@ -896,6 +937,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
                 guard try fileSystem.identity(directoryFD: stageFD) == stage.identity else {
                     throw SecureDeletionStateError.identityChanged
                 }
+                removeManifest(stageFD: stageFD)
             }
             try fileSystem.unlink(parentFD: parentFD, name: stage.name, removeDirectory: true)
         } catch {

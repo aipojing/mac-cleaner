@@ -105,9 +105,13 @@ public struct ScanCoordinator: Sendable {
                         group.addTask {
                             let outcome: ScanModuleOutcome
                             do {
-                                let result = try await moduleLimiter.withPermit {
+                                let scanned = try await moduleLimiter.withPermit {
                                     try await module.scan(context: context)
                                 }
+                                let result = Self.appendingInterruptedResidues(
+                                    to: scanned,
+                                    roots: module.directorySizeRoots
+                                )
                                 let completed = await counter.increment()
                                 outcome = ScanModuleOutcome(
                                     module: module.identifier,
@@ -150,6 +154,20 @@ public struct ScanCoordinator: Sendable {
         } onCancel: {
             Task { await traversalStore.cancelAll() }
         }
+    }
+
+    private static func appendingInterruptedResidues(
+        to result: ScanResult,
+        roots: [String]
+    ) -> ScanResult {
+        let residues = InterruptedCleanupScanner.items(under: roots, category: result.module)
+        guard !residues.isEmpty else { return result }
+        return ScanResult(
+            module: result.module,
+            items: result.items + residues,
+            scanDuration: result.scanDuration,
+            issues: result.issues
+        )
     }
 
     /// 合并跨模块重复候选（同路径、目录覆盖），并按主 category 重建模块结果。

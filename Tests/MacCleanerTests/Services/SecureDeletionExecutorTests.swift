@@ -1748,6 +1748,10 @@ private final class FailingSecureDeletionFileSystem: SecureDeletionFileSystem, @
         }
     }
 
+    func createRegularFile(parentFD: Int32, name: String, contents: Data) throws {
+        Issue.record("unexpected manifest write")
+    }
+
     func openDirectory(parentFD: Int32, name: String) throws -> Int32 {
         Issue.record("unexpected relative directory open")
         return -1
@@ -1823,6 +1827,10 @@ private final class StageOpenFailingFileSystem: SecureDeletionFileSystem, @unche
 
     func createDirectory(parentFD: Int32, name: String, mode: mode_t) throws {
         try base.createDirectory(parentFD: parentFD, name: name, mode: mode)
+    }
+
+    func createRegularFile(parentFD: Int32, name: String, contents: Data) throws {
+        try base.createRegularFile(parentFD: parentFD, name: name, contents: contents)
     }
 
     func openDirectory(parentFD: Int32, name: String) throws -> Int32 {
@@ -1922,6 +1930,10 @@ private final class TrashVerificationFailingFileSystem: SecureDeletionFileSystem
 
     func createDirectory(parentFD: Int32, name: String, mode: mode_t) throws {
         try base.createDirectory(parentFD: parentFD, name: name, mode: mode)
+    }
+
+    func createRegularFile(parentFD: Int32, name: String, contents: Data) throws {
+        try base.createRegularFile(parentFD: parentFD, name: name, contents: contents)
     }
 
     func openDirectory(parentFD: Int32, name: String) throws -> Int32 {
@@ -2065,6 +2077,10 @@ private final class TrackingSecureDeletionFileSystem: SecureDeletionFileSystem, 
 
     func createDirectory(parentFD: Int32, name: String, mode: mode_t) throws {
         try base.createDirectory(parentFD: parentFD, name: name, mode: mode)
+    }
+
+    func createRegularFile(parentFD: Int32, name: String, contents: Data) throws {
+        try base.createRegularFile(parentFD: parentFD, name: name, contents: contents)
     }
 
     func openDirectory(parentFD: Int32, name: String) throws -> Int32 {

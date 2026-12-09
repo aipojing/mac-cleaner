@@ -41,8 +41,9 @@ Docker disk-image。两者的真实契约见第 5 节。
 - executor 在同一父目录用随机名排他创建 mode `0700` 的
   `.mac-cleaner-stage-<UUID>`。它记录 parent-relative identity，使用 `O_NOFOLLOW` 打开，
   并比较目录 fd identity 与父目录下 identity；任一步无法证明绑定都失败关闭。
-- 目标通过 `renameatx_np(..., RENAME_EXCL)` 排他移入已绑定 stage，随后再次比较 staged
-  identity 与可选 fingerprint。排他 rename 不覆盖并发占位对象。
+- 目标通过 `renameatx_np(..., RENAME_EXCL)` 排他移入已绑定 stage 之前，先在该 stage 内写入清单文件，
+  记录原始路径、时间和进程号。stage 清理时先 unlink 清单再移除目录。发布恢复包时保留清单。
+  随后再次比较 staged identity 与可选 fingerprint。排他 rename 不覆盖并发占位对象。
 - 初始或 staged 检查失败不会继续清理另一个对象。目标一旦进入 stage，原始路径不再作为
   删除来源；它只可能在回滚时作为排他、不覆盖的恢复目标。
 

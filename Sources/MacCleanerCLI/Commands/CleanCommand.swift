@@ -1,4 +1,5 @@
 import ArgumentParser
+import Darwin
 import Foundation
 import MacCleanerCore
 
@@ -216,6 +217,12 @@ public struct CleanCommand: AsyncParsableCommand {
         dryRun: Bool
     ) async throws {
         print("\n\(ANSIStyle.bold)🧹 开始清理...\(ANSIStyle.reset)\n")
+        CleanupInterrupt.shared.reset()
+        let interruptSource = Self.installCleanupInterrupt()
+        defer {
+            interruptSource.cancel()
+            CleanupInterrupt.shared.reset()
+        }
         let outcome = try await ModuleCleanupBatch.run(
             items: items,
             modules: modules,
@@ -240,12 +247,27 @@ public struct CleanCommand: AsyncParsableCommand {
             print(line)
         }
 
+        if CleanupInterrupt.shared.isInterrupted {
+            print("\n\(ANSIStyle.yellow)已中断，未开始的条目保持原样\(ANSIStyle.reset)")
+            throw ExitCode(130)
+        }
+
         guard !outcome.moduleErrors.isEmpty else { return }
         print("\n\(ANSIStyle.red)以下模块清理失败:\(ANSIStyle.reset)")
         for failure in outcome.moduleErrors {
             print("  \(ANSIStyle.red)✘\(ANSIStyle.reset) \(failure.module.displayName): \(failure.message)")
         }
         throw ExitCode.failure
+    }
+
+    private static func installCleanupInterrupt() -> DispatchSourceSignal {
+        signal(SIGINT, SIG_IGN)
+        let source = DispatchSource.makeSignalSource(signal: SIGINT, queue: .global())
+        source.setEventHandler {
+            CleanupInterrupt.shared.interrupt()
+        }
+        source.resume()
+        return source
     }
 
     private static func printCleanProgress(_ notice: ModuleCleanupNotice) {

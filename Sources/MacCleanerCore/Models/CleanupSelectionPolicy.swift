@@ -35,7 +35,7 @@ public enum CleanupSelectionPolicy {
             // 工作产出、会话记录、含用户数据的整目录，以及有改动（或状态未知）的工作树只能逐项确认。
             return AIToolDataTags.restricted.isDisjoint(with: item.evidenceTags)
         default:
-            return true
+            return !item.evidenceTags.contains(InterruptedCleanupManifest.tag)
         }
     }
 
