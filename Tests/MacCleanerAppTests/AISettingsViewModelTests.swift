@@ -24,8 +24,8 @@ extension AISettingsViewModel {
 @MainActor
 @Suite("AI settings view model")
 struct AISettingsViewModelTests {
-    @Test("模型页保存固定使用 DeepSeek 官方接口地址")
-    func savesModelConfigurationWithOfficialEndpoint() async {
+    @Test("模型页保存用户填写的 Base URL")
+    func savesModelConfigurationWithTypedBaseURL() async {
         let configurationStore = InMemoryDeepSeekConfigurationStore()
         let viewModel = AISettingsViewModel.fixture(configurationStore: configurationStore)
         viewModel.modelInput = "deepseek-v4-flash"
@@ -34,9 +34,25 @@ struct AISettingsViewModelTests {
         await viewModel.saveModelConfiguration()
 
         #expect(configurationStore.configuration() == .init(
-            baseURL: DeepSeekConfiguration.defaultBaseURL,
+            baseURL: URL(string: "https://gateway.example.com")!,
             model: "deepseek-v4-flash"
         ))
+        #expect(viewModel.baseURLInput == "https://gateway.example.com")
+        #expect(viewModel.serviceConfigurationErrorMessage == nil)
+    }
+
+    @Test("无效 Base URL 不会在保存模型时被重置为官方地址")
+    func invalidBaseURLIsNotReplacedOnModelSave() async {
+        let configurationStore = InMemoryDeepSeekConfigurationStore()
+        let viewModel = AISettingsViewModel.fixture(configurationStore: configurationStore)
+        viewModel.modelInput = "deepseek-v4-flash"
+        viewModel.baseURLInput = "http://insecure.example"
+
+        await viewModel.saveModelConfiguration()
+
+        #expect(viewModel.serviceConfigurationErrorMessage == "请输入有效的 HTTPS Base URL")
+        #expect(viewModel.baseURLInput == "http://insecure.example")
+        #expect(configurationStore.configuration().baseURL == DeepSeekConfiguration.defaultBaseURL)
     }
 
     @Test("统一保存会同时写入选择的模型和新的 API Key")

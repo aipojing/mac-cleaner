@@ -170,6 +170,11 @@ struct AISettingsView: View {
                 .font(.caption)
             }
 
+            configurationField("Base URL") {
+                TextField("https://api.deepseek.com", text: $viewModel.baseURLInput)
+                    .textFieldStyle(.roundedBorder)
+            }
+
             configurationField("模型名称") {
                 Picker("模型名称", selection: $viewModel.modelInput) {
                     ForEach(DeepSeekModel.allCases) { model in
