@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import MacCleanerCore
 
 struct ContentView: View {
@@ -14,6 +15,7 @@ struct ContentView: View {
     @State private var showCleanConfirm = false
     @State private var showScanConfirm = false
     @State private var pendingScan: PendingScan?
+    @State private var permission = ScanPermissionCoordinator()
     @State private var pendingCleanItems: [CleanableItem] = []
     @State private var appUninstallerVM = AppUninstallerViewModel(
         snapshotCache: ApplicationScanSnapshotCacheStore()
@@ -81,6 +83,7 @@ struct ContentView: View {
                         screen = .results
                     },
                     onRescan: { requestScan(.standard) },
+                    hasFullDiskAccess: permission.hasFullDiskAccess,
                     onNavigate: { key in
                         switch key {
                         case "appUninstaller": screen = .appUninstaller
@@ -168,6 +171,19 @@ struct ContentView: View {
         .onAppear {
             onScanRequested = { requestScan(.standard) }
             refreshNewScanLock()
+            permission.refresh()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            permission.refresh()
+        }
+        .sheet(isPresented: Binding(
+            get: { permission.isGuidePresented },
+            set: { permission.isGuidePresented = $0 }
+        )) {
+            PermissionGuideView(
+                onGranted: { permission.refresh() },
+                onContinue: { continueWithoutFullDiskAccess() }
+            )
         }
         .onChange(of: showCleanup) { _, _ in refreshNewScanLock() }
         .onChange(of: cleanupVM.state) { _, _ in refreshNewScanLock() }
@@ -199,9 +215,19 @@ struct ContentView: View {
     }
 
     private func performPendingScan() {
+        showScanConfirm = false
+        guard permission.allowScan() else { return }
+        beginPendingScan()
+    }
+
+    private func continueWithoutFullDiskAccess() {
+        guard permission.continueAnyway() else { return }
+        beginPendingScan()
+    }
+
+    private func beginPendingScan() {
         let kind = pendingScan ?? .standard
         pendingScan = nil
-        showScanConfirm = false
         rescan()
         switch kind {
         case .standard:

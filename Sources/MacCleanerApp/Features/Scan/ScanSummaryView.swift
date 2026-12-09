@@ -1,11 +1,13 @@
 import SwiftUI
 import Charts
+import AppKit
 import MacCleanerCore
 
 struct ScanSummaryView: View {
     let results: [ScanResult]
     let onViewDetails: () -> Void
     let onRescan: () -> Void
+    var hasFullDiskAccess: Bool = true
     var onNavigate: ((String) -> Void)?
 
     @State private var permissionReport: PermissionDiagnosticReport?
@@ -18,7 +20,11 @@ struct ScanSummaryView: View {
                 Spacer().frame(height: 40)
 
                 // 权限诊断横幅
-                if let report = permissionReport, report.deniedCount > 0 {
+                if !hasFullDiskAccess {
+                    fullDiskAccessBanner
+                        .padding(.horizontal, 40)
+                        .padding(.bottom, 16)
+                } else if let report = permissionReport, report.deniedCount > 0 {
                     permissionBanner(report: report)
                         .padding(.horizontal, 40)
                         .padding(.bottom, 16)
@@ -99,14 +105,12 @@ struct ScanSummaryView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissionReport()
+        }
         .onAppear {
             if permissionReport == nil {
-                Task.detached {
-                    let report = PermissionDiagnostic().diagnose()
-                    await MainActor.run {
-                        permissionReport = report
-                    }
-                }
+                refreshPermissionReport()
             }
             if historyStats == nil {
                 Task {
@@ -183,6 +187,26 @@ struct ScanSummaryView: View {
     static func permissionSubtitle(affectedModuleNames: [String]) -> String {
         guard !affectedModuleNames.isEmpty else { return "扫描结果可能不完整" }
         return "扫描结果可能不完整，\(affectedModuleNames.joined(separator: "、")) 模块受影响"
+    }
+
+    private var fullDiskAccessBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.shield")
+                .foregroundStyle(.orange)
+            Text("完全磁盘访问未开启")
+                .font(.caption)
+                .fontWeight(.medium)
+            Spacer()
+        }
+        .padding(12)
+        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func refreshPermissionReport() {
+        Task.detached {
+            let report = PermissionDiagnostic().diagnose()
+            await MainActor.run { permissionReport = report }
+        }
     }
 
     private func permissionBanner(report: PermissionDiagnosticReport) -> some View {
