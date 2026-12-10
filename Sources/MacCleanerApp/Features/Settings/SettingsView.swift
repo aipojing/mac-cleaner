@@ -6,6 +6,7 @@ struct SettingsView: View {
     let environment: AppEnvironment
     @State private var showRestartHint = false
     @AppStorage(SettingsNavigation.selectedTabStorageKey) private var selectedTab = SettingsTab.appearance.rawValue
+    @AppStorage(LastCleanupSelectionPreference.storageKey) private var rememberLastSelection = true
 
     var body: some View {
         TabView(selection: $selectedTab) {
@@ -27,6 +28,18 @@ struct SettingsView: View {
                 }
                 .tag(SettingsTab.projectRoots.rawValue)
 
+            ExclusionRulesSettingsView()
+                .tabItem {
+                    Label("排除规则", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .tag(SettingsTab.exclusions.rawValue)
+
+            ScheduledScanSettingsView()
+                .tabItem {
+                    Label("定时扫描", systemImage: "clock.arrow.circlepath")
+                }
+                .tag(SettingsTab.scheduledScan.rawValue)
+
             // VM 由 AppEnvironment 惰性持有，body 重算不会重建，
             // 正在输入的 API Key、连接状态、隐私弹窗状态得以保留。
             AISettingsView(viewModel: environment.aiSettingsViewModel)
@@ -35,7 +48,15 @@ struct SettingsView: View {
             }
             .tag(SettingsTab.ai.rawValue)
         }
-        .frame(width: 420, height: 420)
+        .frame(width: windowSize.width, height: windowSize.height)
+        .onChange(of: rememberLastSelection) { _, enabled in
+            guard !enabled else { return }
+            LastCleanupSelectionStore().deleteFile()
+        }
+    }
+
+    private var windowSize: SettingsWindowSize {
+        SettingsWindowSize.size(for: SettingsTab(rawValue: selectedTab) ?? .appearance)
     }
 
     // MARK: - 外观
@@ -49,6 +70,10 @@ struct SettingsView: View {
                     }
                 }
                 .padding(.vertical, 8)
+            }
+
+            Section("清理") {
+                Toggle("记住上次清理的勾选", isOn: $rememberLastSelection)
             }
 
             Section("窗口外观") {

@@ -1,11 +1,13 @@
 import SwiftUI
 import Charts
+import AppKit
 import MacCleanerCore
 
 struct ScanSummaryView: View {
     let results: [ScanResult]
     let onViewDetails: () -> Void
     let onRescan: () -> Void
+    var hasFullDiskAccess: Bool = true
     var onNavigate: ((String) -> Void)?
 
     @State private var permissionReport: PermissionDiagnosticReport?
@@ -18,7 +20,11 @@ struct ScanSummaryView: View {
                 Spacer().frame(height: 40)
 
                 // 权限诊断横幅
-                if let report = permissionReport, report.deniedCount > 0 {
+                if !hasFullDiskAccess {
+                    fullDiskAccessBanner
+                        .padding(.horizontal, 40)
+                        .padding(.bottom, 16)
+                } else if let report = permissionReport, report.deniedCount > 0 {
                     permissionBanner(report: report)
                         .padding(.horizontal, 40)
                         .padding(.bottom, 16)
@@ -32,17 +38,29 @@ struct ScanSummaryView: View {
                         .font(.title3)
                         .foregroundStyle(.secondary)
 
-                    HStack(alignment: .firstTextBaseline, spacing: 4) {
-                        Text("发现可清理")
+                    if presentation.isEmpty {
+                        Text(ScanSummaryPresentation.emptyMessage)
                             .font(.title2)
-                        Text(SizeFormatter.format(bytes: totalSize))
-                            .font(.system(size: 44, weight: .bold, design: .rounded))
-                            .foregroundStyle(Brand.accentGradient)
-                    }
+                            .fontWeight(.semibold)
+                    } else {
+                        HStack(alignment: .firstTextBaseline, spacing: 4) {
+                            Text("发现可清理")
+                                .font(.title2)
+                            Text(SizeFormatter.format(bytes: totalSize))
+                                .font(.system(size: 44, weight: .bold, design: .rounded))
+                                .foregroundStyle(Brand.accentGradient)
+                        }
 
-                    Text("共 \(totalItemCount) 个候选项目")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
+                        Text("共 \(totalItemCount) 个候选项目")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if presentation.failedModuleCount > 0 {
+                    failedModulesSection
+                        .padding(.horizontal, 40)
+                        .padding(.top, 8)
                 }
 
                 Spacer().frame(height: 24)
@@ -69,30 +87,30 @@ struct ScanSummaryView: View {
                     }
                     .controlSize(.large)
 
-                    Button {
-                        onViewDetails()
-                    } label: {
-                        Text("查看详情")
-                            .fontWeight(.semibold)
-                            .frame(width: 100)
+                    if presentation.showsDetails {
+                        Button {
+                            onViewDetails()
+                        } label: {
+                            Text("查看详情")
+                                .fontWeight(.semibold)
+                                .frame(width: 100)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Brand.accent)
+                        .controlSize(.large)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Brand.accent)
-                    .controlSize(.large)
                 }
 
                 Spacer().frame(height: 32)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshPermissionReport()
+        }
         .onAppear {
             if permissionReport == nil {
-                Task.detached {
-                    let report = PermissionDiagnostic().diagnose()
-                    await MainActor.run {
-                        permissionReport = report
-                    }
-                }
+                refreshPermissionReport()
             }
             if historyStats == nil {
                 Task {
@@ -102,9 +120,37 @@ struct ScanSummaryView: View {
         }
     }
 
+    private var presentation: ScanSummaryPresentation {
+        ScanSummaryPresentation(results: results)
+    }
+
+    private var failedModulesSection: some View {
+        DisclosureGroup("\(presentation.failedModuleCount) 个模块未能完成扫描") {
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(presentation.failedModules) { failure in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(failure.module.displayName)
+                            .font(.caption)
+                            .fontWeight(.medium)
+                        Text(failure.message)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.top, 4)
+        }
+        .font(.callout)
+        .padding(12)
+        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
     private var categoryCardsGrid: some View {
-        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: min(results.count, 3)), spacing: 12) {
-            ForEach(results, id: \.module) { result in
+        let populated = presentation.populatedResults
+        let columnCount = max(min(populated.count, 3), 1)
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: columnCount), spacing: 12) {
+            ForEach(populated, id: \.module) { result in
                 categoryCard(result: result)
             }
         }
@@ -141,6 +187,26 @@ struct ScanSummaryView: View {
     static func permissionSubtitle(affectedModuleNames: [String]) -> String {
         guard !affectedModuleNames.isEmpty else { return "扫描结果可能不完整" }
         return "扫描结果可能不完整，\(affectedModuleNames.joined(separator: "、")) 模块受影响"
+    }
+
+    private var fullDiskAccessBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "lock.shield")
+                .foregroundStyle(.orange)
+            Text("完全磁盘访问未开启")
+                .font(.caption)
+                .fontWeight(.medium)
+            Spacer()
+        }
+        .padding(12)
+        .background(.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func refreshPermissionReport() {
+        Task.detached {
+            let report = PermissionDiagnostic().diagnose()
+            await MainActor.run { permissionReport = report }
+        }
     }
 
     private func permissionBanner(report: PermissionDiagnosticReport) -> some View {

@@ -5,6 +5,7 @@ private let logger = Logger(subsystem: "com.maccleaner.app", category: "Permissi
 
 struct PermissionGuideView: View {
     let onGranted: () -> Void
+    var onContinue: () -> Void = {}
 
     @State private var isChecking = false
 
@@ -34,6 +35,10 @@ struct PermissionGuideView: View {
             HStack(spacing: 16) {
                 Button("打开系统设置") {
                     openSystemPreferences()
+                }
+
+                Button("仍然继续") {
+                    onContinue()
                 }
 
                 Button("检查权限") {

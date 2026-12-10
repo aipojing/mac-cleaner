@@ -70,9 +70,13 @@ struct ProductionResultSearchDebouncer: ResultSearchDebouncing {
 final class ResultsViewModel {
     static let analysisBatchSize = 10
 
-    let results: [ScanResult]
-    var selectedItemIDs: Set<UUID>
+    var results: [ScanResult]
+    var selectedItemIDs: Set<UUID> {
+        didSet { refreshSelectionDerived() }
+    }
     var selectedModuleID: ModuleIdentifier?
+    private var itemTotals: ResultsItemTotals
+    private var selectionDerived: ResultsSelectionDerived
 
     // MARK: - 搜索与筛选（纯本地：不调用 AI，不改变选择状态）
 
@@ -104,8 +108,8 @@ final class ResultsViewModel {
     private var isSuppressingSearchScheduling = false
     private var inFlightSearchTaskCount = 0
     private var searchSettleWaiters: [CheckedContinuation<Void, Never>] = []
-    private let allItemsStorage: [CleanableItem]
-    private let itemBySearchID: [String: CleanableItem]
+    private var allItemsStorage: [CleanableItem]
+    private var itemBySearchID: [String: CleanableItem]
     private let searchIndex: any ResultSearchIndexServing
     private let searchDebouncer: any ResultSearchDebouncing
     private let searchDocumentBuilder: any ResultSearchDocumentBuilding
@@ -175,7 +179,8 @@ final class ResultsViewModel {
         searchIndex: any ResultSearchIndexServing = ResultSearchIndex(),
         searchDebouncer: any ResultSearchDebouncing = ProductionResultSearchDebouncer(),
         searchDocumentBuilder: any ResultSearchDocumentBuilding = DefaultResultSearchDocumentBuilder(),
-        largeFileProtectedZones: [LargeFileProtectedZone] = LargeFileProtection.zones(home: DiskScanner.homeDirectory)
+        largeFileProtectedZones: [LargeFileProtectedZone] = LargeFileProtection.zones(home: DiskScanner.homeDirectory),
+        lastSelection: LastCleanupSelectionStore? = nil
     ) {
         let items = results.flatMap(\.items)
         self.results = results
@@ -189,47 +194,118 @@ final class ResultsViewModel {
         self.searchDocumentBuilder = searchDocumentBuilder
         self.itemLookupBuildCount = 1
         // 产品原则：所有扫描结果默认不选中，只有用户主动操作才改变选择状态。
-        self.selectedItemIDs = CleanupSelectionPolicy.initialSelection(
-            from: items
+        // selectedItemIDs 的 didSet 会读 self，所以放在其余存储属性之后。
+        let initialIDs = CleanupSelectionPolicy.initialSelection(from: items)
+        let totals = ResultsItemTotals(results: results, items: items)
+        self.itemTotals = totals
+        self.selectionDerived = ResultsSelectionDerived(
+            items: items,
+            selectedIDs: initialIDs,
+            hasMultiLink: totals.hasMultiLink
         )
         self.selectedModuleID = results.first?.module
         self.visibleItems = items
+        self.restoredSelectionCount = 0
+        self.selectedItemIDs = initialIDs
         startSearchIndexBuild()
+        restoreLastSelection(lastSelection?.load())
     }
 
     var allItems: [CleanableItem] {
         allItemsStorage
     }
 
+    /// 清理结束后留在结果页：去掉已成功清理的路径，失败项继续保持勾选。
+    /// 一条都没成功时不改结果，也不改选择。
+    func applyCleanupReports(_ reports: [CleanupReport]) {
+        let removedPaths = Set(
+            reports.filter { !$0.dryRun }.flatMap { $0.deletedItems.map(\.path) }
+        )
+        guard !removedPaths.isEmpty else { return }
+
+        let failedPaths = Set(reports.flatMap { $0.failedItems.map(\.path) })
+        results = results.compactMap { result in
+            let items = result.items.filter { !removedPaths.contains($0.path) }
+            guard !items.isEmpty || !result.issues.isEmpty else { return nil }
+            return ScanResult(
+                module: result.module,
+                items: items,
+                scanDuration: result.scanDuration,
+                issues: result.issues
+            )
+        }
+        replaceStoredItems(results.flatMap(\.items), selectingPaths: failedPaths)
+    }
+
+    func replaceStoredItems(
+        _ items: [CleanableItem],
+        selectingPaths: Set<String>
+    ) {
+        allItemsStorage = items
+        itemBySearchID = Dictionary(
+            items.map { ($0.id.uuidString, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var ids = selectedItemIDs.intersection(items.map(\.id))
+        for item in items where selectingPaths.contains(item.path) {
+            ids.insert(item.id)
+        }
+        selectedItemIDs = ids
+        refreshItemTotals()
+        if selectedModuleID == nil || !results.contains(where: { $0.module == selectedModuleID }) {
+            selectedModuleID = results.first?.module
+        }
+        let remainingIDs = Set(items.map(\.id))
+        visibleItems = isSearchActive
+            ? visibleItems.filter { remainingIDs.contains($0.id) }
+            : items
+        startSearchIndexBuild()
+    }
+
     var selectedItems: [CleanableItem] {
         allItems.filter { selectedItemIDs.contains($0.id) }
     }
 
-    /// 选中项预计可释放的物理空间：按 (device, inode) 去重，
-    /// 未集齐全部硬链接路径的对象不计入。
+    /// 选中项预计可释放的物理空间。选择变化时已经算好。
     var totalSelectedSize: Int64 {
-        PhysicalSizeCalculator.estimatedReclaimableBytes(
-            selected: selectedItems,
-            allKnownItems: allItems
-        )
+        selectionDerived.totalSelectedSize
     }
 
     /// 分组标题使用的已选空间。跨模块共享同一 inode 时，物理空间只归属
     /// 一个固定优先级模块，因此所有模块小计之和始终等于 totalSelectedSize。
     func selectedSize(for moduleID: ModuleIdentifier) -> Int64 {
-        PhysicalSizeCalculator.estimatedReclaimableBytesByModule(
-            selected: selectedItems,
-            allKnownItems: allItems
-        )[moduleID, default: 0]
+        selectionDerived.selectedSizeByModule[moduleID, default: 0]
     }
 
     var selectedCount: Int {
         selectedItemIDs.count
     }
 
-    /// 全部候选的物理占用：硬链接按 inode 去重，跨模块重复路径已合并。
+    /// 为真时列表只显示当前已勾选的条目。
+    var showsSelectedOnly = false
+    /// 本次结果页按上次清理自动勾上的数量。清空选择后归零。
+    var restoredSelectionCount = 0
+
+    /// 全部候选的物理占用。结果列表变化时算一次。
     var totalSize: Int64 {
-        PhysicalSizeCalculator.uniqueAllocatedBytes(in: allItems)
+        itemTotals.totalSize
+    }
+
+    /// 单个模块的候选体积。结果列表变化时算一次。
+    func moduleTotalSize(for moduleID: ModuleIdentifier) -> Int64 {
+        itemTotals.moduleSizes[moduleID, default: 0]
+    }
+
+    private func refreshItemTotals() {
+        itemTotals = ResultsItemTotals(results: results, items: allItemsStorage)
+    }
+
+    private func refreshSelectionDerived() {
+        selectionDerived = ResultsSelectionDerived(
+            items: allItemsStorage,
+            selectedIDs: selectedItemIDs,
+            hasMultiLink: itemTotals.hasMultiLink
+        )
     }
 
     var itemsForCurrentModule: [CleanableItem] {
@@ -265,7 +341,10 @@ final class ResultsViewModel {
 
     /// 结果页出现后调用：只读本地缓存，绝不触发网络请求。
     func loadCachedAssessments() async {
-        let pairs = subjectPairs(for: allItems)
+        let pairs = await ResultsAssessmentWork.subjects(
+            for: allItemsStorage,
+            factory: subjectFactory
+        )
         let states = await aiService.states(for: pairs.map(\.subject))
         for (item, subject) in pairs {
             if let state = states[subject.subjectID] {
@@ -279,12 +358,17 @@ final class ResultsViewModel {
 
     /// 用户点击单项“AI 分析”。缓存命中项不重复请求。
     func analyzeItem(_ item: CleanableItem) async {
-        guard let subject = subject(for: item) else { return }
+        let pairs = await ResultsAssessmentWork.subjects(for: [item], factory: subjectFactory)
+        guard let subject = pairs.first?.subject else { return }
         let generationAtStart = analysisGeneration
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         await synchronizeSearchDocument(for: item, analysisGeneration: generationAtStart)
         guard generationAtStart == analysisGeneration else { return }
-        let states = await aiService.analyze([subject], forceRefresh: false)
+        let states = await aiService.analyze(
+            [subject],
+            forceRefresh: false,
+            caller: AIAnalysisCaller.results
+        )
         guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
@@ -297,12 +381,17 @@ final class ResultsViewModel {
 
     /// 用户点击“AI 重新检查”：强制联网，失败保留旧结果。
     func reanalyzeItem(_ item: CleanableItem) async {
-        guard let subject = subject(for: item) else { return }
+        let pairs = await ResultsAssessmentWork.subjects(for: [item], factory: subjectFactory)
+        guard let subject = pairs.first?.subject else { return }
         let generationAtStart = analysisGeneration
         assessmentStates[item.id] = .loading(previous: assessmentStates[item.id]?.assessment)
         await synchronizeSearchDocument(for: item, analysisGeneration: generationAtStart)
         guard generationAtStart == analysisGeneration else { return }
-        let states = await aiService.analyze([subject], forceRefresh: true)
+        let states = await aiService.analyze(
+            [subject],
+            forceRefresh: true,
+            caller: AIAnalysisCaller.results
+        )
         guard generationAtStart == analysisGeneration else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[item.id] = state
@@ -324,7 +413,7 @@ final class ResultsViewModel {
                 return false
             }
         }.prefix(Self.analysisBatchSize))
-        let pairs = subjectPairs(for: targets)
+        let pairs = await ResultsAssessmentWork.subjects(for: targets, factory: subjectFactory)
         guard !pairs.isEmpty else { return }
 
         let generationAtStart = analysisGeneration
@@ -339,7 +428,11 @@ final class ResultsViewModel {
         )
         guard generationAtStart == analysisGeneration else { return }
 
-        let states = await aiService.analyze(pairs.map(\.subject), forceRefresh: false)
+        let states = await aiService.analyze(
+            pairs.map(\.subject),
+            forceRefresh: false,
+            caller: AIAnalysisCaller.results
+        )
         guard generationAtStart == analysisGeneration else { return }
         for (item, subject) in pairs {
             if let state = states[subject.subjectID] {
@@ -367,7 +460,7 @@ final class ResultsViewModel {
                 assessmentStates[id] = previous.map { .cached($0) } ?? .notAnalyzed
             }
         }
-        await aiService.cancelCurrentAnalysis()
+        await aiService.cancelCurrentAnalysis(caller: AIAnalysisCaller.results)
         await synchronizeSearchDocuments(
             for: allItemsStorage.filter { loadingIDs.contains($0.id) }
         )
@@ -375,11 +468,9 @@ final class ResultsViewModel {
 
     // MARK: - 本地可执行性（仅用于展示，执行时 guard 仍是最终裁决）
 
-    /// 本地执行护栏的轻量预判：无扫描身份或符号链接目标
-    /// 在执行时一定会被 guard 拒绝。AI 结论无权改变此结果。
+    /// 本地可执行性的唯一来源在 Core。AI 结论无权改变此结果。
     static func isLocallyExecutable(_ item: CleanableItem) -> Bool {
-        guard let identity = item.fileIdentity else { return false }
-        return identity.kind != .symbolicLink
+        CleanupSelectionPolicy.isExecutable(item)
     }
 
     // MARK: - 搜索引擎接入
@@ -687,89 +778,6 @@ final class ResultsViewModel {
 
     // MARK: - 私有
 
-    private func subject(for item: CleanableItem) -> AIAssessmentSubject? {
-        try? subjectFactory.cleanupSubject(for: item)
-    }
-
-    private func subjectPairs(for items: [CleanableItem]) -> [(item: CleanableItem, subject: AIAssessmentSubject)] {
-        items.compactMap { item in
-            guard let subject = subject(for: item) else { return nil }
-            return (item, subject)
-        }
-    }
-
-    // MARK: - 选择操作
-
-    private func isBulkSelectable(_ item: CleanableItem) -> Bool {
-        Self.isLocallyExecutable(item)
-            && CleanupSelectionPolicy.isBulkEligible(item)
-            && protectedZone(for: item) == nil
-    }
-
-    func bulkEligibleItems(for moduleID: ModuleIdentifier) -> [CleanableItem] {
-        let items = allItemsStorage.filter { $0.category == moduleID }
-        return items.filter(isBulkSelectable)
-    }
-
-    func hasBulkEligibleItems(for moduleID: ModuleIdentifier) -> Bool {
-        !bulkEligibleItems(for: moduleID).isEmpty
-    }
-
-    func allBulkEligibleSelected(for moduleID: ModuleIdentifier) -> Bool {
-        let items = bulkEligibleItems(for: moduleID)
-        return !items.isEmpty && items.allSatisfy { selectedItemIDs.contains($0.id) }
-    }
-
-    func toggleModule(_ moduleID: ModuleIdentifier) {
-        let eligibleItems = bulkEligibleItems(for: moduleID)
-        guard !eligibleItems.isEmpty else { return }
-        if allBulkEligibleSelected(for: moduleID) {
-            for item in eligibleItems {
-                selectedItemIDs.remove(item.id)
-            }
-        } else {
-            for item in eligibleItems {
-                selectedItemIDs.insert(item.id)
-            }
-        }
-    }
-
-    func toggleItem(_ item: CleanableItem) {
-        // 已被选中的父条目包含的子条目禁用勾选（清理时只删父目录一次）
-        guard !isIncludedBySelectedParent(item) else { return }
-        // 受保护子树下的大文件由专门模块负责，删除一定会被 guard 拒绝
-        guard protectedZone(for: item) == nil else { return }
-        // 只作说明的条目（容器数据卷、未运行的运行时等）不可勾选
-        guard isSelectable(item) else { return }
-        if selectedItemIDs.contains(item.id) {
-            selectedItemIDs.remove(item.id)
-        } else {
-            selectedItemIDs.insert(item.id)
-        }
-    }
-
-    /// 用户主动点击“全选可清理项”。只选择 Core 批量资格与本地可执行性
-    /// 检查都通过的项，不依据 AI 结论或静态推荐。
-    func selectAllEligible() {
-        selectedItemIDs = CleanupSelectionPolicy.selectAll(
-            from: allItems,
-            isEligible: isBulkSelectable
-        )
-    }
-
-    func deselectAll() {
-        selectedItemIDs.removeAll()
-    }
-
-    func isSelected(_ item: CleanableItem) -> Bool {
-        selectedItemIDs.contains(item.id)
-    }
-
-    /// 条目是否允许勾选（说明条目不允许）。
-    func isSelectable(_ item: CleanableItem) -> Bool {
-        CleanupSelectionPolicy.isSelectable(item)
-    }
-
     /// 大文件条目所在的受保护子树；其他模块的条目始终返回 nil。
     func protectedZone(for item: CleanableItem) -> LargeFileProtectedZone? {
         guard item.category == .largeFiles else { return nil }
@@ -785,6 +793,6 @@ final class ResultsViewModel {
 
     /// 条目路径是否被另一已选条目覆盖（如 Rust incremental 子条目的父 target）。
     func isIncludedBySelectedParent(_ item: CleanableItem) -> Bool {
-        CandidateCoverage.coveringItem(of: item, in: selectedItems) != nil
+        selectionDerived.coveredBySelectedAncestor.contains(item.id)
     }
 }

@@ -117,4 +117,99 @@ struct ScheduledScanCandidateTests {
         _ = await service.performScanForTesting(modules: [module])
         #expect(await service.lastScanCandidateBytes == 42)
     }
+
+    @Test("扫描被取消后不更新时间和候选字节")
+    func cancelledScanKeepsPreviousRecord() async {
+        let tempPath = NSTemporaryDirectory() + "sched-cancel-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tempPath) }
+
+        let service = ScheduledScanService(storePath: tempPath, schedulingEnabled: false)
+        let module = FixtureCleanerModule(
+            identifier: .systemLogs,
+            items: [
+                CleanableItem(
+                    path: "/tmp/log-a",
+                    displayName: "log-a",
+                    size: 42,
+                    category: .systemLogs,
+                    evidenceTags: ["log"]
+                ),
+            ]
+        )
+        _ = await service.performScanForTesting(modules: [module])
+        let recordedDate = await service.currentConfig.lastScanDate
+        let recordedBytes = await service.lastScanCandidateBytes
+
+        let signal = ScanStartSignal()
+        let task = Task {
+            await service.performScanForTesting(modules: [HangingCleanerModule(signal: signal)])
+        }
+        await signal.wait()
+        task.cancel()
+        _ = await task.value
+
+        #expect(await service.currentConfig.lastScanDate == recordedDate)
+        #expect(await service.lastScanCandidateBytes == recordedBytes)
+    }
+
+    @Test("保存后新建服务实例读到上次候选字节")
+    func candidateBytesReloadFromConfig() async {
+        let tempPath = NSTemporaryDirectory() + "sched-reload-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tempPath) }
+
+        let service = ScheduledScanService(storePath: tempPath, schedulingEnabled: false)
+        let module = FixtureCleanerModule(
+            identifier: .systemLogs,
+            items: [
+                CleanableItem(
+                    path: "/tmp/log-a",
+                    displayName: "log-a",
+                    size: 42,
+                    category: .systemLogs,
+                    evidenceTags: ["log"]
+                ),
+            ]
+        )
+        _ = await service.performScanForTesting(modules: [module])
+
+        let reloaded = ScheduledScanService(storePath: tempPath, schedulingEnabled: false)
+        #expect(await reloaded.lastScanCandidateBytes == 42)
+        #expect(await reloaded.currentConfig.lastScanDate != nil)
+    }
+}
+
+private actor ScanStartSignal {
+    private var started = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func mark() {
+        started = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+
+    func wait() async {
+        if started { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private struct HangingCleanerModule: CleanerModule {
+    let signal: ScanStartSignal
+    let identifier: ModuleIdentifier = .systemLogs
+    let displayName = "Hang"
+    let description = "hangs until cancelled"
+
+    func isAvailable() -> Bool { true }
+
+    func scan(context: ScanContext) async throws -> ScanResult {
+        await signal.mark()
+        try await Task.sleep(for: .seconds(30))
+        return ScanResult(module: identifier, items: [], scanDuration: 0)
+    }
+
+    func clean(items: [CleanableItem], dryRun: Bool) async throws -> CleanupReport {
+        CleanupReport(module: identifier)
+    }
 }

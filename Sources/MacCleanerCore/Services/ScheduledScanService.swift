@@ -1,6 +1,6 @@
 import Foundation
 
-/// 定时扫描服务：后台周期扫描 + 低磁盘空间检测
+/// 定时扫描服务：后台周期扫描。低空间通知由菜单栏的磁盘监控负责。
 public actor ScheduledScanService {
     public static let shared = ScheduledScanService()
 
@@ -23,6 +23,7 @@ public actor ScheduledScanService {
         self.exclusionManager = exclusionManager
         self.schedulingEnabled = true
         self.config = Self.loadConfig(from: self.storePath)
+        self.lastScanCandidateBytes = config.lastScanCandidateBytes
     }
 
     /// 测试隔离入口：允许只验证配置持久化而不启动真实后台扫描。
@@ -35,6 +36,7 @@ public actor ScheduledScanService {
         self.exclusionManager = exclusionManager
         self.schedulingEnabled = schedulingEnabled
         self.config = Self.loadConfig(from: self.storePath)
+        self.lastScanCandidateBytes = config.lastScanCandidateBytes
     }
 
     // MARK: - 配置
@@ -92,81 +94,53 @@ public actor ScheduledScanService {
     // MARK: - 后台扫描
 
     private func performBackgroundScan() async {
-        let results = await scanAndFilter(modules: ModuleRegistry.availableModules())
-
-        lastScanResults = results
-        lastScanCandidateBytes = PhysicalSizeCalculator.uniqueAllocatedBytes(
-            in: results.flatMap(\.items)
-        )
-        config = config.withLastScanDate(Date())
-        saveConfig()
-
-        // 检查低磁盘空间
-        if config.notifyOnLowSpace {
-            await checkLowDiskSpace()
+        guard case let .completed(results) = await scanAndFilter(modules: ModuleRegistry.availableModules()) else {
+            return
         }
+        commitCompletedScan(results)
     }
 
-    /// 测试入口：扫描指定模块、应用统一排除过滤并记录候选统计
+    /// 测试入口：扫描指定模块、应用统一排除过滤并记录候选统计。
+    /// 取消或失败时不改上次完成记录。
     func performScanForTesting(modules: [any CleanerModule]) async -> [ScanResult] {
-        let results = await scanAndFilter(modules: modules)
-        lastScanResults = results
-        lastScanCandidateBytes = PhysicalSizeCalculator.uniqueAllocatedBytes(
-            in: results.flatMap(\.items)
-        )
+        guard case let .completed(results) = await scanAndFilter(modules: modules) else {
+            return lastScanResults
+        }
+        commitCompletedScan(results)
         return results
     }
 
-    /// 通过统一 coordinator 并行扫描模块，并对每个结果应用统一排除过滤器
-    private func scanAndFilter(modules: [any CleanerModule]) async -> [ScanResult] {
+    private enum ScheduledScanFinish {
+        case completed([ScanResult])
+        case interrupted
+    }
+
+    /// 完成与取消/失败分开。后者不更新时间、结果和候选字节数。
+    private func scanAndFilter(modules: [any CleanerModule]) async -> ScheduledScanFinish {
         let filter = ScanResultFilter(exclusionManager: exclusionManager)
         let coordinator = ScanCoordinator(modules: modules)
-
-        // 模块失败由 coordinator 跳过；整体取消时后台扫描返回空
-        guard let scanned = try? await coordinator.scan() else { return [] }
+        let scanned: [ScanResult]
+        do {
+            scanned = try await coordinator.scan()
+        } catch {
+            return .interrupted
+        }
+        if Task.isCancelled { return .interrupted }
 
         var results: [ScanResult] = []
         for result in scanned {
             results.append(await filter.apply(to: result))
         }
-        return results
+        if Task.isCancelled { return .interrupted }
+        return .completed(results)
     }
 
-    private func checkLowDiskSpace() async {
-        let monitor = DiskSpaceMonitor.shared
-        await monitor.refresh()
-        guard let info = await monitor.current else { return }
-
-        if info.freePercent < config.lowSpaceThresholdPercent {
-            await sendLowSpaceNotification(
-                freeSpace: info.formattedFree,
-                candidateBytes: lastScanCandidateBytes
-            )
-        }
-    }
-
-    private func sendLowSpaceNotification(freeSpace: String, candidateBytes: Int64) async {
-        #if canImport(UserNotifications)
-        let center = UNUserNotificationCenter.current()
-        let settings = await center.notificationSettings()
-
-        if settings.authorizationStatus != .authorized {
-            let granted = (try? await center.requestAuthorization(options: [.alert, .badge])) ?? false
-            guard granted else { return }
-        }
-
-        let content = UNMutableNotificationContent()
-        content.title = "磁盘空间不足"
-        content.body = "剩余 \(freeSpace)，发现候选占用空间 \(SizeFormatter.format(bytes: candidateBytes))"
-        content.sound = .default
-
-        let request = UNNotificationRequest(
-            identifier: "low-space-\(Date().timeIntervalSince1970)",
-            content: content,
-            trigger: nil
-        )
-        try? await center.add(request)
-        #endif
+    private func commitCompletedScan(_ results: [ScanResult]) {
+        lastScanResults = results
+        let bytes = PhysicalSizeCalculator.uniqueAllocatedBytes(in: results.flatMap(\.items))
+        lastScanCandidateBytes = bytes
+        config = config.withCompletedScan(date: Date(), candidateBytes: bytes)
+        saveConfig()
     }
 
     // MARK: - 持久化
@@ -194,7 +168,3 @@ public actor ScheduledScanService {
         return "\(home)/Library/Application Support/MacCleaner/scheduled-scan.json"
     }
 }
-
-#if canImport(UserNotifications)
-import UserNotifications
-#endif

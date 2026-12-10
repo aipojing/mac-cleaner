@@ -9,14 +9,76 @@ protocol ProcessListFetching: Sendable {
     func fetchAll() async throws -> [RunningProcess]
 }
 
+/// 进程主体构造边界。指纹计算（JSON 与 SHA-256）经此注入，测试可计数。
+protocol ProcessSubjectMaking: Sendable {
+    func processSubject(for process: RunningProcess) throws -> AIAssessmentSubject
+}
+
+extension AIAssessmentSubjectFactory: ProcessSubjectMaking {}
+
 /// 进程终止的本地拒绝原因。AI 结论无权影响终止裁决。
 enum ProcessTerminationError: Error, Equatable, Sendable {
-    /// 本地 guard 判定进程受保护（PID 复用、自身/helper、非法 PID）。
+    /// 本地 guard 判定进程受保护（自身、helper、非法 PID）。
     case protectedProcess
     /// 无法解析进程身份，不可终止。
     case identityUnavailable
-    /// 信号发送失败（权限等）。
+    /// 扫描后的身份与当前进程不一致。
+    case identityChanged
+    /// `kill` 返回 EPERM。
+    case permissionDenied
+    /// `kill` 返回 ESRCH，进程已经退出。
+    case processExited
+    /// 信号已送出，等待后进程仍在。
+    case stillRunning
+    /// 其他信号发送失败。
     case failed
+}
+
+enum ProcessTerminationOutcome {
+    static func error(for attempt: ProcessTerminationAttempt) -> ProcessTerminationError? {
+        switch attempt {
+        case .sent: return nil
+        case .protectedProcess: return .protectedProcess
+        case .identityUnavailable: return .identityUnavailable
+        case .identityChanged: return .identityChanged
+        case .permissionDenied: return .permissionDenied
+        case .noSuchProcess: return .processExited
+        case .failed: return .failed
+        }
+    }
+
+    static func describe(_ error: ProcessTerminationError) -> String {
+        switch error {
+        case .protectedProcess: return "受保护进程"
+        case .identityUnavailable: return "无法验证进程身份"
+        case .identityChanged: return "进程身份已变化"
+        case .permissionDenied: return "无权限"
+        case .processExited: return "进程已退出"
+        case .stillRunning: return "进程仍在运行，可以强制结束"
+        case .failed: return "终止失败"
+        }
+    }
+}
+
+protocol ProcessExitWaiting: Sendable {
+    func waitUntilExited(pid: Int32, timeout: Duration) async -> Bool
+}
+
+struct PollingProcessExitWaiter: ProcessExitWaiting {
+    var pollInterval: Duration = .milliseconds(200)
+    var isRunning: @Sendable (Int32) -> Bool = { kill($0, 0) == 0 }
+
+    func waitUntilExited(pid: Int32, timeout: Duration) async -> Bool {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: timeout)
+        while clock.now < deadline {
+            if !isRunning(pid) { return true }
+            let remaining = deadline - clock.now
+            if remaining <= .zero { break }
+            try? await Task.sleep(for: min(pollInterval, remaining))
+        }
+        return !isRunning(pid)
+    }
 }
 
 /// 进程终止边界：拒绝时不得发送任何信号。
@@ -26,9 +88,7 @@ protocol ProcessTerminating: Sendable {
 
 extension ProcessFetcher: ProcessListFetching, ProcessTerminating {
     func terminate(_ process: RunningProcess, force: Bool) async -> ProcessTerminationError? {
-        guard process.identity != nil else { return .identityUnavailable }
-        let success = force ? await forceKill(process) : await terminate(process)
-        return success ? nil : .protectedProcess
+        ProcessTerminationOutcome.error(for: await attemptTermination(process, force: force))
     }
 }
 
@@ -68,7 +128,16 @@ final class ActivityMonitorViewModel {
     /// 已展开的分组 id；分组键稳定，自动刷新不会丢失。
     private(set) var expandedGroupIDs: Set<String> = []
     private var searchTask: Task<Void, Never>?
-    var selectedProcess: RunningProcess? = nil
+    var selectedProcess: RunningProcess? = nil {
+        didSet {
+            guard oldValue?.id != selectedProcess?.id else { return }
+            lastError = nil
+            terminationError = nil
+            offerForceQuit = false
+        }
+    }
+    /// SIGTERM 之后进程仍在，界面可以改走强制终止。
+    var offerForceQuit = false
     var showKillConfirm: Bool = false
     var pendingKillProcess: RunningProcess? = nil
     var pendingForceKill: Bool = false
@@ -77,29 +146,42 @@ final class ActivityMonitorViewModel {
 
     // MARK: - AI 状态（按 fingerprint 索引，独立于进程列表刷新）
 
-    /// 按进程 fingerprint 索引的 AI 判断状态。刷新只读取
-    /// 首次出现的 fingerprint 的本地缓存，绝不自动联网。
+    /// 按进程 fingerprint 索引的 AI 判断状态。开始监控时清空并重读。
+    /// 未配置和未分析每轮重读本地缓存，绝不自动联网。
     private(set) var assessmentStates: [String: AIAssessmentState] = [:]
     /// pid → fingerprint 映射，供 UI 按进程查状态。
     private var fingerprints: [Int32: String] = [:]
     private var subjects: [Int32: AIAssessmentSubject] = [:]
+    /// 每次分析与取消各递增。返回时编号已变则丢弃，避免旧请求覆盖界面。
+    private var analysisRequestID: UInt64 = 0
 
     // MARK: - Private
 
     private let fetcher: any ProcessListFetching
     private let terminationService: any ProcessTerminating
+    private let exitWaiter: any ProcessExitWaiting
     private let aiService: any AIAnalysisServing
-    private let subjectFactory: AIAssessmentSubjectFactory
+    private let subjectFactory: any ProcessSubjectMaking
     private var refreshTask: Task<Void, Never>?
+    /// 指纹按（进程号，启动时间）缓存。CPU、内存等证据每次用当前进程重建。
+    private var fingerprintCache: [ActivityMonitorSubjectPreparer.Key: String] = [:]
+    /// 自动刷新间隔。测试可缩短，生产保持 3 秒。
+    var refreshInterval: Duration = .seconds(3)
+    private(set) var isWindowVisible = true
+    /// 实际重建搜索索引的次数。没有搜索词和状态筛选时保持 0。
+    private(set) var searchIndexBuildCount = 0
+    private(set) var lastSearchBuildWasOnMainThread = false
 
     init(
         fetcher: any ProcessListFetching = ProcessFetcher(),
         terminationService: (any ProcessTerminating)? = nil,
+        exitWaiter: any ProcessExitWaiting = PollingProcessExitWaiter(),
         aiService: any AIAnalysisServing,
-        subjectFactory: AIAssessmentSubjectFactory = AIAssessmentSubjectFactory()
+        subjectFactory: any ProcessSubjectMaking = AIAssessmentSubjectFactory()
     ) {
         self.fetcher = fetcher
         self.terminationService = terminationService ?? ProcessFetcher()
+        self.exitWaiter = exitWaiter
         self.aiService = aiService
         self.subjectFactory = subjectFactory
     }
@@ -108,7 +190,16 @@ final class ActivityMonitorViewModel {
 
     /// 搜索引擎接入：文本匹配覆盖名称、路径、用户、PID 和已有 AI 文本；
     /// AI 分析状态筛选只读取已有状态。纯本地，不调用 DeepSeek。
-    private func updateFilteredProcesses() {
+    /// 没有搜索词和状态筛选时不重建索引，只排序当前列表。
+    private func updateFilteredProcesses() async {
+        let key = sortKey
+        let ascending = sortAscending
+        guard isFiltered else {
+            filteredProcesses = ProcessGrouping.sorted(processes, by: key, ascending: ascending)
+            filteredGroups = ProcessGrouping.groups(from: processes, sortKey: key, ascending: ascending)
+            return
+        }
+        let snapshots = searchSnapshots()
         let query = ResultSearchQuery(
             text: searchText,
             risks: [],
@@ -116,14 +207,37 @@ final class ActivityMonitorViewModel {
             assessmentStatuses: selectedAssessmentStatuses,
             sortMode: .relevance
         )
-        let engine = ResultSearchEngine(documents: searchDocuments(for: processes))
-        let matched = engine.search(query)
         let byPID = Dictionary(processes.map { ($0.id, $0) }) { first, _ in first }
-        let matchedProcesses = matched.compactMap { Int32($0.id) }.compactMap { byPID[$0] }
+        let outcome = await Task.detached {
+            ActivityMonitorSearchBuilder.match(snapshots: snapshots, query: query)
+        }.value
+        searchIndexBuildCount += 1
+        lastSearchBuildWasOnMainThread = outcome.builtOnMainThread
+        let matched = outcome.ids.compactMap { Int32($0) }.compactMap { byPID[$0] }
+        filteredProcesses = ProcessGrouping.sorted(matched, by: key, ascending: ascending)
+        filteredGroups = ProcessGrouping.groups(from: matched, sortKey: key, ascending: ascending)
+    }
 
-        // 排序：CPU / 内存 / 名称；分组按合计值排序，组内同键排序
-        filteredProcesses = ProcessGrouping.sorted(matchedProcesses, by: sortKey, ascending: sortAscending)
-        filteredGroups = ProcessGrouping.groups(from: matchedProcesses, sortKey: sortKey, ascending: sortAscending)
+    private func searchSnapshots() -> [ActivityMonitorSearchBuilder.Snapshot] {
+        processes.map { process in
+            let state = assessmentState(for: process)
+            let assessment = state?.assessment
+            return ActivityMonitorSearchBuilder.Snapshot(
+                id: process.id,
+                name: process.name,
+                path: process.path,
+                user: process.user,
+                bundleIdentifier: process.identity?.bundleIdentifier,
+                residentMemoryBytes: process.residentMemoryBytes,
+                aiText: assessment.map {
+                    ([$0.summary, $0.explanation] + $0.evidence).joined(separator: " ")
+                },
+                risk: assessment?.risk,
+                recommendation: assessment?.recommendation,
+                confidence: assessment?.confidence,
+                assessmentStatus: AssessmentStatus(state)
+            )
+        }
     }
 
     func isExpanded(groupID: String) -> Bool {
@@ -136,33 +250,10 @@ final class ActivityMonitorViewModel {
             : expandedGroupIDs.subtracting([groupID])
     }
 
-    /// 由进程事实和已有 AI 状态构建搜索文档。
-    private func searchDocuments(for processes: [RunningProcess]) -> [SearchDocument] {
-        processes.map { process in
-            let assessment = assessmentState(for: process)?.assessment
-            return SearchDocument(
-                id: String(process.id),
-                basename: process.name,
-                path: process.path,
-                tags: [process.user, String(process.id)],
-                bundleIdentifier: process.identity?.bundleIdentifier,
-                aiText: assessment.map {
-                    ([$0.summary, $0.explanation] + $0.evidence).joined(separator: " ")
-                },
-                module: nil,
-                allocatedSize: Int64(process.residentMemoryBytes),
-                risk: assessment?.risk,
-                recommendation: assessment?.recommendation,
-                confidence: assessment?.confidence,
-                assessmentStatus: AssessmentStatus(assessmentState(for: process))
-            )
-        }
-    }
-
     /// 测试入口：跳过 150ms debounce 立即重算可见进程。
-    func updateSearchResultsImmediatelyForTesting() {
+    func updateSearchResultsImmediatelyForTesting() async {
         searchTask?.cancel()
-        updateFilteredProcesses()
+        await updateFilteredProcesses()
     }
 
     /// 输入 150ms debounce；新输入取消上次 search task。
@@ -171,8 +262,12 @@ final class ActivityMonitorViewModel {
         searchTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(150))
             guard !Task.isCancelled else { return }
-            self?.updateFilteredProcesses()
+            await self?.updateFilteredProcesses()
         }
+    }
+
+    func setWindowVisible(_ visible: Bool) {
+        isWindowVisible = visible
     }
 
     var totalMemoryUsage: UInt64 {
@@ -202,6 +297,7 @@ final class ActivityMonitorViewModel {
 
     func startMonitoring() {
         refreshTask?.cancel()
+        clearAIMemory()
         phase = .loading
 
         refreshTask = Task {
@@ -217,10 +313,11 @@ final class ActivityMonitorViewModel {
                 return
             }
 
-            // 每 3 秒自动刷新；只读新 fingerprint 的本地缓存，不联网
+            // 每 3 秒自动刷新。窗口不可见时跳过本轮。未配置和未分析的指纹每轮重读本地缓存，不联网。
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(3))
+                try? await Task.sleep(for: refreshInterval)
                 guard !Task.isCancelled else { break }
+                guard isWindowVisible else { continue }
                 do {
                     let result = try await fetcher.fetchAll()
                     // 保持选中状态
@@ -253,75 +350,99 @@ final class ActivityMonitorViewModel {
         }
     }
 
-    /// 刷新后对首次出现的 fingerprint 只调用 `state(for:)` 读缓存；
-    /// 同一 fingerprint 不重复读取；已退出进程的内存 UI 状态被移除。
+    /// 未配置、未分析或还没读过的 fingerprint 重读本地缓存。
+    /// 已有结论不重复读取。已退出进程的内存状态被移除。
+    /// 指纹命中（进程号，启动时间）缓存时不再计算；主体在主线程外组装。
     private func updateAIStates() async {
-        var newFingerprints: [Int32: String] = [:]
-        var newSubjects: [Int32: AIAssessmentSubject] = [:]
-        var unseen: [AIAssessmentSubject] = []
+        let current = processes
+        let cache = fingerprintCache
+        let factory = subjectFactory
+        let settled = settledFingerprints
+        let prepared = await Task.detached {
+            ActivityMonitorSubjectPreparer.prepare(
+                processes: current,
+                cache: cache,
+                factory: factory,
+                settledFingerprints: settled
+            )
+        }.value
 
-        for process in processes {
-            guard let subject = try? subjectFactory.processSubject(for: process) else { continue }
-            newFingerprints[process.id] = subject.fingerprint
-            newSubjects[process.id] = subject
-            if assessmentStates[subject.fingerprint] == nil {
-                unseen.append(subject)
-            }
-        }
-
-        for subject in unseen {
+        for subject in prepared.pending {
             if let state = try? await aiService.state(for: subject) {
                 assessmentStates[subject.fingerprint] = state
             }
         }
 
-        // 移除已退出进程的内存 UI 状态
-        let liveFingerprints = Set(newFingerprints.values)
+        let liveFingerprints = Set(prepared.fingerprints.values)
         assessmentStates = assessmentStates.filter { liveFingerprints.contains($0.key) }
-        fingerprints = newFingerprints
-        subjects = newSubjects
+        fingerprints = prepared.fingerprints
+        subjects = prepared.subjects
+        fingerprintCache = prepared.cache
+        await updateFilteredProcesses()
+    }
 
-        // 进程或 AI 缓存状态变化后重算可见列表（纯本地）
-        updateFilteredProcesses()
+    private var settledFingerprints: Set<String> {
+        Set(assessmentStates.compactMap { fingerprint, state in
+            shouldReread(state) ? nil : fingerprint
+        })
+    }
+
+    private func clearAIMemory() {
+        assessmentStates = [:]
+        fingerprints = [:]
+        subjects = [:]
+        fingerprintCache = [:]
+    }
+
+    private func shouldReread(_ state: AIAssessmentState?) -> Bool {
+        switch state {
+        case nil, .notConfigured, .notAnalyzed:
+            return true
+        default:
+            return false
+        }
     }
 
     /// 用户点击单项“AI 分析此进程”。
     func analyze(_ process: RunningProcess) async {
-        guard let subject = subjects[process.id] else { return }
-        assessmentStates[subject.fingerprint] = .loading(
-            previous: assessmentStates[subject.fingerprint]?.assessment
-        )
-        updateFilteredProcesses()
-        let states = await aiService.analyze([subject], forceRefresh: false)
-        if let state = states[subject.subjectID] {
-            assessmentStates[subject.fingerprint] = state
-        }
-        updateFilteredProcesses()
+        await runAnalysis(for: process, forceRefresh: false)
     }
 
     /// 用户点击“AI 重新检查”：强制联网，失败保留旧结果。
     func reanalyze(_ process: RunningProcess) async {
+        await runAnalysis(for: process, forceRefresh: true)
+    }
+
+    private func runAnalysis(for process: RunningProcess, forceRefresh: Bool) async {
         guard let subject = subjects[process.id] else { return }
+        analysisRequestID &+= 1
+        let requestID = analysisRequestID
         assessmentStates[subject.fingerprint] = .loading(
             previous: assessmentStates[subject.fingerprint]?.assessment
         )
-        updateFilteredProcesses()
-        let states = await aiService.analyze([subject], forceRefresh: true)
+        await updateFilteredProcesses()
+        let states = await aiService.analyze(
+            [subject],
+            forceRefresh: forceRefresh,
+            caller: AIAnalysisCaller.activityMonitor
+        )
+        guard requestID == analysisRequestID else { return }
         if let state = states[subject.subjectID] {
             assessmentStates[subject.fingerprint] = state
         }
-        updateFilteredProcesses()
+        await updateFilteredProcesses()
     }
 
     /// 用户在详情面板取消单进程分析：恢复加载中的状态并取消请求。
     func cancelAIAnalysis() async {
+        analysisRequestID &+= 1
         for (fingerprint, state) in assessmentStates {
             if case let .loading(previous) = state {
                 assessmentStates[fingerprint] = previous.map { .cached($0) } ?? .notAnalyzed
             }
         }
-        updateFilteredProcesses()
-        await aiService.cancelCurrentAnalysis()
+        await updateFilteredProcesses()
+        await aiService.cancelCurrentAnalysis(caller: AIAnalysisCaller.activityMonitor)
     }
 
     // MARK: - 终止（始终经过本地 guard，AI 结果只作解释信息）
@@ -351,17 +472,31 @@ final class ActivityMonitorViewModel {
     /// 拒绝时不发送任何信号，只记录错误。
     func requestTermination(_ process: RunningProcess, force: Bool = false) async {
         let error = await terminationService.terminate(process, force: force)
-        terminationError = error
         if let error {
-            lastError = "无法终止进程 \(process.id)：\(Self.describe(error))"
+            terminationError = error
+            offerForceQuit = false
+            lastError = "无法终止进程 \(process.id)：\(ProcessTerminationOutcome.describe(error))"
             logger.error("failed to kill pid \(process.id)")
-        } else {
-            logger.notice("terminated pid \(process.id) (force=\(force))")
-            processes = processes.filter { $0.id != process.id }
-            updateFilteredProcesses()
-            if selectedProcess?.id == process.id {
-                selectedProcess = nil
+            return
+        }
+        if !force {
+            let exited = await exitWaiter.waitUntilExited(pid: process.id, timeout: .seconds(3))
+            if !exited {
+                terminationError = .stillRunning
+                offerForceQuit = true
+                lastError = "无法终止进程 \(process.id)：\(ProcessTerminationOutcome.describe(.stillRunning))"
+                logger.notice("pid \(process.id) still running after SIGTERM")
+                return
             }
+        }
+        terminationError = nil
+        offerForceQuit = false
+        lastError = nil
+        logger.notice("terminated pid \(process.id) (force=\(force))")
+        processes = processes.filter { $0.id != process.id }
+        await updateFilteredProcesses()
+        if selectedProcess?.id == process.id {
+            selectedProcess = nil
         }
     }
 
@@ -371,14 +506,130 @@ final class ActivityMonitorViewModel {
         showKillConfirm = false
     }
 
-    private static func describe(_ error: ProcessTerminationError) -> String {
-        switch error {
-        case .protectedProcess:
-            return "本地安全校验未通过"
-        case .identityUnavailable:
-            return "无法验证进程身份"
-        case .failed:
-            return "权限不足或进程身份已变化"
+}
+
+/// 在主线程外按（进程号，启动时间）复用指纹，并用当前进程事实重建证据。
+enum ActivityMonitorSubjectPreparer {
+    struct Key: Hashable, Sendable {
+        var pid: Int32
+        var startTimeTicks: UInt64
+    }
+
+    struct Result: Sendable {
+        var fingerprints: [Int32: String]
+        var subjects: [Int32: AIAssessmentSubject]
+        var pending: [AIAssessmentSubject]
+        var cache: [Key: String]
+    }
+
+    static func prepare(
+        processes: [RunningProcess],
+        cache: [Key: String],
+        factory: any ProcessSubjectMaking,
+        settledFingerprints: Set<String>
+    ) -> Result {
+        var fingerprints: [Int32: String] = [:]
+        var subjects: [Int32: AIAssessmentSubject] = [:]
+        var pending: [AIAssessmentSubject] = []
+        var nextCache: [Key: String] = [:]
+        for process in processes {
+            guard let subject = subject(for: process, cache: cache, factory: factory, into: &nextCache) else {
+                continue
+            }
+            fingerprints[process.id] = subject.fingerprint
+            subjects[process.id] = subject
+            if !settledFingerprints.contains(subject.fingerprint) {
+                pending.append(subject)
+            }
         }
+        return Result(
+            fingerprints: fingerprints,
+            subjects: subjects,
+            pending: pending,
+            cache: nextCache
+        )
+    }
+
+    private static func subject(
+        for process: RunningProcess,
+        cache: [Key: String],
+        factory: any ProcessSubjectMaking,
+        into nextCache: inout [Key: String]
+    ) -> AIAssessmentSubject? {
+        let key = Key(pid: process.id, startTimeTicks: process.identity?.startTimeTicks ?? 0)
+        let fingerprint: String
+        if let cached = cache[key] {
+            fingerprint = cached
+        } else if let made = try? factory.processSubject(for: process) {
+            fingerprint = made.fingerprint
+        } else {
+            return nil
+        }
+        nextCache[key] = fingerprint
+        return .process(
+            id: "process:\(process.id)",
+            fingerprint: fingerprint,
+            evidence: evidence(for: process)
+        )
+    }
+
+    private static func evidence(for process: RunningProcess) -> ProcessAIEvidence {
+        let identity = process.identity
+        return ProcessAIEvidence(
+            pid: process.id,
+            executablePath: identity?.executablePath ?? process.path,
+            executableName: process.name,
+            bundleIdentifier: identity?.bundleIdentifier,
+            owner: process.user,
+            cpuPercent: process.cpuPercent,
+            residentMemoryBytes: process.residentMemoryBytes,
+            elapsedSeconds: process.elapsedSeconds,
+            signedByApple: process.signedByApple
+        )
+    }
+}
+
+/// 搜索文档与索引在协作线程池上构建，避免占用主线程。
+enum ActivityMonitorSearchBuilder {
+    struct Snapshot: Sendable {
+        var id: Int32
+        var name: String
+        var path: String
+        var user: String
+        var bundleIdentifier: String?
+        var residentMemoryBytes: UInt64
+        var aiText: String?
+        var risk: AIRiskLevel?
+        var recommendation: AIRecommendation?
+        var confidence: AIConfidence?
+        var assessmentStatus: AssessmentStatus
+    }
+
+    struct Outcome: Sendable {
+        var ids: [String]
+        var builtOnMainThread: Bool
+    }
+
+    static func match(snapshots: [Snapshot], query: ResultSearchQuery) -> Outcome {
+        let documents = snapshots.map { snapshot in
+            SearchDocument(
+                id: String(snapshot.id),
+                basename: snapshot.name,
+                path: snapshot.path,
+                tags: [snapshot.user, String(snapshot.id)],
+                bundleIdentifier: snapshot.bundleIdentifier,
+                aiText: snapshot.aiText,
+                module: nil,
+                allocatedSize: Int64(snapshot.residentMemoryBytes),
+                risk: snapshot.risk,
+                recommendation: snapshot.recommendation,
+                confidence: snapshot.confidence,
+                assessmentStatus: snapshot.assessmentStatus
+            )
+        }
+        return Outcome(
+            ids: ResultSearchEngine(documents: documents).search(query).map(\.id),
+            builtOnMainThread: Thread.isMainThread
+        )
     }
 }

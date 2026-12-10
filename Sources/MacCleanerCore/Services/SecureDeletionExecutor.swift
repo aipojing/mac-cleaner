@@ -161,6 +161,33 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         )
 
         do {
+            let manifest = InterruptedCleanupManifest(
+                originalPath: target.canonicalPath,
+                createdAt: Date(),
+                pid: Int32(ProcessInfo.processInfo.processIdentifier)
+            )
+            try fileSystem.createRegularFile(
+                parentFD: stageFD,
+                name: InterruptedCleanupManifest.fileName,
+                contents: try manifest.encoded()
+            )
+        } catch {
+            var diagnostics = Self.describe(error)
+            appendStageCleanupDiagnostic(
+                parentFD: parentFD,
+                stage: createdStage,
+                stageFD: stageFD,
+                diagnostics: &diagnostics
+            )
+            return failed(
+                target: target,
+                expectedSize: expectedSize,
+                message: diagnostics,
+                reason: reason(for: error, default: .stagingFailed)
+            )
+        }
+
+        do {
             try fileSystem.rename(
                 fromParentFD: parentFD,
                 fromName: target.finalComponent,
@@ -230,10 +257,11 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
             )
         }
 
+        var measuredFreed: Int64 = 0
         switch mode {
         case .permanent:
             do {
-                try permanentlyDelete(
+                measuredFreed = try permanentlyDelete(
                     stageFD: stageFD,
                     name: target.finalComponent,
                     expectedIdentity: target.identity
@@ -311,7 +339,8 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         return .cleaned(.permanentlyRemoved(
             path: target.canonicalPath,
             expectedSize: expectedSize,
-            verified: true
+            verified: true,
+            measuredFreed: measuredFreed
         ))
     }
 
@@ -373,7 +402,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         stageFD: Int32,
         name: String,
         expectedIdentity: FileIdentity
-    ) throws {
+    ) throws -> Int64 {
         let quarantine = try createBoundDirectory(
             parentFD: stageFD,
             prefix: Self.quarantinePrefix
@@ -381,6 +410,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         defer { fileSystem.close(quarantine.fd) }
 
         var isolatedRootName: String?
+        let freed: Int64
         do {
             let rootName = try isolate(
                 parentFD: stageFD,
@@ -390,7 +420,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
                 invokeChildHook: false
             )
             isolatedRootName = rootName
-            try deleteIsolated(
+            freed = try deleteIsolated(
                 quarantineFD: quarantine.fd,
                 quarantineName: rootName,
                 originalName: name,
@@ -441,65 +471,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
             try removeBoundDirectory(parentFD: stageFD, directory: quarantine)
             throw error
         }
-    }
-
-    /// Moves every entry out of the directory controlled by the target into a
-    /// separate, held quarantine directory before deleting it. A process that
-    /// only retained the target directory fd can still add an old-name entry,
-    /// but cannot exchange the quarantined final name that is actually unlinked.
-    private func recursivelyDeleteChildren(
-        directoryFD: Int32,
-        quarantineFD: Int32
-    ) throws {
-        for childName in try fileSystem.childNames(directoryFD: directoryFD) {
-            let childIdentity = try fileSystem.identity(parentFD: directoryFD, name: childName)
-            let quarantineName = try isolate(
-                parentFD: directoryFD,
-                name: childName,
-                expectedIdentity: childIdentity,
-                quarantineFD: quarantineFD,
-                invokeChildHook: true
-            )
-            do {
-                try deleteIsolated(
-                    quarantineFD: quarantineFD,
-                    quarantineName: quarantineName,
-                    originalName: childName,
-                    expectedIdentity: childIdentity,
-                    isRoot: false
-                )
-            } catch {
-                if var recovery = error as? RecoveryBundleRequired {
-                    recovery.entries.append(RecoveryEntry(
-                        name: quarantineName,
-                        identity: childIdentity
-                    ))
-                    throw recovery
-                }
-
-                let originalRestoreError: Error?
-                do {
-                    try restoreIsolatedEntry(
-                        quarantineFD: quarantineFD,
-                        quarantineName: quarantineName,
-                        parentFD: directoryFD,
-                        originalName: childName,
-                        expectedIdentity: childIdentity
-                    )
-                    originalRestoreError = nil
-                } catch let restoreError {
-                    originalRestoreError = restoreError
-                }
-
-                guard let restoreError = originalRestoreError else { throw error }
-                throw RecoveryBundleRequired(
-                    cause: error,
-                    restoreError: restoreError,
-                    entries: [RecoveryEntry(name: quarantineName, identity: childIdentity)],
-                    quarantine: nil
-                )
-            }
-        }
+        return freed
     }
 
     private func isolate(
@@ -575,7 +547,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         originalName: String,
         expectedIdentity: FileIdentity,
         isRoot: Bool
-    ) throws {
+    ) throws -> Int64 {
         let currentIdentity = try fileSystem.identity(
             parentFD: quarantineFD,
             name: quarantineName
@@ -593,10 +565,10 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
             guard try fileSystem.identity(directoryFD: directoryFD) == currentIdentity else {
                 throw SecureDeletionStateError.identityChanged
             }
-            try recursivelyDeleteChildren(
-                directoryFD: directoryFD,
-                quarantineFD: quarantineFD
-            )
+            let childFreed = try SecureDeletionSubtreeRemover(
+                fileSystem: fileSystem,
+                hooks: hooks
+            ).removeChildren(directoryFD: directoryFD)
             guard try fileSystem.identity(
                 parentFD: quarantineFD,
                 name: quarantineName
@@ -617,6 +589,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
             ) == currentIdentity else {
                 throw SecureDeletionStateError.identityChanged
             }
+            let directoryBytes = try fileSystem.allocatedBytes(fd: directoryFD)
             try fileSystem.unlink(
                 parentFD: quarantineFD,
                 name: quarantineName,
@@ -626,6 +599,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
             // exchange from being reported verified. It cannot undo damage to
             // a replacement exchanged after the final identity check.
             try verifyRemovedDirectoryFD(directoryFD)
+            return childFreed + directoryBytes
         } else {
             let entryFD = try fileSystem.openEntry(
                 parentFD: quarantineFD,
@@ -637,6 +611,9 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
                 throw SecureDeletionStateError.identityChanged
             }
             let linkCountBeforeRemoval = try fileSystem.linkCount(fd: entryFD)
+            let fileBytes = currentIdentity.kind == .regularFile && linkCountBeforeRemoval == 1
+                ? try fileSystem.allocatedBytes(fd: entryFD)
+                : 0
             hooks.afterIsolatedEntryBoundBeforeRemoval?(
                 quarantineFD,
                 quarantineName,
@@ -660,6 +637,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
                   linkCountBeforeRemoval - linkCountAfterRemoval == 1 else {
                 throw SecureDeletionStateError.identityChanged
             }
+            return fileBytes
         }
     }
 
@@ -880,6 +858,20 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
         }
     }
 
+    private func removeManifest(stageFD: Int32) {
+        do {
+            try fileSystem.unlink(
+                parentFD: stageFD,
+                name: InterruptedCleanupManifest.fileName,
+                removeDirectory: false
+            )
+        } catch let error as SecureDeletionFileSystemError where error.code == ENOENT {
+            return
+        } catch {
+            return
+        }
+    }
+
     private func appendStageCleanupDiagnostic(
         parentFD: Int32,
         stage: CreatedDirectory,
@@ -896,6 +888,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
                 guard try fileSystem.identity(directoryFD: stageFD) == stage.identity else {
                     throw SecureDeletionStateError.identityChanged
                 }
+                removeManifest(stageFD: stageFD)
             }
             try fileSystem.unlink(parentFD: parentFD, name: stage.name, removeDirectory: true)
         } catch {
@@ -984,7 +977,7 @@ public struct SecureDeletionExecutor: SecureDeletionExecuting, Sendable {
     }
 }
 
-private enum SecureDeletionStateError: Error {
+enum SecureDeletionStateError: Error {
     case identityChanged
     case trashDidNotRemoveItem
 }

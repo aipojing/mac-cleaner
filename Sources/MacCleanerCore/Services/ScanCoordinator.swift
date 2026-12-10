@@ -28,8 +28,8 @@ public struct ScanModuleOutcome: Sendable {
 /// 统一扫描编排入口：一次扫描创建一个共享 ScanContext，
 /// 以模块级有界并发运行所有模块，结果按输入模块顺序返回。
 ///
-/// 模块失败（非取消）被跳过；整体取消时抛出 `CancellationError`，
-/// 并停止调度新的模块和文件任务。
+/// 模块失败（非取消）仍返回一条带 `moduleFailed` 问题的结果，其余模块继续；
+/// 整体取消时抛出 `CancellationError`，并停止调度新的模块和文件任务。
 public struct ScanCoordinator: Sendable {
     public let modules: [any CleanerModule]
     public let maxConcurrentModules: Int
@@ -92,6 +92,12 @@ public struct ScanCoordinator: Sendable {
             hashTaskLimit: maxConcurrentHashTasks,
             onLargeFileUpdate: largeFileUpdateHandler
         )
+        try await SharedWalkPlanner.fill(
+            context.sharedWalks,
+            modules: modules,
+            executor: traversalExecutor,
+            onLargeFileUpdate: largeFileUpdateHandler
+        )
         let moduleLimiter = AsyncLimiter(limit: maxConcurrentModules)
         let counter = CompletionCounter()
         let total = modules.count
@@ -105,9 +111,13 @@ public struct ScanCoordinator: Sendable {
                         group.addTask {
                             let outcome: ScanModuleOutcome
                             do {
-                                let result = try await moduleLimiter.withPermit {
+                                let scanned = try await moduleLimiter.withPermit {
                                     try await module.scan(context: context)
                                 }
+                                let result = Self.appendingInterruptedResidues(
+                                    to: scanned,
+                                    roots: module.directorySizeRoots
+                                )
                                 let completed = await counter.increment()
                                 outcome = ScanModuleOutcome(
                                     module: module.identifier,
@@ -123,7 +133,7 @@ public struct ScanCoordinator: Sendable {
                                 let completed = await counter.increment()
                                 outcome = ScanModuleOutcome(
                                     module: module.identifier,
-                                    result: nil,
+                                    result: Self.failedResult(module: module, error: error),
                                     error: error,
                                     completedCount: completed,
                                     totalCount: total
@@ -150,6 +160,32 @@ public struct ScanCoordinator: Sendable {
         } onCancel: {
             Task { await traversalStore.cancelAll() }
         }
+    }
+
+    private static func failedResult(module: any CleanerModule, error: any Error) -> ScanResult {
+        ScanResult(
+            module: module.identifier,
+            items: [],
+            issues: [ScanIssue(
+                path: module.identifier.rawValue,
+                reason: .moduleFailed,
+                message: error.localizedDescription
+            )]
+        )
+    }
+
+    private static func appendingInterruptedResidues(
+        to result: ScanResult,
+        roots: [String]
+    ) -> ScanResult {
+        let residues = InterruptedCleanupScanner.items(under: roots, category: result.module)
+        guard !residues.isEmpty else { return result }
+        return ScanResult(
+            module: result.module,
+            items: result.items + residues,
+            scanDuration: result.scanDuration,
+            issues: result.issues
+        )
     }
 
     /// 合并跨模块重复候选（同路径、目录覆盖），并按主 category 重建模块结果。

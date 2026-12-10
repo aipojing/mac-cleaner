@@ -32,10 +32,10 @@ public enum CleanupSelectionPolicy {
             // 容器运行时条目按动作判断：全部未使用镜像与已停止的容器只能逐项确认。
             return ContainerRuntimeItem.reference(of: item)?.action.isBulkEligible ?? true
         case .aiToolCaches:
-            // 工作产出、会话记录与有改动（或状态未知）的工作树只能逐项确认。
+            // 工作产出、会话记录、含用户数据的整目录，以及有改动（或状态未知）的工作树只能逐项确认。
             return AIToolDataTags.restricted.isDisjoint(with: item.evidenceTags)
         default:
-            return true
+            return !item.evidenceTags.contains(InterruptedCleanupManifest.tag)
         }
     }
 
@@ -43,6 +43,16 @@ public enum CleanupSelectionPolicy {
     /// Docker Desktop 虚拟磁盘）可以展示，但任何入口都不能选中。
     public static func isSelectable(_ item: CleanableItem) -> Bool {
         !item.evidenceTags.contains(ContainerRuntimeItem.informationalTag)
+    }
+
+    /// 执行前的本地可执行性。虚拟运行时条目没有文件身份，但仍可执行；
+    /// 有文件身份且不是符号链接的普通条目可执行；其余不可执行。
+    public static func isExecutable(_ item: CleanableItem) -> Bool {
+        if ContainerRuntimeItem.reference(of: item) != nil {
+            return true
+        }
+        guard let identity = item.fileIdentity else { return false }
+        return identity.kind != .symbolicLink
     }
 
     /// 不具备批量资格、只能在图形界面逐项确认的条目说明（命令行跳过提示用）。
@@ -53,7 +63,7 @@ public enum CleanupSelectionPolicy {
         case .docker:
             return "容器镜像、已停止的容器或仅供说明的条目"
         case .aiToolCaches:
-            return "工作产出、会话记录或可能有未提交改动的 Codex 工作树"
+            return "工作产出、会话记录、含用户数据的工具目录或可能有未提交改动的 Codex 工作树"
         default:
             return "普通应用缓存"
         }

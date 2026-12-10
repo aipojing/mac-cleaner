@@ -4,6 +4,8 @@ import MacCleanerCore
 struct ActivityMonitorView: View {
     @Bindable var viewModel: ActivityMonitorViewModel
     var onBack: () -> Void
+    var onOpenSettings: () -> Void = {}
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(spacing: 0) {
@@ -11,8 +13,14 @@ struct ActivityMonitorView: View {
             Divider()
             contentArea
         }
-        .onAppear { viewModel.startMonitoring() }
+        .onAppear {
+            viewModel.setWindowVisible(scenePhase == .active)
+            viewModel.startMonitoring()
+        }
         .onDisappear { viewModel.stopMonitoring() }
+        .onChange(of: scenePhase) { _, phase in
+            viewModel.setWindowVisible(phase == .active)
+        }
         .confirmationDialog(
             "终止进程",
             isPresented: $viewModel.showKillConfirm,
@@ -301,9 +309,15 @@ struct ActivityMonitorView: View {
         VStack(alignment: .leading, spacing: 8) {
             switch state {
             case .notConfigured:
-                Label("未配置 API Key，请在设置中配置", systemImage: "key")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Label("未配置 API Key，请在设置中配置", systemImage: "key")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("去设置") { onOpenSettings() }
+                        .font(.callout)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.blue)
+                }
             case .loading:
                 HStack(spacing: 8) {
                     ProgressView()

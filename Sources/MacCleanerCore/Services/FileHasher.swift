@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import CryptoKit
 
@@ -71,10 +72,26 @@ public struct FileHasher: Sendable {
 }
 
 extension FileHasher: FileHashComputing {
+    /// 每块检查一次取消。缓冲复用，避免按块分配。
     public func computeFullHash(at path: String) async throws -> String {
-        guard let hash = fullHash(at: path) else {
-            throw FileHashError.unreadable(path: path)
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { throw FileHashError.unreadable(path: path) }
+        defer { close(fd) }
+
+        var hasher = SHA256()
+        let capacity = 1_048_576
+        let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 64)
+        defer { buffer.deallocate() }
+        while true {
+            try Task.checkCancellation()
+            let count = Darwin.read(fd, buffer, capacity)
+            if count == 0 { break }
+            if count < 0 {
+                if errno == EINTR { continue }
+                throw FileHashError.unreadable(path: path)
+            }
+            hasher.update(bufferPointer: UnsafeRawBufferPointer(start: buffer, count: count))
         }
-        return hash
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
     }
 }

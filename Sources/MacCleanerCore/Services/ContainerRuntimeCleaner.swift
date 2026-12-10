@@ -40,12 +40,13 @@ public struct ContainerRuntimeCleaner: Sendable {
         var outcome = Outcome()
         var runnable: [(item: CleanableItem, reference: ContainerRuntimeItem.Reference)] = []
         for item in CandidateCoverage.removingCovered(items) {
-            if let reference = ContainerRuntimeItem.reference(of: item) {
+            if let reference = ContainerRuntimeItem.reference(of: item),
+               ContainerRuntimeItem.hasLocalUnixEndpoint(item) {
                 runnable.append((item, reference))
             } else {
                 outcome.failed.append(FailedItem(
                     path: item.path,
-                    error: "该条目仅供说明，不提供清理",
+                    error: rejectionMessage(for: item),
                     reason: .unsafeTarget,
                     expectedSize: item.size
                 ))
@@ -104,6 +105,13 @@ public struct ContainerRuntimeCleaner: Sendable {
             await reclaimHostDisk(context: context, profile: profile, disk: disk, before: before, into: &outcome)
         }
         return outcome
+    }
+
+    private func rejectionMessage(for item: CleanableItem) -> String {
+        if ContainerRuntimeItem.reference(of: item) != nil {
+            return "远程上下文，不在此清理"
+        }
+        return "该条目仅供说明，不提供清理"
     }
 
     private func failure(_ item: CleanableItem, detail: String) -> FailedItem {

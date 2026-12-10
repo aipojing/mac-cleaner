@@ -178,6 +178,20 @@ public struct AppResidualFiles: Sendable {
         groups.isEmpty
     }
 
+    /// 已选残留的占用。父子包含和同一 inode 只计一次，与总计同一口径。
+    public func storedSize(matching paths: Set<String>) -> Int64 {
+        let matched = groups.flatMap(\.items).filter { paths.contains($0.path) }
+        return ResidualStoredSizeCalculator.summary(of: matched).totalSize
+    }
+
+    /// 卸载时提交的残留。已被选中祖先覆盖的后代不提交，避免删父目录后记成“不存在”。
+    public func uninstallItems(matching paths: Set<String>) -> [ResidualItem] {
+        let matched = groups.flatMap(\.items).filter {
+            paths.contains($0.path) && $0.canSelectIndividually
+        }
+        return ResidualStoredSizeCalculator.keptItems(matched)
+    }
+
     public init(groups: [ResidualGroup]) {
         let nonempty = groups.filter { !$0.items.isEmpty }
         let summary = ResidualStoredSizeCalculator.summary(of: nonempty)
@@ -285,6 +299,16 @@ private enum ResidualStoredSizeCalculator {
         }
         return result
     }
+
+    static func keptItems(_ items: [ResidualItem]) -> [ResidualItem] {
+        selectedItems(in: [(groupIndex: 0, items: items)]).map(\.item)
+    }
+}
+
+/// 卸载意图。`.application` 在应用本体未移除时不删除残留。
+public enum UninstallMode: Sendable, Equatable {
+    case application
+    case residualsOnly
 }
 
 public struct UninstallReport: Sendable {
@@ -329,5 +353,19 @@ public struct UninstallReport: Sendable {
         self.residualFailures = residualFailures
         self.legacyFailureCount = nil
         self.bytesMovedToTrash = bytesMovedToTrash
+    }
+
+    /// 报告页标题。有成功项且没有失败是“已卸载”，两者都有是“部分完成”，没有任何成功项是“未能卸载”。
+    public var completionTitle: String {
+        let removedSomething = appRemoved || residualsRemoved > 0
+        let failureCount = legacyFailureCount
+            ?? (appFailure == nil ? 0 : 1) + residualFailures.count
+        if !removedSomething {
+            return "未能卸载"
+        }
+        if failureCount > 0 {
+            return "部分完成"
+        }
+        return "已卸载"
     }
 }

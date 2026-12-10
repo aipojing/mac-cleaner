@@ -18,8 +18,21 @@ public enum ContainerRuntimeItem {
     public static let volumesTag = "docker-volumes"
     /// Colima 条目携带 profile（来自上下文端点），清理后据此定位虚拟机磁盘。
     public static let colimaProfileTagPrefix = "colima-profile="
+    /// 扫描时记录的 docker 端点。清理前再次校验，非 `unix://` 直接拒绝。
+    public static let endpointTagPrefix = "docker-endpoint="
 
     /// 条目所属的 Colima profile；非 Colima 条目返回 nil。
+    public static func endpoint(of item: CleanableItem) -> String? {
+        item.evidenceTags
+            .first { $0.hasPrefix(endpointTagPrefix) }
+            .map { String($0.dropFirst(endpointTagPrefix.count)) }
+    }
+
+    public static func hasLocalUnixEndpoint(_ item: CleanableItem) -> Bool {
+        guard let endpoint = endpoint(of: item) else { return false }
+        return endpoint.lowercased().hasPrefix("unix://")
+    }
+
     public static func colimaProfile(of item: CleanableItem) -> String? {
         item.evidenceTags
             .first { $0.hasPrefix(colimaProfileTagPrefix) }
@@ -88,6 +101,17 @@ public enum ContainerRuntimeItem {
         )
     }
 
+    static func remoteItem(context: DockerContextInfo) -> CleanableItem {
+        CleanableItem(
+            path: contextPath(context.name) + "/remote",
+            displayName: "\(context.name)：远程上下文，不在此清理",
+            size: 0,
+            category: .docker,
+            subcategory: subcategoryPrefix + "remote",
+            evidenceTags: baseTags(context) + [informationalTag]
+        )
+    }
+
     static func stoppedItem(context: DockerContextInfo) -> CleanableItem {
         CleanableItem(
             path: contextPath(context.name) + "/runtime",
@@ -109,7 +133,7 @@ public enum ContainerRuntimeItem {
 
     private static func baseTags(_ context: DockerContextInfo) -> [String] {
         let profile = context.colimaProfile.map { [colimaProfileTagPrefix + $0] } ?? []
-        return ["container", "docker", context.runtime.rawValue] + profile
+        return ["container", "docker", context.runtime.rawValue, endpointTagPrefix + context.endpoint] + profile
     }
 
     private static func context(ofPath path: String) -> String? {

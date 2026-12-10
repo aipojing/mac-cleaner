@@ -56,6 +56,7 @@ public struct ProjectArtifactDiscovery: Sendable {
             return ProjectArtifactDiscoveryResult(matches: [], visitedEntryCount: 0)
         }
         defer { fts_close(fts) }
+        executor.noteRootOpened(root)
 
         let progress = ScanProgress.shared
         var matches: [ProjectArtifactMatch] = []
@@ -69,7 +70,7 @@ public struct ProjectArtifactDiscovery: Sendable {
             guard info == FTS_D, entry.pointee.fts_level > 0 else { continue }
 
             let path = String(cString: entry.pointee.fts_path)
-            switch classify(directory: path) {
+            switch Self.decision(home: home, directory: path) {
             case .skip:
                 fts_set(fts, entry, FTS_SKIP)
             case .match(let match):
@@ -82,18 +83,19 @@ public struct ProjectArtifactDiscovery: Sendable {
         return ProjectArtifactDiscoveryResult(matches: matches, visitedEntryCount: visited)
     }
 
-    private enum Decision {
+    package enum Decision {
         case skip
         case match(ProjectArtifactMatch)
         case descend
     }
 
-    private func classify(directory path: String) -> Decision {
+    /// 目录判定与单独遍历共用。`home` 必须已经是规范路径。
+    package static func decision(home: String, directory path: String) -> Decision {
         let name = (path as NSString).lastPathComponent
-        if Self.versionControlDirectories.contains(name) {
+        if versionControlDirectories.contains(name) {
             return .skip
         }
-        if Self.homeSkippedDirectories.contains(name) || name.hasPrefix(".") {
+        if homeSkippedDirectories.contains(name) || name.hasPrefix(".") {
             if (path as NSString).deletingLastPathComponent == home {
                 return .skip
             }

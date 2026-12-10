@@ -45,6 +45,9 @@ struct CleanupView: View {
             Text("正在处理: \(current)")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+
+            Button("停止") { viewModel.stop() }
+                .buttonStyle(.bordered)
         }
     }
 
@@ -91,9 +94,14 @@ struct CleanupView: View {
                     .font(.caption)
                 }
 
+                Text(summary.accountingNote)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+
                 if summary.hasDiscrepancy {
                     HStack(spacing: 4) {
-                        Text("预计回收")
+                        Text(CleanupAccountingCopy.reclaimEstimateLabel)
                             .foregroundStyle(.secondary)
                         SizeLabel(bytes: summary.expectedSize)
                             .foregroundStyle(.secondary)
@@ -104,6 +112,10 @@ struct CleanupView: View {
                     }
                     .font(.caption)
                 }
+            }
+
+            if summary.dryRun && !viewModel.previewLines.isEmpty {
+                previewList
             }
 
             // 成功/失败统计
@@ -170,6 +182,24 @@ struct CleanupView: View {
         }
     }
 
+    private var previewList: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(viewModel.previewLines) { line in
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(shortenPath(line.path))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(line.message)
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.caption2)
+                }
+            }
+        }
+        .frame(maxHeight: 140)
+    }
+
     private func failureReasonsSummary(summary: CleanupSummary) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             ForEach(Array(summary.failuresByReason.keys), id: \.rawValue) { reason in
@@ -202,6 +232,13 @@ struct CleanupView: View {
                             Spacer()
                             Text(item.reason.localizedDescription)
                                 .foregroundStyle(.secondary)
+                        }
+                        if let specificError = detail.specificError {
+                            Text(specificError)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(3)
+                                .textSelection(.enabled)
+                                .padding(.leading, 18)
                         }
                         if let recoveryPath = detail.finderRevealPath {
                             HStack(alignment: .firstTextBaseline, spacing: 6) {

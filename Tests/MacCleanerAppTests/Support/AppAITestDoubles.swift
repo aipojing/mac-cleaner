@@ -49,7 +49,8 @@ actor RecordingAIService: AIAnalysisServing {
 
     func analyze(
         _ subjects: [AIAssessmentSubject],
-        forceRefresh: Bool
+        forceRefresh: Bool,
+        caller: String
     ) async -> [String: AIAssessmentState] {
         analysisCallCount += 1
         lastForceRefresh = forceRefresh
@@ -71,7 +72,7 @@ actor RecordingAIService: AIAnalysisServing {
         return states
     }
 
-    func cancelCurrentAnalysis() {
+    func cancelCurrentAnalysis(caller: String) {
         cancelCallCount += 1
     }
 }

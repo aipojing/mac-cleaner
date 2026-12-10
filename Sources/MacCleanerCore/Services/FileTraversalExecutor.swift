@@ -70,6 +70,7 @@ public final class FileTraversalExecutor: @unchecked Sendable {
     private let workerQueueKey = DispatchSpecificKey<UUID>()
     private let workerQueueID = UUID()
     private let traversalEntryDidRead: (@Sendable (TraversalCancellationToken) -> Void)?
+    private let rootOpened: (@Sendable (String) -> Void)?
     private let lock = NSLock()
     private var activeJobs = 0
     private var pendingJobs: [PendingJob] = []
@@ -92,6 +93,7 @@ public final class FileTraversalExecutor: @unchecked Sendable {
 
     public init(maxConcurrentJobs: Int) {
         self.traversalEntryDidRead = nil
+        self.rootOpened = nil
         precondition(maxConcurrentJobs > 0)
         self.maxConcurrentJobs = maxConcurrentJobs
         queue.setSpecific(key: workerQueueKey, value: workerQueueID)
@@ -99,12 +101,19 @@ public final class FileTraversalExecutor: @unchecked Sendable {
 
     package init(
         maxConcurrentJobs: Int,
-        traversalEntryDidRead: @escaping @Sendable (TraversalCancellationToken) -> Void
+        traversalEntryDidRead: (@Sendable (TraversalCancellationToken) -> Void)? = nil,
+        rootOpened: (@Sendable (String) -> Void)? = nil
     ) {
         self.traversalEntryDidRead = traversalEntryDidRead
+        self.rootOpened = rootOpened
         precondition(maxConcurrentJobs > 0)
         self.maxConcurrentJobs = maxConcurrentJobs
         queue.setSpecific(key: workerQueueKey, value: workerQueueID)
+    }
+
+    /// 一次 fts 打开扫描根。测试用来确认同一次扫描没有把同一个根打开两遍。
+    package func noteRootOpened(_ path: String) {
+        rootOpened?(path)
     }
 
     /// 测试/基准 seam：只能由同 package 的真实 FTS 循环在

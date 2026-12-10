@@ -37,7 +37,20 @@ public struct Deleter: Sendable {
         )
 
         for (index, item) in items.enumerated() {
-            onProgress?(item.displayName, index + 1, total)
+            if CleanupInterrupt.shared.isInterrupted {
+                failed.append(FailedItem(
+                    path: item.path,
+                    error: "清理已中断，此项未开始",
+                    reason: .unknown,
+                    expectedSize: item.size
+                ))
+                continue
+            }
+            if let onProgress {
+                onProgress(item.displayName, index + 1, total)
+            } else {
+                CleanupItemProgress.report(item.displayName, completed: index + 1, total: total)
+            }
 
             let target: DeletionGuard.ValidatedTarget
             switch validate(item, with: guardrail, delegatedSubtrees: policy.delegatedSubtrees) {
@@ -46,6 +59,11 @@ public struct Deleter: Sendable {
                 continue
             case .success(let validatedTarget):
                 target = validatedTarget
+            }
+
+            if let failure = missingContentFingerprintFailure(item, enforced: policy.rejectOnContentDrift) {
+                failed.append(failure)
+                continue
             }
 
             if dryRun {
@@ -154,9 +172,25 @@ public struct Deleter: Sendable {
         return (parent as NSString).appendingPathComponent((standardized as NSString).lastPathComponent)
     }
 
+    /// 要求内容指纹的模块在指纹缺失时拒绝删除，避免跳过漂移检查。
+    private func missingContentFingerprintFailure(
+        _ item: CleanableItem,
+        enforced: Bool
+    ) -> FailedItem? {
+        guard enforced else { return nil }
+        guard item.recordedModificationNanoseconds == nil || item.recordedContentSize == nil else {
+            return nil
+        }
+        return FailedItem(
+            path: item.path,
+            error: "扫描后无法确认文件未变化",
+            reason: .contentModified,
+            expectedSize: item.size
+        )
+    }
+
     /// 对验证过的规范化路径重新 lstat，比对扫描时记录的 mtime（纳秒）与 size。
-    /// 未记录指纹的条目（旧构造点、合并条目、读取失败）跳过检测；
-    /// lstat 失败按漂移处理（拒绝删除）。
+    /// 调用方已拒绝缺少完整指纹的条目。lstat 失败按漂移处理（拒绝删除）。
     private func contentDrifted(_ item: CleanableItem, at canonicalPath: String) -> Bool {
         guard let expectedMtime = item.recordedModificationNanoseconds,
               let expectedSize = item.recordedContentSize

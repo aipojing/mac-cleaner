@@ -82,12 +82,12 @@ struct ExclusionManagerFilterTests {
     }
 
     @Test("Min size filter excludes small items")
-    func minSizeFilter() async {
+    func minSizeFilter() async throws {
         let tempPath = NSTemporaryDirectory() + "exclusion-test-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tempPath) }
 
         let manager = ExclusionManager(storePath: tempPath)
-        await manager.addRule(.minSizeExclusion(bytes: 100, label: "min 100B"))
+        try await manager.addRule(.minSizeExclusion(bytes: 100, label: "min 100B"))
 
         let items = [
             makeItem(path: "/a", size: 50),
@@ -103,12 +103,12 @@ struct ExclusionManagerFilterTests {
     }
 
     @Test("Permanent keep excludes exact path")
-    func permanentKeep() async {
+    func permanentKeep() async throws {
         let tempPath = NSTemporaryDirectory() + "exclusion-test-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tempPath) }
 
         let manager = ExclusionManager(storePath: tempPath)
-        await manager.addRule(.permanentKeep(path: "/keep/this", label: "keep"))
+        try await manager.addRule(.permanentKeep(path: "/keep/this", label: "keep"))
 
         let items = [
             makeItem(path: "/keep/this", size: 100),
@@ -122,13 +122,13 @@ struct ExclusionManagerFilterTests {
     }
 
     @Test("Disabled rules are not applied")
-    func disabledRulesSkipped() async {
+    func disabledRulesSkipped() async throws {
         let tempPath = NSTemporaryDirectory() + "exclusion-test-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tempPath) }
 
         let manager = ExclusionManager(storePath: tempPath)
         let rule = ExclusionRule.minSizeExclusion(bytes: 1000, label: "min 1KB")
-        await manager.addRule(rule.withEnabled(false))
+        try await manager.addRule(rule.withEnabled(false))
 
         let items = [makeItem(path: "/small", size: 10)]
         let filtered = await manager.applyExclusions(to: items, module: .developerCaches)
@@ -138,12 +138,12 @@ struct ExclusionManagerFilterTests {
     }
 
     @Test("Module-scoped rules only apply to matching modules")
-    func moduleScopedRules() async {
+    func moduleScopedRules() async throws {
         let tempPath = NSTemporaryDirectory() + "exclusion-test-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tempPath) }
 
         let manager = ExclusionManager(storePath: tempPath)
-        await manager.addRule(ExclusionRule(
+        try await manager.addRule(ExclusionRule(
             type: .minSize, label: "xcode only",
             minBytes: 100, modules: ["xcode"]
         ))
@@ -159,7 +159,7 @@ struct ExclusionManagerFilterTests {
     }
 
     @Test("Rule CRUD operations")
-    func crudOperations() async {
+    func crudOperations() async throws {
         let tempPath = NSTemporaryDirectory() + "exclusion-test-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tempPath) }
 
@@ -167,15 +167,15 @@ struct ExclusionManagerFilterTests {
 
         // Add
         let rule = ExclusionRule.pathExclusion(pattern: "*", label: "test")
-        await manager.addRule(rule)
+        try await manager.addRule(rule)
         #expect(await manager.rules.count == 1)
 
         // Toggle
-        await manager.toggleRule(id: rule.id)
+        try await manager.toggleRule(id: rule.id)
         #expect(await manager.enabledRules.count == 0)
 
         // Remove
-        await manager.removeRule(id: rule.id)
+        try await manager.removeRule(id: rule.id)
         #expect(await manager.rules.count == 0)
     }
 }

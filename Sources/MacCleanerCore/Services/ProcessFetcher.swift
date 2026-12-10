@@ -153,13 +153,20 @@ public struct ProcessFetcher: Sendable {
     /// 终止前由 guard 重新验证身份：PID>1、非自身/helper、
     /// 可执行路径与启动时间一致，否则拒绝且不发送任何信号。
     public func terminate(_ process: RunningProcess) async -> Bool {
-        guard let identity = process.identity else { return false }
-        return await terminationGuard.terminate(identity, force: false)
+        await attemptTermination(process, force: false) == .sent
     }
 
     /// 发送 SIGKILL 强制终止进程，验证规则同 `terminate`
     public func forceKill(_ process: RunningProcess) async -> Bool {
-        guard let identity = process.identity else { return false }
-        return await terminationGuard.terminate(identity, force: true)
+        await attemptTermination(process, force: true) == .sent
+    }
+
+    /// 区分受保护、无权限和进程已退出。没有身份时不发送信号。
+    public func attemptTermination(
+        _ process: RunningProcess,
+        force: Bool
+    ) async -> ProcessTerminationAttempt {
+        guard let identity = process.identity else { return .identityUnavailable }
+        return await terminationGuard.attempt(identity, force: force)
     }
 }

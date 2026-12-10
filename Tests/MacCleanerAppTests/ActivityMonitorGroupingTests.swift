@@ -163,7 +163,7 @@ struct ActivityMonitorGroupedViewModelTests {
             proc(3, name: "rustc", path: rustc, cpu: 50, memory: 100),
         ])
         viewModel.sortKey = .cpu
-        viewModel.updateSearchResultsImmediatelyForTesting()
+        await viewModel.updateSearchResultsImmediatelyForTesting()
         #expect(viewModel.filteredGroups.map(\.displayName) == ["rustc", "Google Chrome"])
     }
 
@@ -175,7 +175,7 @@ struct ActivityMonitorGroupedViewModelTests {
             proc(3, name: "rustc", path: rustc, cpu: 50, memory: 100),
         ])
         viewModel.searchText = "GPU"
-        viewModel.updateSearchResultsImmediatelyForTesting()
+        await viewModel.updateSearchResultsImmediatelyForTesting()
         let group = try #require(viewModel.filteredGroups.first)
         #expect(viewModel.filteredGroups.count == 1)
         #expect(group.displayName == "Google Chrome")

@@ -45,6 +45,10 @@ struct ContainerRuntimeScanner: Sendable {
         var outcome = Outcome()
         for context in Self.uniqueByEndpoint(contexts) {
             try Task.checkCancellation()
+            guard context.isLocalUnixEndpoint else {
+                outcome.items.append(ContainerRuntimeItem.remoteItem(context: context))
+                continue
+            }
             let partial = try await scan(context: context, docker: docker)
             outcome.items += partial.items
             outcome.issues += partial.issues

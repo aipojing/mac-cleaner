@@ -9,6 +9,7 @@ struct DiskVisualizationView: View {
     /// 扫描中的实时路径反馈（与扫描页同一 ScanProgress 源）
     @State private var currentScanPath = ""
     @State private var pathPollTask: Task<Void, Never>?
+    @State private var trashError: String?
 
     // 12 色固定色板
     private let palette: [Color] = [
@@ -62,6 +63,25 @@ struct DiskVisualizationView: View {
         .onAppear {
             if viewModel.navigationStack.isEmpty { viewModel.loadRoot() }
         }
+        .onDisappear { viewModel.leave() }
+        .alert("未能移入废纸篓", isPresented: Binding(
+            get: { trashError != nil },
+            set: { if !$0 { trashError = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text(trashError ?? "")
+        }
+    }
+
+    private func chooseDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "选择"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        viewModel.useScanRoot(url.path)
     }
 
     private var topBar: some View {
@@ -77,6 +97,11 @@ struct DiskVisualizationView: View {
                 .font(.headline)
 
             Spacer()
+
+            Button("重新扫描") { viewModel.rescan() }
+                .disabled(viewModel.isLoading)
+            Button("选择目录") { chooseDirectory() }
+                .disabled(viewModel.isLoading)
 
             if let node = viewModel.currentNode {
                 Text(SizeFormatter.format(bytes: node.size))
@@ -168,9 +193,13 @@ struct DiskVisualizationView: View {
             }
         }
         .contextMenu {
-            if let tile = viewModel.hoveredTile {
-                Button("在 Finder 中显示") {
+            if let tile = viewModel.hoveredTile, !tile.isAggregate {
+                Button("在访达中显示") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: tile.path)])
+                }
+
+                Button("移到废纸篓") {
+                    trashError = viewModel.moveToTrash(tile)
                 }
 
                 if let callback = onAddToCleanup {

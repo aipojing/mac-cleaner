@@ -54,8 +54,9 @@ public struct DiskTreeBuilder: Sendable {
             guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return result }
             defer { fts_close(fts) }
 
-            // 目录帧栈：文件大小先入当前目录帧，目录收尾时向父帧传播
-            var frames: [(path: String, size: Int64)] = []
+            // 帧按 fts_level 对齐：跳过的目录不压帧，它的 FTS_DP 对不上栈就忽略；
+            // FTS_DNR 不会再有 FTS_DP，当时丢掉已经压入的帧。
+            var frames = DirectoryFrames()
             var seenObjects: Set<String> = []
             let progress = ScanProgress.shared
 
@@ -78,15 +79,10 @@ public struct DiskTreeBuilder: Sendable {
                         let parent = (path as NSString).deletingLastPathComponent
                         result.childRecords[parent, default: []].append((name, path, true, 0))
                     }
-                    frames.append((path, 0))
+                    frames.enter(path: path, level: level)
 
                 case FTS_DP:
-                    if let frame = frames.popLast() {
-                        result.dirSizes[frame.path] = frame.size
-                        if !frames.isEmpty {
-                            frames[frames.count - 1].size += frame.size
-                        }
-                    }
+                    frames.leave(level: level)
 
                 case FTS_F, FTS_SL, FTS_SLNONE:
                     let st = entry.pointee.fts_statp.pointee
@@ -95,8 +91,8 @@ public struct DiskTreeBuilder: Sendable {
                     let size = seenObjects.insert(key).inserted
                         ? max(0, Int64(st.st_blocks)) * 512
                         : 0
-                    if size > 0, !frames.isEmpty {
-                        frames[frames.count - 1].size += size
+                    if size > 0 {
+                        frames.addFile(bytes: size, level: level)
                     }
                     if level - 1 <= maxDepth {
                         let parent = (path as NSString).deletingLastPathComponent
@@ -105,11 +101,14 @@ public struct DiskTreeBuilder: Sendable {
                     }
                     progress.report(path: path)
 
+                case FTS_DNR:
+                    frames.discardUnreadable(level: level)
+
                 default:
-                    // FTS_DNR / FTS_ERR / FTS_NS 等：跳过不可读分支
                     continue
                 }
             }
+            result.dirSizes = frames.dirSizes
             return result
         }
 
@@ -147,5 +146,46 @@ public struct DiskTreeBuilder: Sendable {
         }
 
         return makeNode(path: rootPath, name: rootName, depthLeft: maxDepth)
+    }
+}
+
+/// 目录大小帧栈。下标 i 是第 i 层目录。
+/// 跳过的目录不压帧，因此它的 `FTS_DP` 因层数对不上而被忽略。
+/// `FTS_DNR` 先压过帧且不会再有 `FTS_DP`，由 `discardUnreadable` 丢掉。
+private struct DirectoryFrames {
+    private struct Frame {
+        let path: String
+        var size: Int64
+    }
+
+    private var frames: [Frame] = []
+    var dirSizes: [String: Int64] = [:]
+
+    mutating func enter(path: String, level: Int) {
+        discardFrames(deeperThan: level)
+        frames.append(Frame(path: path, size: 0))
+    }
+
+    mutating func leave(level: Int) {
+        guard frames.count == level + 1, let frame = frames.popLast() else { return }
+        dirSizes[frame.path] = frame.size
+        guard let parent = frames.indices.last else { return }
+        frames[parent].size += frame.size
+    }
+
+    mutating func addFile(bytes: Int64, level: Int) {
+        discardFrames(deeperThan: level)
+        guard level > 0, frames.count == level else { return }
+        frames[level - 1].size += bytes
+    }
+
+    mutating func discardUnreadable(level: Int) {
+        discardFrames(deeperThan: level)
+    }
+
+    private mutating func discardFrames(deeperThan level: Int) {
+        if frames.count > level {
+            frames.removeLast(frames.count - level)
+        }
     }
 }

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct DockerModule: CleanerModule {
@@ -58,6 +59,13 @@ public struct DockerModule: CleanerModule {
         ]
     }
 
+    /// 稀疏虚拟磁盘按已分配块计，避免把逻辑大小当成可回收空间。
+    private func allocatedBytes(at path: String) -> Int64 {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return 0 }
+        return max(0, Int64(info.st_blocks)) * 512
+    }
+
     public func scan(context: ScanContext) async throws -> ScanResult {
         let start = Date()
 
@@ -75,8 +83,7 @@ public struct DockerModule: CleanerModule {
             ]
             for vmPath in vmPaths {
                 if scanner.fileExists(at: vmPath) {
-                    let attrs = try? FileManager.default.attributesOfItem(atPath: vmPath)
-                    let size = attrs?[.size] as? Int64 ?? 0
+                    let size = allocatedBytes(at: vmPath)
                     if size > 0 {
                         items.append(CleanableItem(
                             path: vmPath,

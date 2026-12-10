@@ -46,7 +46,8 @@ public enum PhysicalSizeCalculator {
     /// 中优先级最高的已选模块，避免每个模块独立估算后重复计数或都显示 0。
     public static func estimatedReclaimableBytesByModule(
         selected: [CleanableItem],
-        allKnownItems: [CleanableItem]
+        allKnownItems: [CleanableItem],
+        coverageAlreadyApplied: Bool = false
     ) -> [ModuleIdentifier: Int64] {
         var knownLinkCounts: [PhysicalObjectKey: UInt64] = [:]
         for item in allKnownItems {
@@ -57,8 +58,10 @@ public enum PhysicalSizeCalculator {
 
         var unidentifiedByModule: [ModuleIdentifier: Int64] = [:]
         var selectedByObject: [PhysicalObjectKey: [CleanableItem]] = [:]
-        // 选中集合内被另一选中条目覆盖的子条目不重复计数
-        for item in CandidateCoverage.removingCovered(selected) {
+        // 选中集合内被另一选中条目覆盖的子条目不重复计数。
+        // 调用方已经去掉覆盖项时跳过这次扫描。
+        let basis = coverageAlreadyApplied ? selected : CandidateCoverage.removingCovered(selected)
+        for item in basis {
             guard let identity = item.fileIdentity else {
                 unidentifiedByModule[item.category, default: 0] += item.allocatedSize
                 continue

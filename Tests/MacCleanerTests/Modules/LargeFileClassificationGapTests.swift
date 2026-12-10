@@ -4,7 +4,7 @@ import Testing
 
 /// M2 遗留的分类缺口：真实扫描里仍被当作普通 `user-file` 的三类文件。
 /// 只改变分类标签（从而影响批量资格），不扩大受保护子树。
-/// 注意：大文件扫描整体跳过名为 `Library` 的目录，夹具因此放在其外。
+/// 注意：大文件扫描跳过扫描根直属的 `Library`，夹具因此放在其外。
 @Suite("Large file classification gaps")
 struct LargeFileClassificationGapTests {
     private static let threshold: Int64 = 4 * 1024

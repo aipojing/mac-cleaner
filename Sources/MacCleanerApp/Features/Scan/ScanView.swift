@@ -4,6 +4,8 @@ import MacCleanerCore
 struct ScanView: View {
     @Bindable var viewModel: ScanViewModel
     var onNavigate: ((String) -> Void)?
+    var onRequestStandardScan: (() -> Void)?
+    var onRequestLargeFileScan: ((Int64) -> Void)?
     @AppStorage(LargeFileThreshold.storageKey) private var largeFileMinimumSizeMB = LargeFileThreshold.default.rawValue
     @State private var showsLargeFileThresholdPicker = false
 
@@ -23,6 +25,8 @@ struct ScanView: View {
 
             if isScanning {
                 scanningState
+            } else if case let .failed(message) = viewModel.phase {
+                failedState(message: message)
             } else {
                 idleState
             }
@@ -52,7 +56,11 @@ struct ScanView: View {
             }
 
             Button {
-                viewModel.startStandardScan()
+                if let onRequestStandardScan {
+                    onRequestStandardScan()
+                } else {
+                    viewModel.startStandardScan()
+                }
             } label: {
                 Text("开始扫描")
                     .font(.title3)
@@ -63,6 +71,36 @@ struct ScanView: View {
             .tint(Brand.accent)
             .controlSize(.large)
         }
+    }
+
+    private func failedState(message: String) -> some View {
+        VStack(spacing: 20) {
+            GradientIconBadge(icon: "exclamationmark.triangle", size: 88)
+
+            VStack(spacing: 6) {
+                Text("扫描未能完成")
+                    .font(.title2)
+                    .fontWeight(.bold)
+                Text(message)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(4)
+            }
+
+            Button {
+                viewModel.startScan()
+            } label: {
+                Text("重试")
+                    .font(.title3)
+                    .fontWeight(.semibold)
+                    .frame(width: 160, height: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(Brand.accent)
+            .controlSize(.large)
+        }
+        .padding(.horizontal, 32)
     }
 
     private var scanningState: some View {
@@ -259,7 +297,11 @@ struct ScanView: View {
                 Button {
                     largeFileMinimumSizeMB = threshold.rawValue
                     showsLargeFileThresholdPicker = false
-                    startLargeFileScan(with: threshold)
+                    if let onRequestLargeFileScan {
+                        onRequestLargeFileScan(threshold.minimumAllocatedSize)
+                    } else {
+                        startLargeFileScan(with: threshold)
+                    }
                 } label: {
                     HStack {
                         Text("扫描 \(threshold.displayName) 以上的文件")

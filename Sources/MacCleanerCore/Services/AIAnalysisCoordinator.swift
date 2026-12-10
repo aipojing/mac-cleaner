@@ -6,12 +6,29 @@ public protocol AIRetryClock: Sendable {
     func sleep(forAttempt attempt: Int, retryAfter: TimeInterval?) async throws
 }
 
+/// 分析调用方。取消只结束同一标识上的在飞分析。
+public enum AIAnalysisCaller {
+    public static let unspecified = "unspecified"
+    public static let results = "results"
+    public static let activityMonitor = "activity-monitor"
+}
+
 /// 生产退避时钟：429/5xx 按 0.5 秒、1 秒两次退避，尊重 Retry-After。
+/// 时长钳制在 0 到 30 秒；调用方任务被取消时睡眠立即结束。
 public struct BackoffRetryClock: AIRetryClock {
+    public static let maximumDelay: TimeInterval = 30
+
     public init() {}
 
+    public static func clampedDelay(forAttempt attempt: Int, retryAfter: TimeInterval?) -> TimeInterval {
+        let raw = retryAfter ?? (attempt == 0 ? 0.5 : 1.0)
+        guard raw.isFinite else { return 0 }
+        return min(max(raw, 0), maximumDelay)
+    }
+
     public func sleep(forAttempt attempt: Int, retryAfter: TimeInterval?) async throws {
-        let delay = retryAfter ?? (attempt == 0 ? 0.5 : 1.0)
+        let delay = Self.clampedDelay(forAttempt: attempt, retryAfter: retryAfter)
+        guard delay > 0 else { return }
         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
     }
 }
@@ -29,7 +46,8 @@ public actor AIAnalysisCoordinator {
     private let cache: AIAssessmentCache
     private let keyManager: any APIKeyManaging
     private let retryClock: any AIRetryClock
-    private var generation: UInt64 = 0
+    private var generations: [String: UInt64] = [:]
+    private var inflight: [String: [UUID: Task<[String: AIAssessmentState], Never>]] = [:]
 
     public init(
         provider: any AIAssessmentProviding,
@@ -66,10 +84,49 @@ public actor AIAnalysisCoordinator {
     }
 
     /// 用户显式发起的分析。`forceRefresh: false` 时缓存命中项不请求；
-    /// `true` 时重查全部，失败保留旧缓存。
+    /// `true` 时重查全部，失败保留旧缓存。`caller` 相同的分析共用取消代号。
     public func analyze(
         _ subjects: [AIAssessmentSubject],
-        forceRefresh: Bool
+        forceRefresh: Bool,
+        caller: String = AIAnalysisCaller.unspecified
+    ) async -> [String: AIAssessmentState] {
+        let generationAtStart = generations[caller] ?? 0
+        let id = UUID()
+        let task = Task { [subjects, forceRefresh, caller, generationAtStart] in
+            await self.execute(
+                subjects,
+                forceRefresh: forceRefresh,
+                caller: caller,
+                generation: generationAtStart
+            )
+        }
+        var tasks = inflight[caller] ?? [:]
+        tasks[id] = task
+        inflight[caller] = tasks
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        inflight[caller]?.removeValue(forKey: id)
+        return result
+    }
+
+    /// 取消当前分析：不再启动新批次，在飞请求完成后不再覆盖状态。
+    /// 只取消 `caller` 相同的分析，其它调用方继续。
+    public func cancelCurrentAnalysis(caller: String = AIAnalysisCaller.unspecified) {
+        generations[caller, default: 0] &+= 1
+        let tasks = inflight[caller] ?? [:]
+        for task in tasks.values {
+            task.cancel()
+        }
+    }
+
+    private func execute(
+        _ subjects: [AIAssessmentSubject],
+        forceRefresh: Bool,
+        caller: String,
+        generation generationAtStart: UInt64
     ) async -> [String: AIAssessmentState] {
         guard (try? keyManager.isConfigured()) ?? false else {
             // 未配置 key：不发起任何请求。缓存命中项保留展示
@@ -85,7 +142,6 @@ public actor AIAnalysisCoordinator {
             return states
         }
 
-        let generationAtStart = generation
         var result: [String: AIAssessmentState] = [:]
         var pending: [AIAssessmentSubject] = []
 
@@ -107,11 +163,17 @@ public actor AIAnalysisCoordinator {
 
         var index = 0
         while index < batches.count {
-            if Task.isCancelled || generation != generationAtStart { break }
+            if isCancelled(caller: caller, generation: generationAtStart) { break }
             let slice = Array(batches[index..<min(index + Self.maxConcurrentBatches, batches.count)])
             let outcomes = await withTaskGroup(of: [String: AIAssessmentState].self) { group in
                 for batch in slice {
-                    group.addTask { await self.performBatch(batch, generation: generationAtStart) }
+                    group.addTask {
+                        await self.performBatch(
+                            batch,
+                            caller: caller,
+                            generation: generationAtStart
+                        )
+                    }
                 }
                 var collected: [String: AIAssessmentState] = [:]
                 for await states in group {
@@ -134,42 +196,60 @@ public actor AIAnalysisCoordinator {
         return result
     }
 
-    /// 取消当前分析：不再启动新批次，在飞请求完成后不再覆盖状态。
-    public func cancelCurrentAnalysis() {
-        generation += 1
-    }
-
     // MARK: - 私有
+
+    private func isCancelled(caller: String, generation: UInt64) -> Bool {
+        Task.isCancelled || (generations[caller] ?? 0) != generation
+    }
 
     private func performBatch(
         _ batch: [AIAssessmentSubject],
+        caller: String,
         generation generationAtStart: UInt64
     ) async -> [String: AIAssessmentState] {
         var attempt = 0
         while true {
-            if Task.isCancelled || generation != generationAtStart {
+            if isCancelled(caller: caller, generation: generationAtStart) {
                 return await cancelledStates(batch)
             }
             do {
                 let result = try await provider.assess(batch)
-                if Task.isCancelled || generation != generationAtStart {
+                if isCancelled(caller: caller, generation: generationAtStart) {
                     return await cancelledStates(batch)
                 }
                 return await states(for: batch, from: result)
             } catch let error as DeepSeekClientError {
                 switch error {
                 case let .rateLimited(retryAfter):
-                    if attempt < Self.maxRetries, await retryBackoff(attempt: attempt, retryAfter: retryAfter) {
+                    switch await retryBackoff(
+                        attempt: attempt,
+                        retryAfter: retryAfter,
+                        caller: caller,
+                        generation: generationAtStart
+                    ) {
+                    case .retry:
                         attempt += 1
                         continue
+                    case .cancelled:
+                        return await cancelledStates(batch)
+                    case .stop:
+                        return await failedStates(batch, message: "请求过于频繁，请稍后重试")
                     }
-                    return await failedStates(batch, message: "请求过于频繁，请稍后重试")
                 case .serviceUnavailable:
-                    if attempt < Self.maxRetries, await retryBackoff(attempt: attempt, retryAfter: nil) {
+                    switch await retryBackoff(
+                        attempt: attempt,
+                        retryAfter: nil,
+                        caller: caller,
+                        generation: generationAtStart
+                    ) {
+                    case .retry:
                         attempt += 1
                         continue
+                    case .cancelled:
+                        return await cancelledStates(batch)
+                    case .stop:
+                        return await failedStates(batch, message: "AI 服务暂时不可用")
                     }
-                    return await failedStates(batch, message: "AI 服务暂时不可用")
                 case .authentication:
                     return await failedStates(batch, message: "API Key 无效，请检查设置")
                 case .httpStatus(let status):
@@ -220,14 +300,31 @@ public actor AIAnalysisCoordinator {
         return states
     }
 
-    /// 退避并检查取消；返回 false 表示已取消，不应继续重试。
-    private func retryBackoff(attempt: Int, retryAfter: TimeInterval?) async -> Bool {
+    private enum RetryStep {
+        case retry
+        case stop
+        case cancelled
+    }
+
+    /// 退避并检查取消。睡眠在调用方任务被取消时立即结束。
+    private func retryBackoff(
+        attempt: Int,
+        retryAfter: TimeInterval?,
+        caller: String,
+        generation generationAtStart: UInt64
+    ) async -> RetryStep {
+        guard attempt < Self.maxRetries else { return .stop }
         do {
             try await retryClock.sleep(forAttempt: attempt, retryAfter: retryAfter)
-            return !Task.isCancelled
+        } catch is CancellationError {
+            return .cancelled
         } catch {
-            return false
+            return .stop
         }
+        if isCancelled(caller: caller, generation: generationAtStart) {
+            return .cancelled
+        }
+        return .retry
     }
 
     private func failedStates(_ batch: [AIAssessmentSubject], message: String) async -> [String: AIAssessmentState] {

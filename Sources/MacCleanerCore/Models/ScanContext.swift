@@ -13,6 +13,8 @@ public struct ScanContext: Sendable {
     public let hashTaskLimiter: AsyncLimiter
     /// 大文件扫描的实时快照处理器；nil 时不产生任何临时 UI 数据。
     public let onLargeFileUpdate: (@Sendable (LargeFileScanUpdate) -> Void)?
+    /// 同一次扫描里、扫描根相同时，项目产物与大文件共用的遍历结果。
+    package let sharedWalks = SharedWalkCache()
 
     /// 文件系统任务默认并发上限：min(max(activeProcessorCount, 2), 8)。
     public static var defaultFileTaskLimit: Int {

@@ -141,12 +141,14 @@ struct AIToolDataCleanTests {
             $0.path == home.path(".codex/worktrees/clean-task")
         })
         let shell = MockShellExecutor()
+        let status = Fixture.statusCommand(home, Fixture.cleanCheckout)
         let remove = "git --git-dir \(home.path("main/.git")) worktree remove \(home.path(Fixture.cleanCheckout))"
+        shell.setResponse(for: status, stdout: "")
         shell.setResponse(for: remove, stdout: "")
 
         let report = try await Fixture.module(home, shell: shell).clean(items: [item], dryRun: false)
 
-        #expect(commandLines(shell) == [remove])
+        #expect(commandLines(shell) == [status, remove])
         #expect(report.failedItems.map(\.error) == [])
         #expect(report.successCount == 1)
         #expect(!FileManager.default.fileExists(atPath: item.path))

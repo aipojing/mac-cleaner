@@ -14,9 +14,13 @@ public enum AIToolDataTags {
     public static let sessionHistory = "session-history"
     /// HuggingFace 模型缓存。
     public static let modelCache = "model-cache"
+    /// manifest 里的整目录用户数据（配置、登录态或模型），不是可丢弃缓存。
+    public static let toolData = "tool-data"
 
     /// 带任一标签的条目不具备批量资格，只能在图形界面逐项勾选。
-    public static let restricted: Set<String> = [userWork, sessionHistory, uncommittedChanges, gitStatusUnknown]
+    public static let restricted: Set<String> = [
+        userWork, sessionHistory, uncommittedChanges, gitStatusUnknown, toolData,
+    ]
 }
 
 /// 按条目列出的 AI 工具数据类别。

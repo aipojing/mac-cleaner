@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public struct SystemLogsModule: CleanerModule {
@@ -77,10 +78,11 @@ public struct SystemLogsModule: CleanerModule {
         let dirs = scanner.subdirectories(at: logsPath)
         for dir in dirs {
             let name = (dir as NSString).lastPathComponent
+            if name.hasPrefix(InterruptedCleanupManifest.stagePrefix) { continue }
             if excludedFromUserLogs.contains(name) { continue }
 
             let size = try await context.directoryMeasurement(at: dir).allocatedBytes
-            guard size > 1024 * 1024 else { continue }
+            guard size > 1024 * 1024, isStale(dir) else { continue }
 
             items.append(CleanableItem(
                 path: dir,
@@ -120,7 +122,7 @@ public struct SystemLogsModule: CleanerModule {
                 let attrs = try? fm.attributesOfItem(atPath: entryPath)
                 size = attrs?[.size] as? Int64 ?? 0
             }
-            guard size > 0 else { continue }
+            guard size > 0, isStale(entryPath) else { continue }
 
             items.append(CleanableItem(
                 path: entryPath,
@@ -159,7 +161,7 @@ public struct SystemLogsModule: CleanerModule {
                 let attrs = try? fm.attributesOfItem(atPath: entryPath)
                 size = attrs?[.size] as? Int64 ?? 0
             }
-            guard size > 0 else { continue }
+            guard size > 0, isStale(entryPath) else { continue }
 
             items.append(CleanableItem(
                 path: entryPath,
@@ -186,7 +188,7 @@ public struct SystemLogsModule: CleanerModule {
         for (path, name) in paths {
             guard scanner.directoryExists(at: path) else { continue }
             let size = try await context.directoryMeasurement(at: path).allocatedBytes
-            guard size > 0 else { continue }
+            guard size > 0, isStale(path) else { continue }
             items.append(CleanableItem(
                 path: path,
                 displayName: name,
@@ -198,5 +200,15 @@ public struct SystemLogsModule: CleanerModule {
         }
 
         return items
+    }
+
+    /// 最后修改时间早于阈值才列为候选。读不到修改时间的位置不列出。
+    private func isStale(_ path: String) -> Bool {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return false }
+        let modified = TimeInterval(info.st_mtimespec.tv_sec)
+            + TimeInterval(info.st_mtimespec.tv_nsec) / 1_000_000_000
+        let age = Date().timeIntervalSince1970 - modified
+        return age > Double(staleThresholdDays) * 24 * 60 * 60
     }
 }

@@ -87,6 +87,14 @@ struct MenuBarPopoverView: View {
                 .controlSize(.small)
 
                 Button {
+                    Task { await viewModel.openScheduledResults() }
+                } label: {
+                    Label("查看", systemImage: "list.bullet")
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.small)
+
+                Button {
                     viewModel.refresh()
                 } label: {
                     Label("刷新", systemImage: "arrow.clockwise")

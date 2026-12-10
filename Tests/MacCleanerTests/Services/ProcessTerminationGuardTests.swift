@@ -96,4 +96,58 @@ struct ProcessTerminationGuardTests {
         #expect(await guardrail.terminate(scanned, force: true) == false)
         #expect(sender.sent.isEmpty, "guard 失败时不得发送 SIGTERM 或 SIGKILL")
     }
+
+    @Test("无权限、进程已退出和受保护进程是不同结果，拒绝时不发信号")
+    func distinguishesSignalFailuresFromProtectedProcesses() async {
+        let scanned = ProcessIdentity.fixture(pid: 99)
+        let denied = ScriptedProcessSignalSender(result: .permissionDenied)
+        let deniedGuard = ProcessTerminationGuard(
+            currentPID: 300,
+            helperBundleIdentifiers: [],
+            resolver: StubProcessResolver(identity: scanned),
+            sender: denied
+        )
+        #expect(await deniedGuard.attempt(scanned) == .permissionDenied)
+        #expect(denied.sent.count == 1)
+        #expect(denied.sent.first?.signal == SIGTERM)
+
+        let gone = ScriptedProcessSignalSender(result: .noSuchProcess)
+        let goneGuard = ProcessTerminationGuard(
+            currentPID: 300,
+            helperBundleIdentifiers: [],
+            resolver: StubProcessResolver(identity: scanned),
+            sender: gone
+        )
+        #expect(await goneGuard.attempt(scanned, force: true) == .noSuchProcess)
+        #expect(gone.sent.first?.signal == SIGKILL)
+
+        let protected = ScriptedProcessSignalSender(result: .sent)
+        let protectedGuard = ProcessTerminationGuard(
+            currentPID: 99,
+            helperBundleIdentifiers: [],
+            resolver: StubProcessResolver(identity: scanned),
+            sender: protected
+        )
+        #expect(await protectedGuard.attempt(scanned) == .protectedProcess)
+        #expect(protected.sent.isEmpty)
+    }
+}
+
+private final class ScriptedProcessSignalSender: ProcessSignalSending, @unchecked Sendable {
+    let result: ProcessSignalResult
+    private(set) var sent: [(signal: Int32, pid: Int32)] = []
+
+    init(result: ProcessSignalResult) {
+        self.result = result
+    }
+
+    func send(_ signal: Int32, to pid: Int32) -> Bool {
+        sent.append((signal, pid))
+        return result == .sent
+    }
+
+    func sendReporting(_ signal: Int32, to pid: Int32) -> ProcessSignalResult {
+        sent.append((signal, pid))
+        return result
+    }
 }

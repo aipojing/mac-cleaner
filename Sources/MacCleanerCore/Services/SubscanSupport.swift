@@ -75,6 +75,7 @@ enum SubscanSupport {
     }
 
     /// 逐个测量存在的目录，大小大于 0 时由 `makeItem` 生成条目。
+    /// 根路径本身是符号链接时不跟随、不产出条目。
     static func measuredItems(
         _ paths: [String],
         context: ScanContext,
@@ -82,11 +83,22 @@ enum SubscanSupport {
     ) async throws -> SubscanOutcome {
         var items: [CleanableItem] = []
         var issues: [ScanIssue] = []
-        for path in paths where directoryExists(path) {
-            let measured = try await measure(path, context: context)
-            if let issue = measured.issue { issues.append(issue) }
-            guard measured.size > 0, let item = makeItem(path, measured.size) else { continue }
-            items.append(item)
+        for path in paths {
+            switch rootKind(path) {
+            case .absent, .other:
+                continue
+            case .symbolicLink(let target):
+                issues.append(ScanIssue(
+                    path: path,
+                    reason: .unsafeLocation,
+                    message: "该位置是指向 \(target) 的符号链接，未统计"
+                ))
+            case .directory:
+                let measured = try await measure(path, context: context)
+                if let issue = measured.issue { issues.append(issue) }
+                guard measured.size > 0, let item = makeItem(path, measured.size) else { continue }
+                items.append(item)
+            }
         }
         return SubscanOutcome(items: items, issues: issues)
     }
@@ -120,6 +132,26 @@ enum SubscanSupport {
 
     private static func isReadableDirectory(_ path: String) -> Bool {
         access(path, R_OK | X_OK) == 0
+    }
+
+    private enum MeasuredRootKind {
+        case absent
+        case directory
+        case other
+        case symbolicLink(String)
+    }
+
+    /// 用 `lstat` 区分真实目录和符号链接，不跟随链接。
+    private static func rootKind(_ path: String) -> MeasuredRootKind {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return .absent }
+        let mode = info.st_mode & S_IFMT
+        if mode == S_IFLNK {
+            let target = (try? FileManager.default.destinationOfSymbolicLink(atPath: path)) ?? "未知"
+            return .symbolicLink(target)
+        }
+        if mode == S_IFDIR { return .directory }
+        return .other
     }
 
     private static func directoryExists(_ path: String) -> Bool {

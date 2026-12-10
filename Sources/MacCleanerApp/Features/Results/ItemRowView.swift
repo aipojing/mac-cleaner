@@ -21,7 +21,16 @@ struct ItemRowView: View {
 
     @State private var showAI = false
 
-    private var isToggleDisabled: Bool { isIncludedByParent || protectedZone != nil || isInformational }
+    private var isToggleDisabled: Bool {
+        isIncludedByParent || protectedZone != nil || isInformational || !isLocallyExecutable
+    }
+
+    /// 不可执行的说明与有没有 AI 结论无关。
+    static func notExecutableExplanation(isLocallyExecutable: Bool, hasAssessment: Bool) -> String? {
+        guard !isLocallyExecutable else { return nil }
+        _ = hasAssessment
+        return "本地安全校验未通过，无法执行"
+    }
 
     private var checkboxSymbol: String {
         if protectedZone != nil { return "lock.circle" }
@@ -104,14 +113,16 @@ struct ItemRowView: View {
                 onToggle()
             }
 
-            // AI 卡片：本地 guard 的不可执行状态优先展示
+            if let message = Self.notExecutableExplanation(
+                isLocallyExecutable: isLocallyExecutable,
+                hasAssessment: assessmentState?.assessment != nil
+            ) {
+                Label(message, systemImage: "lock.shield")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.leading, 40)
+            }
             if let assessment = assessmentState?.assessment {
-                if !isLocallyExecutable {
-                    Label("本地安全校验未通过，无法执行", systemImage: "lock.shield")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .padding(.leading, 40)
-                }
                 AIAssessmentCard(
                     assessment: assessment,
                     fromCache: isCachedState

@@ -50,7 +50,11 @@ private actor ImmediateSnapshotService: AppUninstalling {
         return snapshot.residuals.residuals(for: app.catalogKey)
     }
 
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport {
         UninstallReport(
             appName: app.name,
             appRemoved: false,
@@ -249,8 +253,8 @@ struct AppUninstallerSelectionTests {
         #expect(failures[1].recoveryPath == residualRecovery)
     }
 
-    @Test("快照详情默认不选中，列表总计直接取 O(1) summary")
-    func snapshotDetailsAreUnselectedAndTotalIsAvailable() async {
+    @Test("快照详情默认勾选全选范围，列表总计直接取 O(1) summary")
+    func snapshotDetailsCheckSelectAllScopeAndTotalIsAvailable() async {
         let app = selectionApp()
         let identity = FileIdentity(device: 1, inode: 2, kind: .regularFile)
         let secondIdentity = FileIdentity(device: 1, inode: 3, kind: .regularFile)
@@ -271,7 +275,7 @@ struct AppUninstallerSelectionTests {
         await viewModel.selectAppForTesting(app)
 
         #expect(viewModel.residuals?.totalItemCount == 2)
-        #expect(viewModel.selectedResidualPaths.isEmpty)
+        #expect(viewModel.selectedResidualPaths == ["/tmp/a.plist"])
         #expect(viewModel.displaySize(for: app) == 120)
         #expect(viewModel.hasScannedResidualTotal(for: app))
         #expect(await service.findResidualsCallCount == 0)
@@ -301,6 +305,10 @@ struct AppUninstallerSelectionTests {
         viewModel.loadApps()
         await gate.wait()
         viewModel.selectApp(app)
+        // U-6 会预勾全选范围。这个测试仍从空选择验证专属项与逐项策略。
+        if viewModel.areAllSelectAllScopeResidualsSelected {
+            viewModel.toggleSelectAllScopeResiduals()
+        }
 
         #expect(viewModel.bulkSelectableResidualCount == 1)
         #expect(viewModel.selectedBulkResidualCount == 0)
@@ -532,6 +540,10 @@ struct AppUninstallerSelectionTests {
         viewModel.loadApps()
         await gate.wait()
         viewModel.selectApp(app)
+        // U-6 预勾全选范围。本组测试验证勾选策略，先清掉预勾再开始。
+        if viewModel.areAllSelectAllScopeResidualsSelected {
+            viewModel.toggleSelectAllScopeResiduals()
+        }
         return viewModel
     }
 

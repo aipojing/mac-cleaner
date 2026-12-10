@@ -98,4 +98,43 @@ struct CleanupSelectionPolicyTests {
         )
         #expect(selected == Set([installed.id, developer.id]))
     }
+
+    @Test("虚拟运行时条目可执行，符号链接和无身份的普通文件不可执行")
+    func executableFollowsIdentityAndRuntimeReference() {
+        let buildCache = CleanableItem(
+            path: ContainerRuntimeItem.path(context: "default", action: .buildCache),
+            displayName: "构建缓存",
+            size: 100,
+            category: .docker,
+            subcategory: ContainerRuntimeItem.subcategoryPrefix + ContainerPruneAction.buildCache.rawValue,
+            evidenceTags: ["container", "docker", "build-cache"]
+        )
+        let link = CleanableItem(
+            path: "/tmp/link",
+            displayName: "link",
+            size: 10,
+            category: .developerCaches,
+            fileIdentity: FileIdentity(device: 1, inode: 9, kind: .symbolicLink)
+        )
+        let plain = CleanableItem(
+            path: "/tmp/plain",
+            displayName: "plain",
+            size: 10,
+            category: .developerCaches
+        )
+        let directory = CleanableItem(
+            path: "/tmp/dir",
+            displayName: "dir",
+            size: 10,
+            category: .developerCaches,
+            fileIdentity: FileIdentity(device: 1, inode: 10, kind: .directory)
+        )
+
+        #expect(ContainerRuntimeItem.reference(of: buildCache) != nil)
+        #expect(buildCache.fileIdentity == nil)
+        #expect(CleanupSelectionPolicy.isExecutable(buildCache))
+        #expect(!CleanupSelectionPolicy.isExecutable(link))
+        #expect(!CleanupSelectionPolicy.isExecutable(plain))
+        #expect(CleanupSelectionPolicy.isExecutable(directory))
+    }
 }

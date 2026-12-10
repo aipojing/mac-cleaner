@@ -14,4 +14,15 @@ struct SettingsNavigationTests {
 
         #expect(SettingsNavigation.selectedTab(in: defaults) == .ai)
     }
+
+    @Test("AI 标签使用按页面设计的窗口，其余标签保持 420×420")
+    func windowSizeFollowsTab() {
+        #expect(SettingsWindowSize.size(for: .ai) == SettingsWindowSize(width: 900, height: 680))
+        let compact = SettingsWindowSize(width: 420, height: 420)
+        #expect(SettingsWindowSize.size(for: .appearance) == compact)
+        #expect(SettingsWindowSize.size(for: .language) == compact)
+        #expect(SettingsWindowSize.size(for: .projectRoots) == compact)
+        #expect(SettingsWindowSize.size(for: .exclusions) == compact)
+        #expect(SettingsWindowSize.size(for: .scheduledScan) == compact)
+    }
 }

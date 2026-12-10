@@ -77,6 +77,7 @@ public actor AppUninstallerService {
     private let configuredApplicationRoots: [String]
     private let identityProvider: any FileIdentityProviding
     private let executor: any SecureDeletionExecuting
+    private let runningApplications: any RunningApplicationQuerying
     private let finishWaiterHook: (@Sendable (UUID) async -> Void)?
     private let refreshStepHook: (@Sendable (RefreshStep, UUID) async -> Void)?
     private let lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)?
@@ -92,7 +93,8 @@ public actor AppUninstallerService {
         scanner: DiskScanner = DiskScanner(),
         identityProvider: any FileIdentityProviding = POSIXFileIdentityProvider(),
         homeDirectory: String = DiskScanner.homeDirectory,
-        executor: any SecureDeletionExecuting = SecureDeletionExecutor()
+        executor: any SecureDeletionExecuting = SecureDeletionExecutor(),
+        runningApplications: any RunningApplicationQuerying = IdleRunningApplicationQuery()
     ) {
         _ = scanner // 旧参数仅保留源码兼容；扫描已迁移到会话级 stores。
         let applicationRoots = ApplicationCatalogStore.defaultRoots(homeDirectory: homeDirectory)
@@ -114,6 +116,7 @@ public actor AppUninstallerService {
         self.configuredApplicationRoots = applicationRoots.map(identityProvider.resolvedPath)
         self.identityProvider = identityProvider
         self.executor = executor
+        self.runningApplications = runningApplications
         self.finishWaiterHook = nil
         self.refreshStepHook = nil
         self.lifecycleObserver = nil
@@ -130,7 +133,8 @@ public actor AppUninstallerService {
         finishWaiterHook: (@Sendable (UUID) async -> Void)? = nil,
         refreshStepHook: (@Sendable (RefreshStep, UUID) async -> Void)? = nil,
         lifecycleObserver: (@Sendable (LifecycleEvent) -> Void)? = nil,
-        executor: any SecureDeletionExecuting = SecureDeletionExecutor()
+        executor: any SecureDeletionExecuting = SecureDeletionExecutor(),
+        runningApplications: any RunningApplicationQuerying = IdleRunningApplicationQuery()
     ) {
         self.catalogStore = catalogStore
         self.residualSnapshotStore = residualSnapshotStore
@@ -140,6 +144,7 @@ public actor AppUninstallerService {
         )
         self.identityProvider = identityProvider
         self.executor = executor
+        self.runningApplications = runningApplications
         self.finishWaiterHook = finishWaiterHook
         self.refreshStepHook = refreshStepHook
         self.lifecycleObserver = lifecycleObserver
@@ -464,110 +469,174 @@ public actor AppUninstallerService {
 
     public func uninstall(
         app: InstalledApp,
-        residualItems: [ResidualItem]
+        residualItems: [ResidualItem],
+        mode: UninstallMode = .application
     ) async -> UninstallReport {
-        var bytesMovedToTrash: Int64 = 0
-        var appRemoved = false
-        var removed = 0
-        var appFailure: FailedItem?
-        var residualFailures: [FailedItem] = []
-
-        let appGuard = makeGuard(for: appBundlePolicy)
-        if app.fileIdentity == nil {
-            appFailure = identityUnavailableFailure(path: app.path, expectedSize: app.bundleSize)
-        } else {
-            do {
-                let validated = try appGuard.validatedTarget(
+        if runningApplications.isRunning(bundlePath: app.path) {
+            return UninstallReport(
+                appName: app.name,
+                appRemoved: false,
+                residualsRemoved: 0,
+                appFailure: FailedItem(
                     path: app.path,
-                    expectedIdentity: app.fileIdentity
-                )
-                if isAllowedApplicationBundle(
-                    validatedPath: validated.canonicalPath,
-                    catalogKey: app.catalogKey
-                ) {
-                    switch executor.execute(
-                        target: validated,
-                        expectedSize: app.bundleSize,
-                        expectedFingerprint: nil,
-                        mode: .trash
-                    ) {
-                    case .cleaned(let cleanedItem):
-                        appRemoved = true
-                        bytesMovedToTrash += verifiedTrashBytes(cleanedItem)
-                    case .failed(let failedItem):
-                        appFailure = failedItem
-                    }
-                } else {
-                    appFailure = unsafeTargetFailure(
-                        path: app.path,
-                        expectedSize: app.bundleSize,
-                        message: "应用包路径结构或 catalog key 不匹配"
-                    )
-                }
-            } catch {
-                appFailure = failedItem(
-                    path: app.path,
-                    expectedSize: app.bundleSize,
-                    error: error
-                )
-            }
+                    error: "应用正在运行，请先退出",
+                    reason: .fileInUse,
+                    expectedSize: app.bundleSize
+                ),
+                residualFailures: skippedResiduals(residualItems),
+                bytesMovedToTrash: 0
+            )
         }
-
-        let residualGuard = makeGuard(for: residualPolicy)
-        for item in residualItems {
-            guard item.canSelectIndividually else {
-                residualFailures.append(identityUnavailableFailure(
-                    path: item.path,
-                    expectedSize: item.size
-                ))
-                continue
-            }
-            guard item.associatedApplicationKeys.contains(app.catalogKey) else {
-                residualFailures.append(unsafeTargetFailure(
-                    path: item.path,
-                    expectedSize: item.size,
-                    message: "残留项与目标应用无明确关联"
-                ))
-                continue
-            }
-            do {
-                let validated = try residualGuard.validatedTarget(
-                    path: item.path,
-                    expectedIdentity: item.fileIdentity
-                )
-                switch executor.execute(
-                    target: validated,
-                    expectedSize: item.size,
-                    expectedFingerprint: nil,
-                    mode: .trash
-                ) {
-                case .cleaned(let cleanedItem):
-                    removed += 1
-                    bytesMovedToTrash += verifiedTrashBytes(cleanedItem)
-                case .failed(let failedItem):
-                    residualFailures.append(failedItem)
-                }
-            } catch {
-                residualFailures.append(failedItem(
-                    path: item.path,
-                    expectedSize: item.size,
-                    error: error
-                ))
-            }
-        }
-
-        let report = UninstallReport(
-            appName: app.name,
-            appRemoved: appRemoved,
-            residualsRemoved: removed,
-            appFailure: appFailure,
-            residualFailures: residualFailures,
-            bytesMovedToTrash: bytesMovedToTrash
-        )
+        let report = makeUninstallReport(app: app, residualItems: residualItems, mode: mode)
         if report.appRemoved || report.residualsRemoved > 0 {
             await refreshApplications()
         }
         return report
+    }
+
+    private func makeUninstallReport(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) -> UninstallReport {
+        switch mode {
+        case .residualsOnly:
+            let outcome = deleteResiduals(of: app, items: residualItems)
+            return UninstallReport(
+                appName: app.name,
+                appRemoved: false,
+                residualsRemoved: outcome.removed,
+                appFailure: nil,
+                residualFailures: outcome.failures,
+                bytesMovedToTrash: outcome.bytes
+            )
+        case .application:
+            let appOutcome = removeApplication(app)
+            guard appOutcome.removed else {
+                return UninstallReport(
+                    appName: app.name,
+                    appRemoved: false,
+                    residualsRemoved: 0,
+                    appFailure: appOutcome.failure,
+                    residualFailures: skippedResiduals(residualItems),
+                    bytesMovedToTrash: 0
+                )
+            }
+            let outcome = deleteResiduals(of: app, items: residualItems)
+            return UninstallReport(
+                appName: app.name,
+                appRemoved: true,
+                residualsRemoved: outcome.removed,
+                appFailure: nil,
+                residualFailures: outcome.failures,
+                bytesMovedToTrash: appOutcome.bytes + outcome.bytes
+            )
+        }
+    }
+
+    private func removeApplication(
+        _ app: InstalledApp
+    ) -> (removed: Bool, bytes: Int64, failure: FailedItem?) {
+        guard app.fileIdentity != nil else {
+            return (false, 0, identityUnavailableFailure(path: app.path, expectedSize: app.bundleSize))
+        }
+        let appGuard = makeGuard(for: appBundlePolicy)
+        do {
+            let validated = try appGuard.validatedTarget(
+                path: app.path,
+                expectedIdentity: app.fileIdentity
+            )
+            guard isAllowedApplicationBundle(
+                validatedPath: validated.canonicalPath,
+                catalogKey: app.catalogKey
+            ) else {
+                return (false, 0, unsafeTargetFailure(
+                    path: app.path,
+                    expectedSize: app.bundleSize,
+                    message: "应用包路径结构或 catalog key 不匹配"
+                ))
+            }
+            switch executor.execute(
+                target: validated,
+                expectedSize: app.bundleSize,
+                expectedFingerprint: nil,
+                mode: .trash
+            ) {
+            case .cleaned(let cleanedItem):
+                return (true, verifiedTrashBytes(cleanedItem), nil)
+            case .failed(let failedItem):
+                return (false, 0, failedItem)
+            }
+        } catch {
+            return (false, 0, failedItem(
+                path: app.path,
+                expectedSize: app.bundleSize,
+                error: error
+            ))
+        }
+    }
+
+    private func deleteResiduals(
+        of app: InstalledApp,
+        items: [ResidualItem]
+    ) -> (removed: Int, failures: [FailedItem], bytes: Int64) {
+        let residualGuard = makeGuard(for: residualPolicy)
+        var removed = 0
+        var failures: [FailedItem] = []
+        var bytes: Int64 = 0
+        for item in items {
+            let result = deleteResidual(item, of: app, using: residualGuard)
+            switch result {
+            case .cleaned(let cleanedItem):
+                removed += 1
+                bytes += verifiedTrashBytes(cleanedItem)
+            case .failed(let failedItem):
+                failures.append(failedItem)
+            }
+        }
+        return (removed, failures, bytes)
+    }
+
+    private func deleteResidual(
+        _ item: ResidualItem,
+        of app: InstalledApp,
+        using residualGuard: DeletionGuard
+    ) -> SecureDeletionResult {
+        guard item.canSelectIndividually else {
+            return .failed(identityUnavailableFailure(path: item.path, expectedSize: item.size))
+        }
+        guard item.associatedApplicationKeys.contains(app.catalogKey) else {
+            return .failed(unsafeTargetFailure(
+                path: item.path,
+                expectedSize: item.size,
+                message: "残留项与目标应用无明确关联"
+            ))
+        }
+        do {
+            let validated = try residualGuard.validatedTarget(
+                path: item.path,
+                expectedIdentity: item.fileIdentity
+            )
+            return executor.execute(
+                target: validated,
+                expectedSize: item.size,
+                expectedFingerprint: nil,
+                mode: .trash
+            )
+        } catch {
+            return .failed(failedItem(path: item.path, expectedSize: item.size, error: error))
+        }
+    }
+
+    private func skippedResiduals(_ items: [ResidualItem]) -> [FailedItem] {
+        items.map { item in
+            FailedItem(
+                path: item.path,
+                error: "应用本体未移除，已跳过",
+                reason: .appNotRemoved,
+                expectedSize: item.size
+            )
+        }
     }
 
     private func verifiedTrashBytes(_ item: CleanedItem) -> Int64 {
@@ -691,59 +760,24 @@ public protocol AppUninstalling: Sendable {
     ) async -> ApplicationScanSnapshot
     func refreshApplications() async
     func findResiduals(for app: InstalledApp) async -> AppResidualFiles
-    func uninstall(app: InstalledApp, residualItems: [ResidualItem]) async -> UninstallReport
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem],
+        mode: UninstallMode
+    ) async -> UninstallReport
 }
 
 public extension AppUninstalling {
+    func uninstall(
+        app: InstalledApp,
+        residualItems: [ResidualItem]
+    ) async -> UninstallReport {
+        await uninstall(app: app, residualItems: residualItems, mode: .application)
+    }
+
     func scanApplications() async -> [InstalledApp] {
         await scanApplications(onEvent: nil).catalog.applications
     }
 }
 
 extension AppUninstallerService: AppUninstalling {}
-
-private final class ApplicationScanBuildWaiter<Value: Sendable>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Result<Value, Error>, Never>?
-    private var result: Result<Value, Error>?
-
-    func value(of task: Task<Value, Error>) async throws -> Value {
-        Task.detached { [self] in
-            complete(await task.result)
-        }
-        let result = await withCheckedContinuation { continuation in
-            install(continuation)
-        }
-        return try result.get()
-    }
-
-    func cancel() {
-        complete(.failure(CancellationError()))
-    }
-
-    private func install(
-        _ continuation: CheckedContinuation<Result<Value, Error>, Never>
-    ) {
-        lock.lock()
-        if let result {
-            lock.unlock()
-            continuation.resume(returning: result)
-        } else {
-            self.continuation = continuation
-            lock.unlock()
-        }
-    }
-
-    private func complete(_ result: Result<Value, Error>) {
-        lock.lock()
-        guard self.result == nil else {
-            lock.unlock()
-            return
-        }
-        self.result = result
-        let continuation = self.continuation
-        self.continuation = nil
-        lock.unlock()
-        continuation?.resume(returning: result)
-    }
-}

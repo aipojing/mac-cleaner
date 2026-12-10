@@ -8,9 +8,35 @@ public enum ProcessTerminationVerdict: String, Sendable, Equatable {
     case identityUnavailable
 }
 
+/// `kill` 的结果。拒绝与系统错误分开，避免把无权限或已退出当成受保护进程。
+public enum ProcessSignalResult: String, Sendable, Equatable {
+    case sent
+    case permissionDenied
+    case noSuchProcess
+    case rejected
+}
+
+/// 一次终止尝试的结果。验证失败时不会发送信号。
+public enum ProcessTerminationAttempt: String, Sendable, Equatable {
+    case sent
+    case protectedProcess
+    case identityChanged
+    case identityUnavailable
+    case permissionDenied
+    case noSuchProcess
+    case failed
+}
+
 /// 进程信号发送协议：实际 kill 的唯一出口，测试可替换
 public protocol ProcessSignalSending: Sendable {
     func send(_ signal: Int32, to pid: Int32) -> Bool
+    func sendReporting(_ signal: Int32, to pid: Int32) -> ProcessSignalResult
+}
+
+extension ProcessSignalSending {
+    public func sendReporting(_ signal: Int32, to pid: Int32) -> ProcessSignalResult {
+        send(signal, to: pid) ? .sent : .rejected
+    }
 }
 
 /// 基于 Darwin kill 的信号发送实现
@@ -18,8 +44,17 @@ public struct DarwinProcessSignalSender: ProcessSignalSending {
     public init() {}
 
     public func send(_ signal: Int32, to pid: Int32) -> Bool {
-        guard pid > 1 else { return false }
-        return kill(pid, signal) == 0
+        sendReporting(signal, to: pid) == .sent
+    }
+
+    public func sendReporting(_ signal: Int32, to pid: Int32) -> ProcessSignalResult {
+        guard pid > 1 else { return .rejected }
+        if kill(pid, signal) == 0 { return .sent }
+        switch errno {
+        case EPERM: return .permissionDenied
+        case ESRCH: return .noSuchProcess
+        default: return .rejected
+        }
     }
 }
 
@@ -67,9 +102,32 @@ public struct ProcessTerminationGuard: Sendable {
         return .allowed
     }
 
-    /// 验证通过后发送信号；验证失败时不发送任何信号
+    /// 验证通过后发送信号；验证失败时不发送任何信号。
+    public func attempt(_ scanned: ProcessIdentity, force: Bool = false) async -> ProcessTerminationAttempt {
+        switch await validate(scanned) {
+        case .allowed:
+            break
+        case .protectedProcess:
+            return .protectedProcess
+        case .identityChanged:
+            return .identityChanged
+        case .identityUnavailable:
+            return .identityUnavailable
+        }
+        switch sender.sendReporting(force ? SIGKILL : SIGTERM, to: scanned.pid) {
+        case .sent:
+            return .sent
+        case .permissionDenied:
+            return .permissionDenied
+        case .noSuchProcess:
+            return .noSuchProcess
+        case .rejected:
+            return .failed
+        }
+    }
+
+    /// 验证通过且信号已送出时为 true。验证失败时不发送任何信号。
     public func terminate(_ scanned: ProcessIdentity, force: Bool = false) async -> Bool {
-        guard await validate(scanned) == .allowed else { return false }
-        return sender.send(force ? SIGKILL : SIGTERM, to: scanned.pid)
+        await attempt(scanned, force: force) == .sent
     }
 }

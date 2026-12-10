@@ -75,13 +75,30 @@ enum CodexWorktreeStatus: Sendable, Equatable {
     case unknown
 }
 
-/// 扫描时用 `git status --porcelain` 判断工作树是否有未提交改动。
-/// 只读：带 `--no-optional-locks`，不刷新索引文件。
+/// 扫描时用 `git status --porcelain --ignored` 判断工作树是否有未提交改动，
+/// 以及是否有被忽略的文件。只读：带 `--no-optional-locks`，不刷新索引文件。
 struct CodexWorktreeStatusChecker: Sendable {
     let shell: any ShellExecutor
 
     static func statusArguments(checkout: String) -> [String] {
-        ["--no-optional-locks", "-C", checkout, "status", "--porcelain"]
+        ["--no-optional-locks", "-C", checkout, "status", "--porcelain", "--ignored"]
+    }
+
+    /// `git status --porcelain --ignored` 里被忽略的路径以 `!!` 开头。
+    static func containsIgnoredFile(_ stdout: String) -> Bool {
+        stdout.split(whereSeparator: \.isNewline).contains { isIgnoredStatusLine($0) }
+    }
+
+    /// 被忽略的文件单独出现时不算未提交改动；其余非空行仍算。
+    static func hasUncommittedChange(_ stdout: String) -> Bool {
+        stdout.split(whereSeparator: \.isNewline).contains { line in
+            !isIgnoredStatusLine(line)
+                && !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
+    private static func isIgnoredStatusLine(_ line: Substring) -> Bool {
+        line.hasPrefix("!! ") || line == "!!"
     }
 
     func status(of checkouts: [CodexWorktreeCheckout]) async throws -> (CodexWorktreeStatus, [ScanIssue]) {
@@ -97,7 +114,7 @@ struct CodexWorktreeStatusChecker: Sendable {
                         reason: .readFailed,
                         message: "git status 失败：\(ContainerRuntimeScanner.summary(of: output))"
                     ))
-                } else if !output.stdout.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                } else if Self.hasUncommittedChange(output.stdout) {
                     dirty = true
                 }
             } catch is CancellationError {

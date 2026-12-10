@@ -27,6 +27,11 @@ public struct DockerContextInfo: Sendable, Equatable {
         self.endpoint = endpoint
     }
 
+    /// 只有本机 unix socket 可以清理。空端点、`ssh://` 与 `tcp://` 都不是。
+    public var isLocalUnixEndpoint: Bool {
+        endpoint.lowercased().hasPrefix("unix://")
+    }
+
     public var runtime: ContainerRuntimeKind {
         if colimaProfile != nil { return .colima }
         if endpoint.contains("/.orbstack/") { return .orbStack }

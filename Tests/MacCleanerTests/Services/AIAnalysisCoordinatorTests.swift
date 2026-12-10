@@ -240,6 +240,67 @@ struct AIAnalysisCoordinatorTests {
         #expect(states[subject.subjectID]?.assessment == cached)
     }
 
+    @Test("取消调用方 A 不影响调用方 B")
+    func cancelOneCallerLeavesTheOtherRunning() async throws {
+        let callerA = AIAssessmentSubject.cleanupFixture(id: "cleanup:a", fingerprint: String(repeating: "a", count: 64))
+        let callerB = AIAssessmentSubject.cleanupFixture(id: "cleanup:b", fingerprint: String(repeating: "b", count: 64))
+        let provider = RecordingAssessmentProvider(gated: true)
+        let coordinator = AIAnalysisCoordinator(
+            provider: provider,
+            cache: AIAssessmentCache(fileURL: temporaryURL()),
+            retryClock: ImmediateRetryClock(),
+            keyManager: InMemoryAPIKeyStore(key: "sk-test")
+        )
+
+        async let statesA = coordinator.analyze([callerA], forceRefresh: false, caller: "a")
+        async let statesB = coordinator.analyze([callerB], forceRefresh: false, caller: "b")
+        await provider.waitForCalls(2)
+        await coordinator.cancelCurrentAnalysis(caller: "a")
+        await provider.openGate()
+
+        let finishedA = await statesA
+        let finishedB = await statesB
+        #expect(Self.cancelledMessage(finishedA[callerA.subjectID]) == "分析已取消")
+        #expect(finishedB[callerB.subjectID]?.assessment != nil)
+    }
+
+    @Test("Retry-After 钳制在 0 到 30 秒，负值不崩溃")
+    func retryAfterIsClamped() async throws {
+        #expect(BackoffRetryClock.clampedDelay(forAttempt: 0, retryAfter: -5) == 0)
+        #expect(BackoffRetryClock.clampedDelay(forAttempt: 0, retryAfter: 3600) == 30)
+        let clock = BackoffRetryClock()
+        let start = ContinuousClock.now
+        try await clock.sleep(forAttempt: 0, retryAfter: -5)
+        #expect(ContinuousClock.now - start < .seconds(1))
+    }
+
+    @Test("取消后退避睡眠立即结束")
+    func cancelEndsBackoffImmediately() async throws {
+        let subject = AIAssessmentSubject.cleanupFixture()
+        let provider = RecordingAssessmentProvider(errors: [
+            DeepSeekClientError.rateLimited(retryAfter: 3600),
+        ])
+        let coordinator = AIAnalysisCoordinator(
+            provider: provider,
+            cache: AIAssessmentCache(fileURL: temporaryURL()),
+            retryClock: BackoffRetryClock(),
+            keyManager: InMemoryAPIKeyStore(key: "sk-test")
+        )
+
+        async let states = coordinator.analyze([subject], forceRefresh: false, caller: "retry")
+        await provider.waitForCalls(1)
+        let start = ContinuousClock.now
+        await coordinator.cancelCurrentAnalysis(caller: "retry")
+        let finished = await states
+        #expect(ContinuousClock.now - start < .seconds(5))
+        #expect(Self.cancelledMessage(finished[subject.subjectID]) == "分析已取消")
+    }
+
+    private static func cancelledMessage(_ state: AIAssessmentState?) -> String? {
+        guard case let .failed(message, _) = state else { return nil }
+        return message
+    }
+
     private func temporaryURL() -> URL {
         URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("mc-ai-coordinator-\(UUID().uuidString).json")

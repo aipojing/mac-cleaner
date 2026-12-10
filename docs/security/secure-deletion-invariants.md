@@ -41,23 +41,24 @@ Docker disk-image。两者的真实契约见第 5 节。
 - executor 在同一父目录用随机名排他创建 mode `0700` 的
   `.mac-cleaner-stage-<UUID>`。它记录 parent-relative identity，使用 `O_NOFOLLOW` 打开，
   并比较目录 fd identity 与父目录下 identity；任一步无法证明绑定都失败关闭。
-- 目标通过 `renameatx_np(..., RENAME_EXCL)` 排他移入已绑定 stage，随后再次比较 staged
-  identity 与可选 fingerprint。排他 rename 不覆盖并发占位对象。
+- 目标通过 `renameatx_np(..., RENAME_EXCL)` 排他移入已绑定 stage 之前，先在该 stage 内写入清单文件，
+  记录原始路径、时间和进程号。stage 清理时先 unlink 清单再移除目录。发布恢复包时保留清单。
+  随后再次比较 staged identity 与可选 fingerprint。排他 rename 不覆盖并发占位对象。
 - 初始或 staged 检查失败不会继续清理另一个对象。目标一旦进入 stage，原始路径不再作为
   删除来源；它只可能在回滚时作为排他、不覆盖的恢复目标。
 
 ## 3. 永久删除的对象隔离
 
-- permanent 模式在 stage 内另建并绑定随机 mode `0700` quarantine。root 和每个 child
-  在删除前都先从当前 bound parent fd 以 `RENAME_EXCL` 移到 quarantine fd 下的随机名，
-  再核对隔离后 identity。
-- 这一层隔离使只预先持有旧 target-directory fd 的并发方无法交换真正传给最终
-  `unlinkat` 的 quarantine 名；它仍可向旧目录加入新条目，届时目录非空等错误会失败关闭。
-- 递归枚举、打开和删除全部相对已持有的目录 fd。目录用 `O_DIRECTORY | O_NOFOLLOW`
-  打开，并同时比较 opened fd 与 parent-relative identity；最终文件/目录删除只通过
-  quarantine fd 下的 `unlinkat` / `AT_REMOVEDIR`。
+- permanent 模式在 stage 内另建并绑定随机 mode `0700` quarantine。**根对象**在删除前
+  先从当前 bound parent fd 以 `RENAME_EXCL` 移到 quarantine fd 下的随机名，再核对隔离后
+  identity。根对象的隔离、身份校验和回滚与改动前相同。
+- 根对象完成隔离和身份校验之后，子树不再逐个改名隔离。子项只通过已打开的目录 fd
+  做 `fstatat(AT_SYMLINK_NOFOLLOW)` 和 `unlinkat`。子目录用 `O_DIRECTORY | O_NOFOLLOW`
+  打开后递归，最后 `unlinkat(AT_REMOVEDIR)`。已经 unlink 的子项不会因为后续失败而恢复。
+- 子项在这次 stat 和 unlink 之间身份发生变化时，停止删除并回滚根对象，不 unlink
+  替换上来的对象。根对象的 quarantine 交换检测保持不变。
 - root/final symlink 在 guard 和 executor 均被拒绝。child symlink 按 symlink entry 本身
-  识别、隔离和 unlink，永远不跟随其目标；目录遍历也不跟随 symlink。
+  unlink，永远不跟随其目标；目录遍历也不跟随 symlink。
 
 ## 4. Trash、回滚与人工恢复
 

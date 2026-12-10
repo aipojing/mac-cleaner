@@ -1,5 +1,6 @@
 import Testing
 import Foundation
+import Darwin
 @testable import MacCleanerCore
 
 @Suite("DockerModule Tests")
@@ -134,5 +135,52 @@ struct DockerModuleTests {
 
         #expect(paths.contains(home.path(".docker/buildx")))
         #expect(!paths.contains(home.path(".docker/contexts")))
+    }
+
+    @Test("Docker.raw 显示已分配大小")
+    func dockerRawUsesAllocatedSize() async throws {
+        let home = try TemporaryHome.fixture()
+        defer { home.remove() }
+        let path = home.path("Library/Containers/com.docker.docker/Data/vms/0/data/Docker.raw")
+        let logicalSize = 8 * 1024 * 1024
+        let allocated = try Self.writeSparseFile(at: path, logicalSize: logicalSize)
+        #expect(allocated > 0)
+        #expect(allocated < Int64(logicalSize))
+
+        let result = try await DockerModule(homeDirectory: home.url).scan(context: ScanContext())
+        let item = try #require(result.items.first { $0.path == path })
+        #expect(item.size == allocated)
+    }
+
+    private static func writeSparseFile(at path: String, logicalSize: Int) throws -> Int64 {
+        let directory = (path as NSString).deletingLastPathComponent
+        try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        let fd = open(path, O_RDWR | O_CREAT | O_TRUNC, S_IRUSR | S_IWUSR)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        defer { close(fd) }
+        guard ftruncate(fd, off_t(logicalSize)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var byte: UInt8 = 1
+        guard lseek(fd, off_t(logicalSize - 1), SEEK_SET) == off_t(logicalSize - 1),
+              write(fd, &byte, 1) == 1 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var hole = PunchHole(fp_offset: 0, fp_length: off_t(logicalSize - 4096))
+        guard fcntl(fd, F_PUNCHHOLE, &hole) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        var info = stat()
+        guard fstat(fd, &info) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return max(0, Int64(info.st_blocks)) * 512
+    }
+
+    private struct PunchHole {
+        var fp_flags: UInt32 = 0
+        var reserved: UInt32 = 0
+        var fp_offset: off_t = 0
+        var fp_length: off_t = 0
     }
 }

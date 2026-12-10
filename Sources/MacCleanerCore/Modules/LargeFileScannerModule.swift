@@ -49,6 +49,36 @@ public struct LargeFileScannerModule: CleanerModule {
         traversalExecutor === FileTraversalExecutor.shared
     }
 
+    package var scanRootPath: String { scanRoot }
+    package var resultLimit: Int { limit }
+
+    package static func skipsTraversedDirectory(name: String, level: Int, path: String) -> Bool {
+        let skipDirs = ScanTraversalExclusions.common.union(["Library", ".Trash"])
+        return ScanTraversalExclusions.skipsDirectory(name: name, level: level, names: skipDirs)
+            || ScanTraversalExclusions.isProjectArtifact(path: path, name: name)
+    }
+
+    package static func metadataIfLargeEnough(
+        _ fileStat: stat,
+        path: String,
+        minimumAllocatedSize: Int64
+    ) -> FileMetadata? {
+        guard max(0, Int64(fileStat.st_blocks)) * 512 >= minimumAllocatedSize else { return nil }
+        let metadata = FileMetadata.fromStat(
+            path: path,
+            device: UInt64(fileStat.st_dev),
+            inode: UInt64(fileStat.st_ino),
+            mode: fileStat.st_mode,
+            logicalSize: Int64(fileStat.st_size),
+            blocks: Int64(fileStat.st_blocks),
+            linkCount: UInt64(fileStat.st_nlink),
+            modificationTimeNanoseconds: Int64(fileStat.st_mtimespec.tv_sec) * 1_000_000_000
+                + Int64(fileStat.st_mtimespec.tv_nsec)
+        )
+        guard metadata.allocatedSize >= minimumAllocatedSize else { return nil }
+        return metadata
+    }
+
     public func isAvailable() -> Bool { true }
 
     public func scan(context: ScanContext) async throws -> ScanResult {
@@ -56,7 +86,12 @@ public struct LargeFileScannerModule: CleanerModule {
 
         // 顺序型模块：整个枚举过程占用一个文件任务许可。
         return try await context.fileTaskLimiter.withPermit {
-            let files = try await collectLargeFiles(onUpdate: context.onLargeFileUpdate)
+            let files: [FileMetadata]
+            if let shared = context.sharedWalks.walk(for: scanRoot) {
+                files = shared.largeFiles
+            } else {
+                files = try await collectLargeFiles(onUpdate: context.onLargeFileUpdate)
+            }
             let items = files.map { makeItem(from: $0) }
 
             return ScanResult(
@@ -68,7 +103,7 @@ public struct LargeFileScannerModule: CleanerModule {
     }
 
     /// 实时快照与最终结果共用的条目构造，防止分类/身份字段漂移。
-    private func makeItem(from file: FileMetadata) -> CleanableItem {
+    package func makeItem(from file: FileMetadata) -> CleanableItem {
         let name = (file.path as NSString).lastPathComponent
         let dir = ((file.path as NSString).deletingLastPathComponent as NSString).lastPathComponent
         let ext = (name as NSString).pathExtension.lowercased()
@@ -84,7 +119,9 @@ public struct LargeFileScannerModule: CleanerModule {
             evidenceTags: ["large-file", kind],
             fileIdentity: file.identity,
             allocatedSize: file.allocatedSize,
-            linkCount: file.linkCount
+            linkCount: file.linkCount,
+            recordedModificationNanoseconds: file.modificationTimeNanoseconds,
+            recordedContentSize: file.logicalSize
         )
     }
 
@@ -105,13 +142,12 @@ public struct LargeFileScannerModule: CleanerModule {
 
             // 与重复文件模块共用排除集合：.git/objects/pack 下的 pack 文件
             // repack 后常超 100MB，删除即损坏仓库；node_modules/Pods 同理。
-            let skipDirs: Set<String> = ScanTraversalExclusions.common.union(["Library", ".Trash"])
-
             var paths: [UnsafeMutablePointer<CChar>?] = [cPath, nil]
             guard let fts = fts_open(&paths, FTS_PHYSICAL | FTS_NOCHDIR | FTS_XDEV, nil) else {
                 return []
             }
             defer { fts_close(fts) }
+            traversalExecutor.noteRootOpened(scanRoot)
 
             let progress = ScanProgress.shared
             var heap = TopNHeap<FileMetadata>(
@@ -148,11 +184,11 @@ public struct LargeFileScannerModule: CleanerModule {
                 // 只有名称命中构建产物规则时才拼完整路径做证据检查。
                 if entry.pointee.fts_info == FTS_D {
                     let name = FTSEntryName.string(entry)
-                    if skipDirs.contains(name)
-                        || (ProjectArtifactRules.directoryNames.contains(name)
-                            && ScanTraversalExclusions.isProjectArtifact(
-                                path: String(cString: entry.pointee.fts_path), name: name
-                            )) {
+                    if Self.skipsTraversedDirectory(
+                        name: name,
+                        level: Int(entry.pointee.fts_level),
+                        path: String(cString: entry.pointee.fts_path)
+                    ) {
                         fts_set(fts, entry, FTS_SKIP)
                     }
                     continue
@@ -160,20 +196,12 @@ public struct LargeFileScannerModule: CleanerModule {
 
                 guard entry.pointee.fts_info == FTS_F else { continue }
                 let st = entry.pointee.fts_statp.pointee
-                guard max(0, Int64(st.st_blocks)) * 512 >= minimumAllocatedSize else { continue }
                 let filePath = String(cString: entry.pointee.fts_path)
-                let metadata = FileMetadata.fromStat(
+                guard let metadata = Self.metadataIfLargeEnough(
+                    st,
                     path: filePath,
-                    device: UInt64(st.st_dev),
-                    inode: UInt64(st.st_ino),
-                    mode: st.st_mode,
-                    logicalSize: Int64(st.st_size),
-                    blocks: Int64(st.st_blocks),
-                    linkCount: UInt64(st.st_nlink),
-                    modificationTimeNanoseconds: Int64(st.st_mtimespec.tv_sec) * 1_000_000_000
-                        + Int64(st.st_mtimespec.tv_nsec)
-                )
-                guard metadata.allocatedSize >= minimumAllocatedSize else { continue }
+                    minimumAllocatedSize: minimumAllocatedSize
+                ) else { continue }
                 matchedFileCount += 1
                 // 硬链接去重：同一 (device, inode) 的物理占用只计一次
                 if countedIdentities.insert("\(st.st_dev):\(st.st_ino)").inserted {

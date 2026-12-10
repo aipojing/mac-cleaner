@@ -18,10 +18,6 @@ struct WorkspaceApplicationIconProvider: ApplicationIconProviding {
     }
 }
 
-private struct LoadedApplicationIcon: @unchecked Sendable {
-    let image: NSImage
-}
-
 enum AppUninstallerScanStateEvent: Sendable, Equatable {
     case discovered(ApplicationCatalogKey)
     case associationProgress(completed: Int, total: Int)
@@ -73,9 +69,15 @@ final class AppUninstallerViewModel {
     var selectedApp: InstalledApp?
     var residuals: AppResidualFiles?
     var selectedResidualPaths: Set<String> = []
+    /// 用户手动取消的残留路径。重新计算默认勾选时保持未选。
+    var manuallyClearedResidualPaths: Set<String> = []
+    /// 拖入无法识别的应用包时的提示。
+    var unrecognizedDropMessage: String?
     var searchText = ""
     var sortMode: AppListSortMode = .name
     var report: UninstallReport?
+    var selectedAppIsRunning = false
+    var uninstallBlockedMessage: String?
     private(set) var applicationSnapshot: ApplicationScanSnapshot?
     /// 上一次完整扫描的结果。离开页面后仍保留，再次进入时先显示它，同时在后台重新扫描。
     private var cachedSnapshot: ApplicationScanSnapshot?
@@ -86,22 +88,23 @@ final class AppUninstallerViewModel {
     private(set) var associationProgressTotal = 0
 
     private let service: any AppUninstalling
-    private let iconProvider: any ApplicationIconProviding
-    private let iconLoadLimiter = AsyncLimiter(limit: AppUninstallerViewModel.iconLoadConcurrencyLimit)
-    private let scanStateObserver: ScanStateObserver?
+    let runningApplications: any RunningApplicationQuerying
+    let iconProvider: any ApplicationIconProviding
+    let iconLoadLimiter = AsyncLimiter(limit: AppUninstallerViewModel.iconLoadConcurrencyLimit)
+    let scanStateObserver: ScanStateObserver?
     private let fallbackIcon = NSImage(systemSymbolName: "app", accessibilityDescription: nil)
         ?? NSImage(size: NSSize(width: 32, height: 32))
     /// 已加载的图标跨页面会话保留（catalogKey 含规范路径，路径变化即新键）；
     /// 扫描完成时剔除已不在目录中的应用。
-    private var iconsByCatalogKey: [ApplicationCatalogKey: NSImage] = [:]
-    private var iconLoadTasks: [ApplicationCatalogKey: Task<Void, Never>] = [:]
-    private var iconSessionRequestID: UUID?
+    var iconsByCatalogKey: [ApplicationCatalogKey: NSImage] = [:]
+    var iconLoadTasks: [ApplicationCatalogKey: Task<Void, Never>] = [:]
+    var iconSessionRequestID: UUID?
     private var loadAppsTask: Task<Void, Never>?
     private var loadAppsRequestID: UUID?
     private var refreshTask: Task<Void, Never>?
     private var refreshRequestID: UUID?
     private var reloadAfterRefresh = false
-    private var sessionGeneration = UUID()
+    var sessionGeneration = UUID()
     private var uninstallTask: Task<Void, Never>?
     private var uninstallRequestID: UUID?
     private var deferredScanCompletion: DeferredScanCompletion?
@@ -109,13 +112,17 @@ final class AppUninstallerViewModel {
     static let iconLoadConcurrencyLimit = 8
 
     init(
-        service: any AppUninstalling = AppUninstallerService(),
+        service: any AppUninstalling = AppUninstallerService(
+            runningApplications: WorkspaceRunningApplicationQuery()
+        ),
         iconProvider: any ApplicationIconProviding = WorkspaceApplicationIconProvider(),
         snapshotCache: (any ApplicationScanSnapshotCaching)? = nil,
+        runningApplications: any RunningApplicationQuerying = WorkspaceRunningApplicationQuery(),
         scanStateObserver: ScanStateObserver? = nil
     ) {
         self.snapshotCache = snapshotCache
         self.service = service
+        self.runningApplications = runningApplications
         self.iconProvider = iconProvider
         self.scanStateObserver = scanStateObserver
     }
@@ -175,6 +182,7 @@ final class AppUninstallerViewModel {
     }
 
     func loadApps() {
+        guard !isUninstalling else { return }
         if refreshTask != nil {
             reloadAfterRefresh = true
             phase = .loadingApps
@@ -191,6 +199,8 @@ final class AppUninstallerViewModel {
         apps = []
         selectedApp = nil
         residuals = nil
+        manuallyClearedResidualPaths = []
+        unrecognizedDropMessage = nil
         selectedResidualPaths = []
         associationProgressCompleted = 0
         associationProgressTotal = 0
@@ -258,6 +268,7 @@ final class AppUninstallerViewModel {
             if let selected = self.selectedApp, self.residuals == nil,
                loaded.catalog.byKey[selected.catalogKey] != nil {
                 self.residuals = loaded.residuals.residuals(for: selected.catalogKey)
+                self.applyDefaultResidualSelection()
             }
             await self.scanStateObserver?(.diskCacheShown)
         }
@@ -268,10 +279,13 @@ final class AppUninstallerViewModel {
         beginServiceRefresh(reloadAfterRefresh: true, clearReport: true)
     }
 
-    /// 页面会话结束会立即释放所有 snapshot/UI 状态，并同步废弃 service stores。
+    /// 离开页面只取消界面任务并清掉页面上的快照。服务存储保持有效，
+    /// 再次进入时由 `scanApplications` 按根、应用、厂商签名决定是否复用。
     @discardableResult
     func endSession() -> Task<Void, Never> {
-        beginServiceRefresh(reloadAfterRefresh: false, clearReport: true)
+        guard !isUninstalling else { return Task {} }
+        invalidateSession(clearReport: true)
+        return Task {}
     }
 
     @discardableResult
@@ -309,8 +323,13 @@ final class AppUninstallerViewModel {
         let selected = displaySnapshot?.catalog.byKey[app.catalogKey]
             ?? apps.first(where: { $0.catalogKey == app.catalogKey })
             ?? app
+        let switching = selectedApp?.catalogKey != selected.catalogKey
+        let alreadyShowingResiduals = !switching && residuals != nil
+        if switching {
+            manuallyClearedResidualPaths = []
+        }
         selectedApp = selected
-        selectedResidualPaths = []
+        unrecognizedDropMessage = nil
         report = nil
         if let applicationSnapshot {
             residuals = applicationSnapshot.residuals.residuals(for: selected.catalogKey)
@@ -321,6 +340,9 @@ final class AppUninstallerViewModel {
                 : cachedSnapshot?.residuals.residuals(for: selected.catalogKey)
             phase = loadAppsTask == nil && refreshTask == nil ? .ready : .loadingApps
         }
+        if !alreadyShowingResiduals {
+            applyDefaultResidualSelection()
+        }
     }
 
     func selectAppForTesting(_ app: InstalledApp) async {
@@ -330,11 +352,15 @@ final class AppUninstallerViewModel {
     func selectAppFromURL(_ url: URL) {
         guard !isUninstalling else { return }
         let path = url.standardizedFileURL.path
-        guard (path as NSString).pathExtension.caseInsensitiveCompare("app") == .orderedSame,
-              let match = apps.first(where: {
-                  URL(fileURLWithPath: $0.path).standardizedFileURL.path == path
-              })
-        else { return }
+        guard (path as NSString).pathExtension.caseInsensitiveCompare("app") == .orderedSame else {
+            return
+        }
+        guard let match = apps.first(where: {
+            URL(fileURLWithPath: $0.path).standardizedFileURL.path == path
+        }) else {
+            unrecognizedDropMessage = Self.unrecognizedApplicationMessage
+            return
+        }
         selectApp(match)
     }
 
@@ -342,8 +368,10 @@ final class AppUninstallerViewModel {
         guard !isUninstalling, item.canSelectIndividually else { return }
         if selectedResidualPaths.contains(item.path) {
             selectedResidualPaths.remove(item.path)
+            rememberManualSelection(paths: [item.path], selected: false)
         } else {
             selectedResidualPaths.insert(item.path)
+            rememberManualSelection(paths: [item.path], selected: true)
         }
     }
 
@@ -472,8 +500,10 @@ final class AppUninstallerViewModel {
         guard !isUninstalling, !paths.isEmpty else { return }
         if paths.isSubset(of: selectedResidualPaths) {
             selectedResidualPaths.subtract(paths)
+            rememberManualSelection(paths: paths, selected: false)
         } else {
             selectedResidualPaths.formUnion(paths)
+            rememberManualSelection(paths: paths, selected: true)
         }
     }
 
@@ -488,22 +518,17 @@ final class AppUninstallerViewModel {
 
     var selectedResidualSize: Int64 {
         guard let residuals else { return 0 }
-        return residuals.groups.flatMap(\.items)
-            .filter { selectedResidualPaths.contains($0.path) }
-            .reduce(0) { $0 + $1.size }
+        return residuals.storedSize(matching: selectedResidualPaths)
     }
 
     @discardableResult
-    func uninstall() -> Task<Void, Never>? {
+    func uninstall(mode: UninstallMode = .application) -> Task<Void, Never>? {
         guard uninstallTask == nil,
               let app = selectedApp,
               let residuals
         else { return nil }
 
-        let selected = residuals.groups.flatMap(\.items)
-            .filter {
-                selectedResidualPaths.contains($0.path) && $0.canSelectIndividually
-            }
+        let selected = residuals.uninstallItems(matching: selectedResidualPaths)
         // 派生缓存以卸载前显示的那份结果为基础，卸载期间不会被替换。
         let baseSnapshot = displaySnapshot
         let requestID = UUID()
@@ -513,7 +538,7 @@ final class AppUninstallerViewModel {
         let service = service
 
         let task = Task { [weak self] in
-            let result = await service.uninstall(app: app, residualItems: selected)
+            let result = await service.uninstall(app: app, residualItems: selected, mode: mode)
             guard let self,
                   self.sessionGeneration == generation,
                   self.uninstallRequestID == requestID
@@ -551,7 +576,7 @@ final class AppUninstallerViewModel {
             }
             return
         }
-        showDerivedResults(
+        await showDerivedResults(
             from: baseSnapshot,
             afterUninstalling: app,
             report: result,
@@ -559,13 +584,13 @@ final class AppUninstallerViewModel {
         )
     }
 
-    /// 卸载成功后不丢弃缓存：从卸载前的结果派生出新快照先行展示，同时后台重新扫描。
+    /// 卸载成功后先展示派生快照，并强制让服务存储失效，再后台重新扫描。
     private func showDerivedResults(
         from baseSnapshot: ApplicationScanSnapshot?,
         afterUninstalling app: InstalledApp,
         report: UninstallReport,
         submittedResidualPaths: Set<String>
-    ) {
+    ) async {
         let derived = baseSnapshot?.applyingUninstall(
             of: app.catalogKey,
             report: report,
@@ -575,6 +600,11 @@ final class AppUninstallerViewModel {
         cachedSnapshot = retained
         persistToDiskCache(retained)
         invalidateSession(clearReport: false)
+        showCachedApplicationsIfNeeded()
+        phase = .loadingApps
+        let generation = sessionGeneration
+        await service.refreshApplications()
+        guard sessionGeneration == generation else { return }
         loadApps()
         if let retained, let kept = retained.catalog.byKey[app.catalogKey] {
             selectedApp = kept
@@ -678,12 +708,14 @@ final class AppUninstallerViewModel {
 
         if let selectedKey,
            let selected = snapshot.catalog.byKey[selectedKey] {
+            let previousSelection = selectedResidualPaths
             selectedApp = selected
             residuals = snapshot.residuals.residuals(for: selectedKey)
-            selectedResidualPaths = []
+            selectedResidualPaths = residualSelectionAfterScan(previous: previousSelection)
         } else if selectedKey != nil {
             selectedApp = nil
             residuals = nil
+            manuallyClearedResidualPaths = []
             selectedResidualPaths = []
         }
         await scanStateObserver?(.completed(snapshot.catalog.generation))
@@ -708,67 +740,13 @@ final class AppUninstallerViewModel {
         apps = []
         selectedApp = nil
         residuals = nil
+        manuallyClearedResidualPaths = []
+        unrecognizedDropMessage = nil
         selectedResidualPaths = []
         associationProgressCompleted = 0
         associationProgressTotal = 0
         if clearReport { report = nil }
         phase = .idle
-    }
-
-    /// 图标会话：在途取图只能写回发起它的会话，会话结束后完成的结果被拒绝；
-    /// 已写入的图标与会话无关，跨会话保留。
-    private func currentIconSessionID() -> UUID {
-        if let iconSessionRequestID { return iconSessionRequestID }
-        let id = UUID()
-        iconSessionRequestID = id
-        return id
-    }
-
-    private func scheduleIconIfNeeded(for app: InstalledApp) {
-        let key = app.catalogKey
-        guard iconsByCatalogKey[key] == nil,
-              iconLoadTasks[key] == nil
-        else { return }
-        let generation = sessionGeneration
-        let requestID = currentIconSessionID()
-
-        let iconProvider = iconProvider
-        let iconLoadLimiter = iconLoadLimiter
-        iconLoadTasks[key] = Task { [weak self] in
-            do {
-                let loaded = try await iconLoadLimiter.withPermit {
-                    LoadedApplicationIcon(image: await iconProvider.icon(for: app))
-                }
-                guard let self else { return }
-                await self.finishIconLoad(
-                    loaded.image,
-                    for: key,
-                    generation: generation,
-                    requestID: requestID
-                )
-            } catch is CancellationError {
-                // Session invalidation owns cleanup; cancelled queued work does no I/O.
-            } catch {
-                // Icon loading is best-effort and the render path keeps its fallback icon.
-            }
-        }
-    }
-
-    private func finishIconLoad(
-        _ image: NSImage,
-        for key: ApplicationCatalogKey,
-        generation: UUID,
-        requestID: UUID
-    ) async {
-        guard generation == sessionGeneration,
-              requestID == iconSessionRequestID
-        else {
-            await scanStateObserver?(.staleIconCompletionRejected(key))
-            return
-        }
-        iconLoadTasks[key] = nil
-        iconsByCatalogKey[key] = image
-        await scanStateObserver?(.iconLoaded(key))
     }
 
     private static func normalizedSearchText(_ value: String) -> String {
